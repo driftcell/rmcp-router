@@ -56,7 +56,8 @@ struct CreatePrOutput {
     name = "create",
     title = "Create Pull Request",
     annotations(destructive_hint = false),
-    exposure = "code_mode_only"
+    exposure = "code_mode_only",
+    search_keywords = ["open pr", "submit pull request"]
 )]
 async fn create_pr(
     state: &GithubState,
@@ -98,6 +99,8 @@ fn build_router(gh: GithubState) -> McpRouter<()> {
 ```
 
 > **Tip**: If you write a non-macro handler that requires owned state, store `Arc<MyState>` on the router and extract `State<Arc<MyState>>` so extraction only bumps a reference count.
+>
+> For handlers returning `CallToolResult` directly, use `#[tool_fn(output = MyOutput)]` to generate `output_schema` without repeating `schema_for_output::<MyOutput>()`. `search_keywords` enters only the Code Mode BM25F index (and auto-registers Chinese domain phrases under `codemode-zh`) without appearing in MCP wire `Tool::description` or `Tool::_meta`.
 
 ### Introspecting the Router
 

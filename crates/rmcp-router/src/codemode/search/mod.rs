@@ -44,6 +44,7 @@
 //!     ),
 //!     js_path: "tools.github.pr.list".into(),
 //!     group_segments: vec!["github".into(), "pr".into()],
+//!     search_keywords: vec!["merge request".into()],
 //! };
 //! let searcher = Bm25fSearcher::build(vec![entry], SearchConfig::default(), "tools");
 //! let outcome = searcher.search(&SearchQuery {
@@ -58,7 +59,7 @@
 //!
 //! # Indexed fields and output formats
 //!
-//! BM25F indexes four weighted fields: MCP name/groups/title, description, schema property and
+//! BM25F indexes five weighted fields: MCP name/groups/title, search-only keywords, description, schema property and
 //! definition names, and schema descriptions. Defaults and tuning guidance are documented on
 //! [`SearchConfig`](crate::codemode::SearchConfig) and [`Bm25fWeights`](crate::codemode::config::Bm25fWeights).
 //!
@@ -125,6 +126,8 @@ pub struct IndexedTool {
     pub js_path: String,
     /// Group segments without root namespace or final function name (e.g. `["github", "pr"]`).
     pub group_segments: Vec<String>,
+    /// Search-only keywords and aliases indexed independently of `Tool::description` and `Tool::_meta`.
+    pub search_keywords: Vec<String>,
 }
 
 /// Parameters accepted by the `search_tools` meta-tool.

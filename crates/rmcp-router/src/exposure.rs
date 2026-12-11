@@ -77,19 +77,22 @@ impl Default for Exposure {
 }
 
 /// First-class router metadata produced by `#[tool_fn]` / `tool!()`, keeping
-/// [`Exposure`] separate from MCP wire [`Tool::_meta`](Tool::meta).
+/// [`Exposure`] and search-only keywords separate from MCP wire [`Tool::_meta`](Tool::meta).
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     /// Pure MCP tool declaration (with clean `_meta`).
     pub tool: Tool,
     /// Optional per-tool exposure override; `None` inherits from parent router group.
     pub exposure: Option<Exposure>,
+    /// Optional search-only keywords and aliases indexed by Code Mode without polluting
+    /// MCP wire `Tool::description` or `Tool::_meta`.
+    pub search_keywords: Vec<String>,
 }
 
 impl ToolSpec {
-    /// Creates a new [`ToolSpec`] with no explicit exposure override.
+    /// Creates a new [`ToolSpec`] with no explicit exposure override or search keywords.
     pub fn new(tool: Tool) -> Self {
-        Self { tool, exposure: None }
+        Self { tool, exposure: None, search_keywords: Vec::new() }
     }
 
     /// Attaches an explicit [`Exposure`] override to this tool.
@@ -97,6 +100,43 @@ impl ToolSpec {
     pub fn with_exposure(mut self, exposure: Exposure) -> Self {
         self.exposure = Some(exposure);
         self
+    }
+
+    /// Attaches search-only keywords/aliases indexed by Code Mode without appearing in
+    /// MCP wire `Tool::description` or `Tool::_meta`.
+    #[must_use]
+    pub fn with_search_keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.search_keywords = keywords
+            .into_iter()
+            .map(Into::into)
+            .map(|kw| kw.trim().to_string())
+            .filter(|kw| !kw.is_empty())
+            .collect();
+        self
+    }
+}
+
+/// Normalized route bundle produced by [`IntoRouterRoute`] (and `tools![]`).
+pub struct RouterRoute<S> {
+    /// Underlying `rmcp` tool route.
+    pub route: ToolRoute<S>,
+    /// Optional per-tool exposure override; `None` inherits from parent router group.
+    pub exposure: Option<Exposure>,
+    /// Search-only keywords and aliases indexed by Code Mode.
+    pub search_keywords: Vec<String>,
+}
+
+impl<S> Clone for RouterRoute<S> {
+    fn clone(&self) -> Self {
+        Self {
+            route: self.route.clone(),
+            exposure: self.exposure,
+            search_keywords: self.search_keywords.clone(),
+        }
     }
 }
 
@@ -106,21 +146,26 @@ pub struct RmcpRouteAdapter<A>(PhantomData<fn(A)>);
 /// Marker adapter for `(ToolSpec, Handler)` pairs emitted by `tool!()`.
 pub struct ToolSpecAdapter<A>(PhantomData<fn(A)>);
 
-/// Trait implemented by anything that can be registered on [`crate::McpRouter::route`].
+/// Marker adapter for pre-normalized [`RouterRoute`] values emitted by `tools![]`.
+pub struct NormalizedRouteAdapter;
+
+/// Trait implemented by anything that can be registered on [`crate::McpRouter::tool`]
+/// or [`crate::McpRouter::route`].
 ///
-/// Accepts both `tool!(my_fn)` (carrying first-class [`Exposure`]) and standard
-/// `rmcp` [`IntoToolRoute`] values (such as `(Tool, handler)` or `ToolRoute<S>`).
+/// Accepts `tool!(my_fn)` (carrying first-class [`Exposure`] and `search_keywords`),
+/// [`RouterRoute`] values from `tools![]`, and standard `rmcp` [`IntoToolRoute`] values
+/// (such as `(Tool, handler)` or `ToolRoute<S>`).
 pub trait IntoRouterRoute<S, M> {
-    /// Converts `self` into an `rmcp` [`ToolRoute`] and an optional [`Exposure`] policy.
-    fn into_router_route(self) -> (ToolRoute<S>, Option<Exposure>);
+    /// Converts `self` into a normalized [`RouterRoute`].
+    fn into_router_route(self) -> RouterRoute<S>;
 }
 
 impl<S, A, R> IntoRouterRoute<S, RmcpRouteAdapter<A>> for R
 where
     R: IntoToolRoute<S, A>,
 {
-    fn into_router_route(self) -> (ToolRoute<S>, Option<Exposure>) {
-        (self.into_tool_route(), None)
+    fn into_router_route(self) -> RouterRoute<S> {
+        RouterRoute { route: self.into_tool_route(), exposure: None, search_keywords: Vec::new() }
     }
 }
 
@@ -129,17 +174,18 @@ where
     S: MaybeSend + 'static,
     C: CallToolHandler<S, A> + MaybeSend + Clone + 'static,
 {
-    fn into_router_route(self) -> (ToolRoute<S>, Option<Exposure>) {
+    fn into_router_route(self) -> RouterRoute<S> {
         let (spec, handler) = self;
-        (ToolRoute::new(spec.tool, handler), spec.exposure)
+        RouterRoute {
+            route: ToolRoute::new(spec.tool, handler),
+            exposure: spec.exposure,
+            search_keywords: spec.search_keywords,
+        }
     }
 }
 
-/// Marker adapter for pre-normalized `(ToolRoute<S>, Option<Exposure>)` pairs emitted by `tools![]`.
-pub struct NormalizedRouteAdapter;
-
-impl<S> IntoRouterRoute<S, NormalizedRouteAdapter> for (ToolRoute<S>, Option<Exposure>) {
-    fn into_router_route(self) -> (ToolRoute<S>, Option<Exposure>) {
+impl<S> IntoRouterRoute<S, NormalizedRouteAdapter> for RouterRoute<S> {
+    fn into_router_route(self) -> RouterRoute<S> {
         self
     }
 }

@@ -218,6 +218,7 @@ impl Catalog {
                     tool: tool.clone(),
                     js_path: js_path.clone(),
                     group_segments: group_segments.clone(),
+                    search_keywords: route.search_keywords.clone(),
                 });
             }
 

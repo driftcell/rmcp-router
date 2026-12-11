@@ -93,6 +93,8 @@ pub struct RouteInfo {
     pub tool: Tool,
     /// Resolved per-route [`Exposure`] (leaf override > child group > parent group), or `None` to use global default.
     pub exposure: Option<Exposure>,
+    /// Search-only keywords and aliases attached via `#[tool_fn(search_keywords = [...])]`.
+    pub search_keywords: Vec<String>,
 }
 
 impl RouteInfo {

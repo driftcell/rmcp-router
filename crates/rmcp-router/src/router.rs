@@ -78,11 +78,16 @@ impl GroupMeta {
 pub(crate) struct RouteEntry<S> {
     pub(crate) route: ToolRoute<S>,
     pub(crate) exposure: Option<Exposure>,
+    pub(crate) search_keywords: Vec<String>,
 }
 
 impl<S> Clone for RouteEntry<S> {
     fn clone(&self) -> Self {
-        Self { route: self.route.clone(), exposure: self.exposure }
+        Self {
+            route: self.route.clone(),
+            exposure: self.exposure,
+            search_keywords: self.search_keywords.clone(),
+        }
     }
 }
 
@@ -276,7 +281,13 @@ impl<S> McpRouter<S> {
                 let path = segments.join(sep);
                 let mut tool = entry.route.attr.clone();
                 tool.name = Cow::Owned(path.clone());
-                RouteInfo { path, segments: segments.clone(), tool, exposure: entry.exposure }
+                RouteInfo {
+                    path,
+                    segments: segments.clone(),
+                    tool,
+                    exposure: entry.exposure,
+                    search_keywords: entry.search_keywords.clone(),
+                }
             })
             .collect();
 
@@ -347,10 +358,17 @@ impl<S> McpRouter<S> {
         R: IntoRouterRoute<S, M>,
     {
         let segments = parse_segments(name.as_ref())?;
-        let (mut tool_route, leaf_exposure) = route.into_router_route();
-        self.apply_root_annotations(&mut tool_route);
-        let exposure = leaf_exposure.or_else(|| self.root_exposure());
-        self.insert_route(segments, RouteEntry { route: tool_route, exposure })?;
+        let mut normalized = route.into_router_route();
+        self.apply_root_annotations(&mut normalized.route);
+        let exposure = normalized.exposure.or_else(|| self.root_exposure());
+        self.insert_route(
+            segments,
+            RouteEntry {
+                route: normalized.route,
+                exposure,
+                search_keywords: normalized.search_keywords,
+            },
+        )?;
         Ok(self)
     }
 
@@ -373,11 +391,18 @@ impl<S> McpRouter<S> {
     where
         R: IntoRouterRoute<S, M>,
     {
-        let (mut tool_route, leaf_exposure) = route.into_router_route();
-        let segments = parse_segments(tool_route.attr.name.as_ref())?;
-        self.apply_root_annotations(&mut tool_route);
-        let exposure = leaf_exposure.or_else(|| self.root_exposure());
-        self.insert_route(segments, RouteEntry { route: tool_route, exposure })?;
+        let mut normalized = route.into_router_route();
+        let segments = parse_segments(normalized.route.attr.name.as_ref())?;
+        self.apply_root_annotations(&mut normalized.route);
+        let exposure = normalized.exposure.or_else(|| self.root_exposure());
+        self.insert_route(
+            segments,
+            RouteEntry {
+                route: normalized.route,
+                exposure,
+                search_keywords: normalized.search_keywords,
+            },
+        )?;
         Ok(self)
     }
 
@@ -536,7 +561,10 @@ impl<S> McpRouter<S> {
             if let Some(ref ann) = root_ann {
                 route.attr.annotations = merge_annotations(Some(ann), route.attr.annotations);
             }
-            self.insert_route(full_path, RouteEntry { route, exposure: root_exp })?;
+            self.insert_route(
+                full_path,
+                RouteEntry { route, exposure: root_exp, search_keywords: Vec::new() },
+            )?;
         }
 
         Ok(self)
@@ -653,7 +681,14 @@ where
                             (inner_call)(inner_ctx).await
                         })
                     });
-                (path, RouteEntry { route: wrapped, exposure: entry.exposure })
+                (
+                    path,
+                    RouteEntry {
+                        route: wrapped,
+                        exposure: entry.exposure,
+                        search_keywords: entry.search_keywords,
+                    },
+                )
             })
             .collect();
 
@@ -709,7 +744,14 @@ where
                             (inner_call)(inner_ctx).await
                         })
                     });
-                (path, RouteEntry { route: wrapped, exposure: entry.exposure })
+                (
+                    path,
+                    RouteEntry {
+                        route: wrapped,
+                        exposure: entry.exposure,
+                        search_keywords: entry.search_keywords,
+                    },
+                )
             })
             .collect();
 

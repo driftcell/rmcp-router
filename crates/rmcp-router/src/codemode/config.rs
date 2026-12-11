@@ -56,11 +56,12 @@ pub enum SearchFormat {
 ///
 /// | Parameter | Value | Parameter | Value |
 /// | --- | ---: | --- | ---: |
-/// | `name` | 3.0 | `description` | 1.5 |
-/// | `schema_names` | 1.2 | `schema_descriptions` | 0.8 |
-/// | `b_name` | 0.3 | `b_description` | 0.6 |
-/// | `b_schema_names` | 0.4 | `b_schema_descriptions` | 0.7 |
-/// | `k1` | 1.2 | | |
+/// | `name` | 3.0 | `keywords` | 2.5 |
+/// | `description` | 1.5 | `schema_names` | 1.2 |
+/// | `schema_descriptions` | 0.8 | `k1` | 1.2 |
+/// | `b_name` | 0.3 | `b_keywords` | 0.3 |
+/// | `b_description` | 0.6 | `b_schema_names` | 0.4 |
+/// | `b_schema_descriptions` | 0.7 | | |
 ///
 /// Increase a field weight to boost matches in that field. `b` controls field-length
 /// normalization (conventionally `0..=1`) and `k1` controls term-frequency saturation. Values are
@@ -70,6 +71,8 @@ pub enum SearchFormat {
 pub struct Bm25fWeights {
     /// Weight for tool name, namespace segments, `Tool::title`, and `annotations.title`.
     pub name: f64,
+    /// Weight for search-only `search_keywords` declared on `#[tool_fn]` / [`crate::ToolSpec`].
+    pub keywords: f64,
     /// Weight for tool-level `description`.
     pub description: f64,
     /// Weight for input/output JSON Schema property names.
@@ -78,6 +81,8 @@ pub struct Bm25fWeights {
     pub schema_descriptions: f64,
     /// Length normalization parameter `b` for the `name` field.
     pub b_name: f64,
+    /// Length normalization parameter `b` for the `keywords` field.
+    pub b_keywords: f64,
     /// Length normalization parameter `b` for the `description` field.
     pub b_description: f64,
     /// Length normalization parameter `b` for the `schema_names` field.
@@ -92,10 +97,12 @@ impl Default for Bm25fWeights {
     fn default() -> Self {
         Self {
             name: 3.0,
+            keywords: 2.5,
             description: 1.5,
             schema_names: 1.2,
             schema_descriptions: 0.8,
             b_name: 0.3,
+            b_keywords: 0.3,
             b_description: 0.6,
             b_schema_names: 0.4,
             b_schema_descriptions: 0.7,
