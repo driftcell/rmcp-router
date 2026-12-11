@@ -2,7 +2,10 @@ use std::sync::Arc;
 
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler,
-    handler::server::{router::tool::ToolRouter, tool::ToolCallContext},
+    handler::server::{
+        router::tool::ToolRouter,
+        tool::{DynCallToolHandler, ToolCallContext},
+    },
     model::{
         CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
         ServerConfig, Tool,
@@ -21,6 +24,7 @@ pub struct McpServer<S = ()> {
     pub(crate) state: Arc<S>,
     pub(crate) config: ServerConfig,
     pub(crate) manifest: Arc<RouterManifest>,
+    pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
 }
 
 impl<S> Clone for McpServer<S> {
@@ -30,6 +34,7 @@ impl<S> Clone for McpServer<S> {
             state: Arc::clone(&self.state),
             config: self.config.clone(),
             manifest: Arc::clone(&self.manifest),
+            fallback: self.fallback.as_ref().map(Arc::clone),
         }
     }
 }
@@ -55,13 +60,18 @@ impl<S> ServerHandler for McpServer<S>
 where
     S: MaybeSend + Sync + 'static,
 {
-    fn call_tool(
+    async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<CallToolResponse, McpError>> + MaybeSendFuture + '_ {
+    ) -> Result<CallToolResponse, McpError> {
         let ctx = ToolCallContext::new(self.state.as_ref(), request, context);
-        self.router.call(ctx)
+        if self.router.get(ctx.name()).is_none()
+            && let Some(fallback) = &self.fallback
+        {
+            return (fallback)(ctx).await;
+        }
+        self.router.call(ctx).await
     }
 
     fn list_tools(

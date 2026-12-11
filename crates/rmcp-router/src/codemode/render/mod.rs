@@ -99,8 +99,8 @@ pub struct BrowseSubgroupView {
     pub path: String,
     /// Number of visible descendant tools, excluding a leaf at the subgroup path itself.
     pub count: usize,
-    /// Optional configured description looked up after Radix collapse.
-    pub description: Option<String>,
+    /// Concise one-line summary looked up after Radix collapse.
+    pub summary: Option<String>,
     /// Up to five sorted child segment names.
     pub children_preview: Vec<String>,
     /// Number of additional child segment names omitted from the preview.
@@ -121,6 +121,8 @@ pub struct BrowseToolView {
 pub struct BrowseToolsView {
     /// Collapsed group prefix, or `None` at the root.
     pub prefix: Option<String>,
+    /// Full detailed description of the entered group, shown only when drilling into `prefix`.
+    pub description: Option<String>,
     /// Total visible tools matched before entry truncation.
     pub total_tools: usize,
     /// Sorted subgroup entries after truncation.
@@ -196,6 +198,10 @@ fn render_browse_plain(view: &BrowseToolsView) -> Result<String, CodeModeError> 
         None => format!("## Tool Groups ({} tools)\n", view.total_tools),
     };
 
+    if let Some(description) = &view.description {
+        out.push_str(&format!("\n{description}\n"));
+    }
+
     if view.total_tools == 0 {
         if let Some(prefix) = &view.prefix {
             out.push_str(&format!("\nNo visible tools exist under `{prefix}`."));
@@ -213,11 +219,11 @@ fn render_browse_plain(view: &BrowseToolsView) -> Result<String, CodeModeError> 
         out.push_str("\n### Subgroups\n");
         for group in &view.subgroups {
             out.push_str(&format!("- `{}` ({})", group.path, group.count));
-            if let Some(description) = &group.description {
-                out.push_str(&format!(" — {description}"));
+            if let Some(summary) = &group.summary {
+                out.push_str(&format!(" — {summary}"));
             }
             if !group.children_preview.is_empty() || group.remaining_children > 0 {
-                out.push_str(if group.description.is_some() { " (" } else { ": " });
+                out.push_str(if group.summary.is_some() { " (" } else { ": " });
                 for (index, child) in group.children_preview.iter().enumerate() {
                     if index > 0 {
                         out.push_str(", ");
@@ -230,7 +236,7 @@ fn render_browse_plain(view: &BrowseToolsView) -> Result<String, CodeModeError> 
                     }
                     out.push_str(&format!("+{}", group.remaining_children));
                 }
-                if group.description.is_some() {
+                if group.summary.is_some() {
                     out.push(')');
                 }
             }

@@ -10,7 +10,7 @@ use darling::{FromMeta, ast::NestedMeta};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, format_ident, quote};
-use syn::{Attribute, Expr, FnArg, ItemFn, Path, Signature, Type, parse_macro_input};
+use syn::{Attribute, Expr, FnArg, ItemFn, Path, ReturnType, Signature, Type, parse_macro_input};
 
 #[derive(FromMeta, Default, Debug)]
 #[darling(default)]
@@ -38,11 +38,15 @@ struct ToolAnnotationsAttribute {
     open_world_hint: Option<bool>,
 }
 
-/// Marks a standalone `fn` or `async fn` as an MCP tool handler and generates a
-/// companion `<fn_name>_tool_spec() -> rmcp_router::ToolSpec` function.
+/// Marks a standalone `fn` or `async fn` as an MCP tool handler and generates companion
+/// `<fn_name>_tool_spec()` and `<fn_name>_tool_handler` items used by [`tool!`].
 ///
-/// The original function is left completely untouched so it can be unit-tested
-/// directly and passed into [`tool!`] when registering on an `McpRouter`.
+/// The original function is left completely untouched so it can be unit-tested directly
+/// with `&MyState` (zero-clone borrowed state) and registered on an `McpRouter` via
+/// `tool!(my_fn)`.
+///
+/// Both `async fn(state: &MyState, ...)` and `fn(state: &MyState, ...)` borrow state
+/// directly from `ToolCallContext::service` without requiring `MyState: Clone`.
 #[proc_macro_attribute]
 pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
     let attr_ts: TokenStream2 = attr.into();
@@ -50,18 +54,24 @@ pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
     expand_tool_fn(attr_ts, input_ts).unwrap_or_else(|err| err.to_compile_error()).into()
 }
 
-/// Expands `tool!(path::to::handler_fn)` into `(path::to::handler_fn_tool_spec(), path::to::handler_fn)`.
+/// Expands `tool!(path::to::handler_fn)` into
+/// `(path::to::handler_fn_tool_spec(), path::to::handler_fn_tool_handler)`.
 ///
 /// Pairs seamlessly with [`macro@tool_fn`] and `McpRouter::route` / `McpRouter::route_tool`.
 #[proc_macro]
 pub fn tool(input: TokenStream) -> TokenStream {
     let path = parse_macro_input!(input as Path);
     let mut spec_path = path.clone();
-    let Some(last) = spec_path.segments.last_mut() else {
+    let mut handler_path = path.clone();
+    let Some(spec_last) = spec_path.segments.last_mut() else {
         return syn::Error::new_spanned(path, "expected a function path").to_compile_error().into();
     };
-    last.ident = format_ident!("{}_tool_spec", last.ident);
-    quote! { (#spec_path(), #path) }.into()
+    let Some(handler_last) = handler_path.segments.last_mut() else {
+        return syn::Error::new_spanned(path, "expected a function path").to_compile_error().into();
+    };
+    spec_last.ident = format_ident!("{}_tool_spec", spec_last.ident);
+    handler_last.ident = format_ident!("{}_tool_handler", handler_last.ident);
+    quote! { (#spec_path(), #handler_path) }.into()
 }
 
 fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> {
@@ -76,6 +86,9 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
     let fn_ident = &fn_item.sig.ident;
     let vis = &fn_item.vis;
     let spec_fn_ident = format_ident!("{fn_ident}_tool_spec");
+    let handler_fn_ident = format_ident!("{fn_ident}_tool_handler");
+
+    let handler_wrapper = build_handler_wrapper(&fn_item, &handler_fn_ident)?;
 
     let name = attribute.name.unwrap_or_else(|| fn_ident.to_string());
 
@@ -107,8 +120,8 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
     };
 
     let output_schema_expr = attribute.output_schema.or_else(|| match &fn_item.sig.output {
-        syn::ReturnType::Type(_, ret_ty) => extract_schema_from_return_type(ret_ty),
-        syn::ReturnType::Default => None,
+        ReturnType::Type(_, ret_ty) => extract_schema_from_return_type(ret_ty),
+        ReturnType::Default => None,
     });
 
     let title_call = attribute.title.map(|t| quote! { .with_title(#t) }).unwrap_or_default();
@@ -160,8 +173,95 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
             ::rmcp_router::ToolSpec::new(tool)#exposure_call
         }
 
+        #handler_wrapper
+
         #fn_item
     })
+}
+
+fn build_handler_wrapper(
+    fn_item: &ItemFn,
+    handler_fn_ident: &syn::Ident,
+) -> syn::Result<TokenStream2> {
+    let vis = &fn_item.vis;
+    let fn_ident = &fn_item.sig.ident;
+    let is_async = fn_item.sig.asyncness.is_some();
+
+    let mut typed_inputs: Vec<&syn::PatType> = Vec::with_capacity(fn_item.sig.inputs.len());
+    for input in &fn_item.sig.inputs {
+        match input {
+            FnArg::Receiver(recv) => {
+                return Err(syn::Error::new_spanned(
+                    recv,
+                    "#[tool_fn] is for standalone functions; take `state: &MyState` instead of `&self`",
+                ));
+            }
+            FnArg::Typed(pat_type) => typed_inputs.push(pat_type),
+        }
+    }
+
+    let ret_ty: TokenStream2 = match &fn_item.sig.output {
+        ReturnType::Default => quote! { () },
+        ReturnType::Type(_, ty) => quote! { #ty },
+    };
+
+    // Detect leading `&State` (shared reference) vs `&mut State` (unsupported).
+    let borrowed_state_ty: Option<&Type> = if let Some(first) = typed_inputs.first() {
+        if let Type::Reference(type_ref) = &*first.ty {
+            if type_ref.mutability.is_some() {
+                return Err(syn::Error::new_spanned(
+                    first,
+                    "borrowed state in #[tool_fn] must be a shared reference `&S`; \
+                     use interior mutability (such as Mutex or RwLock) for mutation",
+                ));
+            }
+            Some(&*type_ref.elem)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if is_async && let Some(state_ty) = borrowed_state_ty {
+        let rest_idents: Vec<syn::Ident> =
+            (1..typed_inputs.len()).map(|idx| format_ident!("__rmcp_arg_{idx}")).collect();
+        let rest_tys: Vec<&Type> = typed_inputs[1..].iter().map(|pt| &*pt.ty).collect();
+
+        return Ok(quote! {
+            #[doc(hidden)]
+            #vis fn #handler_fn_ident(
+                __rmcp_state: &#state_ty,
+                #(#rest_idents: #rest_tys,)*
+            ) -> ::rmcp_router::BoxFuture<'_, #ret_ty> {
+                ::std::boxed::Box::pin(#fn_ident(__rmcp_state, #(#rest_idents,)*))
+            }
+        });
+    }
+
+    let arg_idents: Vec<syn::Ident> =
+        (0..typed_inputs.len()).map(|idx| format_ident!("__rmcp_arg_{idx}")).collect();
+    let arg_tys: Vec<&Type> = typed_inputs.iter().map(|pt| &*pt.ty).collect();
+
+    if is_async {
+        Ok(quote! {
+            #[doc(hidden)]
+            #vis async fn #handler_fn_ident(
+                #(#arg_idents: #arg_tys,)*
+            ) -> #ret_ty {
+                #fn_ident(#(#arg_idents,)*).await
+            }
+        })
+    } else {
+        Ok(quote! {
+            #[doc(hidden)]
+            #vis fn #handler_fn_ident(
+                #(#arg_idents: #arg_tys,)*
+            ) -> #ret_ty {
+                #fn_ident(#(#arg_idents,)*)
+            }
+        })
+    }
 }
 
 fn resolve_exposure_expr(expr: Expr) -> syn::Result<TokenStream2> {

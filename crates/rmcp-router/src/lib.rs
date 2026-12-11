@@ -4,21 +4,25 @@
 #![deny(rustdoc::bare_urls)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Axum-style hierarchical namespace routing, scoped state, first-class exposure policies,
-//! and optional built-in Code Mode for [`rmcp`].
+//! Axum-style hierarchical namespace routing, scoped state, typed middleware,
+//! first-class exposure policies, and optional built-in Code Mode for [`rmcp`].
 //!
 //! # Core capabilities (always enabled, zero heavy dependencies)
 //!
 //! - **Hierarchical routing ([`McpRouter`])**: organize tools with `.nest()`, `.merge()`,
-//!   `.route()`, and `.nest_tool_router()` instead of hardcoding flat `a.b.c` names.
-//! - **Scoped state ([`State`])**: bind per-domain state via [`McpRouter::with_state`] or borrow
-//!   slices of a shared `AppState` via [`McpRouter::map_state`].
+//!   `.route()`, `.nest_tool_router()`, and `.fallback()` instead of hardcoding flat `a.b.c` names.
+//! - **Zero-clone borrowed state & scoped [`State`]**: bind per-domain state via
+//!   [`McpRouter::with_state`] or borrow slices via [`McpRouter::map_state`], and take `state: &S`
+//!   directly in `#[tool_fn]` handlers without requiring `S: Clone`.
+//! - **Typed middleware ([`middleware`])**: wrap routes with Axum-style [`middleware::from_fn`],
+//!   [`middleware::from_fn_with_state`], or [`middleware::from_fn_borrowed`] and [`middleware::Next`].
 //! - **Standalone handler macros (`macros` feature, default)**: write plain `fn` / `async fn`
 //!   handlers with `#[tool_fn]` and register them with `tool!(my_fn)`.
 //! - **First-class [`Exposure`]**: declare visibility policies on `#[tool_fn(exposure = ...)]`
 //!   and router subtrees ([`McpRouter::exposure`]) without polluting MCP wire `Tool._meta`.
-//! - **Read-only introspection ([`RouterManifest`])**: inspect groups, counts, resolved exposures,
-//!   and flattened tool definitions via [`McpRouter::manifest`] or [`McpServer::manifest`].
+//! - **Two-tier group metadata & introspection ([`RouterManifest`])**: separate concise
+//!   [`McpRouter::summary`] (for `instructions` and parent browse lists) from detailed
+//!   [`McpRouter::description`] (shown when entering a group).
 //!
 //! # Optional Code Mode (`codemode` / `codemode-zh` features)
 //!
@@ -33,6 +37,7 @@ pub mod error;
 pub mod exposure;
 /// Read-only router manifest introspection types.
 pub mod manifest;
+pub mod middleware;
 /// Hierarchical MCP tool router and builder APIs.
 pub mod router;
 /// Ready-to-serve [`rmcp::ServerHandler`] implementation.
@@ -47,6 +52,7 @@ pub mod codemode;
 pub use error::RouterError;
 pub use exposure::{Exposure, IntoRouterRoute, RmcpRouteAdapter, ToolSpec, ToolSpecAdapter};
 pub use manifest::{GroupInfo, RouteInfo, RouterManifest};
+pub use middleware::{BoxFuture, Next};
 pub use router::{ConflictPolicy, McpRouter, Separator};
 pub use server::McpServer;
 pub use state::State;

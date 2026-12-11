@@ -6,17 +6,20 @@ use std::{
 
 use rmcp::{
     handler::server::{
+        common::schema_for_empty_input,
         router::tool::{ToolRoute, ToolRouter},
-        tool::ToolCallContext,
+        tool::{CallToolHandler, DynCallToolHandler, ToolCallContext},
     },
     model::{
-        CallToolRequestParams, Implementation, ServerCapabilities, ServerConfig, ToolAnnotations,
+        CallToolRequestParams, Implementation, ServerCapabilities, ServerConfig, Tool,
+        ToolAnnotations,
     },
     service::MaybeSend,
 };
 
 use crate::{
     Exposure, GroupInfo, IntoRouterRoute, McpServer, RouteInfo, RouterError, RouterManifest,
+    manifest::effective_summary_from,
 };
 
 const MAX_TOOL_NAME_LEN: usize = 128;
@@ -60,9 +63,16 @@ pub enum ConflictPolicy {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct GroupMeta {
+    pub(crate) summary: Option<String>,
     pub(crate) description: Option<String>,
     pub(crate) default_annotations: Option<ToolAnnotations>,
     pub(crate) default_exposure: Option<Exposure>,
+}
+
+impl GroupMeta {
+    fn effective_summary(&self) -> Option<String> {
+        effective_summary_from(self.summary.as_deref(), self.description.as_deref())
+    }
 }
 
 pub(crate) struct RouteEntry<S> {
@@ -103,6 +113,7 @@ pub struct McpRouter<S = ()> {
     pub(crate) routes: BTreeMap<Vec<String>, RouteEntry<S>>,
     pub(crate) groups: BTreeMap<Vec<String>, GroupMeta>,
     pub(crate) config: RouterConfig,
+    pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
 }
 
 impl<S> Default for McpRouter<S> {
@@ -117,6 +128,7 @@ impl<S> Clone for McpRouter<S> {
             routes: self.routes.clone(),
             groups: self.groups.clone(),
             config: self.config.clone(),
+            fallback: self.fallback.as_ref().map(Arc::clone),
         }
     }
 }
@@ -124,10 +136,29 @@ impl<S> Clone for McpRouter<S> {
 impl<S> McpRouter<S> {
     /// Creates an empty [`McpRouter`].
     pub fn new() -> Self {
-        Self { routes: BTreeMap::new(), groups: BTreeMap::new(), config: RouterConfig::default() }
+        Self {
+            routes: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            config: RouterConfig::default(),
+            fallback: None,
+        }
     }
 
-    /// Attaches a human-readable description to the current router group.
+    /// Attaches a concise one-line summary to the current router group.
+    ///
+    /// Displayed in top-level `ServerInfo.instructions` and parent-level Code Mode browse
+    /// listings. Pair with [`Self::description`] to show full routing rules, prerequisites,
+    /// and boundaries only when drilling into this group.
+    pub fn summary(mut self, summary: impl Into<String>) -> Self {
+        self.groups.entry(Vec::new()).or_default().summary = Some(summary.into());
+        self
+    }
+
+    /// Attaches a detailed human-readable description to the current router group.
+    ///
+    /// Shown in full when drilling into this group during Code Mode browsing. If
+    /// [`Self::summary`] is not set, top-level `instructions` and parent browse listings
+    /// automatically derive a concise one-line summary from the first sentence or line.
     pub fn description(mut self, description: impl Into<String>) -> Self {
         self.groups.entry(Vec::new()).or_default().description = Some(description.into());
         self
@@ -166,7 +197,7 @@ impl<S> McpRouter<S> {
         self
     }
 
-    /// Controls whether top-level group descriptions are appended to `ServerInfo.instructions`.
+    /// Controls whether top-level group summaries are appended to `ServerInfo.instructions`.
     /// Defaults to `true`.
     pub fn inject_instructions(mut self, enabled: bool) -> Self {
         self.config.inject_instructions = enabled;
@@ -183,6 +214,20 @@ impl<S> McpRouter<S> {
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         self.config.base_instructions = Some(instructions.into());
         self
+    }
+
+    /// Returns a deterministic map of `group_path -> effective_summary` formatted with the current [`Separator`].
+    pub fn group_summaries(&self) -> BTreeMap<String, String> {
+        let sep = self.config.separator.as_str();
+        self.groups
+            .iter()
+            .filter_map(|(path, meta)| {
+                if path.is_empty() {
+                    return None;
+                }
+                meta.effective_summary().map(|summary| (path.join(sep), summary))
+            })
+            .collect()
     }
 
     /// Returns a deterministic map of `group_path -> description` formatted with the current [`Separator`].
@@ -215,6 +260,7 @@ impl<S> McpRouter<S> {
                 GroupInfo {
                     path: path.join(sep),
                     segments: path.clone(),
+                    summary: meta.summary.clone(),
                     description: meta.description.clone(),
                     default_annotations: meta.default_annotations.clone(),
                     default_exposure: meta.default_exposure,
@@ -237,9 +283,14 @@ impl<S> McpRouter<S> {
         RouterManifest { separator: self.config.separator, groups, routes }
     }
 
-    /// Wraps every route currently registered in this router with a transformation function.
+    /// Wraps every route currently registered in this router (and any configured [`Self::fallback`])
+    /// with a transformation function.
+    ///
+    /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`],
+    /// [`crate::middleware::from_fn_with_state`], or [`crate::middleware::from_fn_borrowed`].
     pub fn layer<F>(mut self, mut wrapper: F) -> Self
     where
+        S: MaybeSend + 'static,
         F: FnMut(ToolRoute<S>) -> ToolRoute<S>,
     {
         self.routes = self
@@ -250,6 +301,32 @@ impl<S> McpRouter<S> {
                 (path, entry)
             })
             .collect();
+        if let Some(fb) = self.fallback.take() {
+            let synthetic = ToolRoute::new_dyn(
+                Tool::new("__fallback", "", schema_for_empty_input()),
+                move |ctx: ToolCallContext<'_, S>| (fb)(ctx),
+            );
+            self.fallback = Some(wrapper(synthetic).call);
+        }
+        self
+    }
+
+    /// Sets a fallback handler invoked by [`McpServer`] when a `tools/call` request targets
+    /// an unregistered tool name.
+    ///
+    /// Accepts any [`CallToolHandler<S, A>`] — including functions taking
+    /// [`ToolName`](rmcp::handler::server::tool::ToolName), [`State`](crate::State),
+    /// [`Parameters`](rmcp::handler::server::wrapper::Parameters), or [`JsonObject`](rmcp::model::JsonObject).
+    ///
+    /// When not configured, unregistered tool names return `rmcp`'s default protocol-level
+    /// `tool not found` error.
+    pub fn fallback<H, A>(mut self, handler: H) -> Self
+    where
+        S: MaybeSend + 'static,
+        H: CallToolHandler<S, A> + MaybeSend + Clone + 'static,
+    {
+        let route = ToolRoute::new(Tool::new("__fallback", "", schema_for_empty_input()), handler);
+        self.fallback = Some(route.call);
         self
     }
 
@@ -323,6 +400,9 @@ impl<S> McpRouter<S> {
             let mut full_group_path = prefix_segs.clone();
             full_group_path.extend(sub_group_path);
             let entry = self.groups.entry(full_group_path).or_default();
+            if meta.summary.is_some() {
+                entry.summary = meta.summary;
+            }
             if meta.description.is_some() {
                 entry.description = meta.description;
             }
@@ -362,6 +442,9 @@ impl<S> McpRouter<S> {
 
         for (group_path, meta) in other.groups {
             let entry = self.groups.entry(group_path).or_default();
+            if entry.summary.is_none() {
+                entry.summary = meta.summary;
+            }
             if entry.description.is_none() {
                 entry.description = meta.description;
             }
@@ -382,6 +465,10 @@ impl<S> McpRouter<S> {
                 entry.exposure = root_exp;
             }
             self.insert_route(path, entry)?;
+        }
+
+        if self.fallback.is_none() {
+            self.fallback = other.fallback;
         }
 
         Ok(self)
@@ -464,20 +551,22 @@ impl<S> McpRouter<S> {
 
     fn format_l0_instructions(&self) -> Option<String> {
         let sep = self.config.separator.as_str();
-        let mut described_roots: Vec<(&Vec<String>, &str)> = Vec::new();
+        let mut described_roots: Vec<(&Vec<String>, String)> = Vec::new();
 
         for (path, meta) in &self.groups {
             if path.is_empty() {
                 continue;
             }
-            let Some(desc) = meta.description.as_deref() else {
+            let Some(summary) = meta.effective_summary() else {
                 continue;
             };
             let has_described_ancestor = (1..path.len()).any(|len| {
-                self.groups.get(&path[..len]).is_some_and(|ancestor| ancestor.description.is_some())
+                self.groups
+                    .get(&path[..len])
+                    .is_some_and(|ancestor| ancestor.effective_summary().is_some())
             });
             if !has_described_ancestor {
-                described_roots.push((path, desc));
+                described_roots.push((path, summary));
             }
         }
 
@@ -488,8 +577,8 @@ impl<S> McpRouter<S> {
         let total = described_roots.len();
         let shown = total.min(MAX_L0_INSTRUCTIONS_GROUPS);
         let mut out = String::from("Available tool groups:\n");
-        for (path, desc) in described_roots.into_iter().take(shown) {
-            out.push_str(&format!("- `{}`: {}\n", path.join(sep), desc));
+        for (path, summary) in described_roots.into_iter().take(shown) {
+            out.push_str(&format!("- `{}`: {}\n", path.join(sep), summary));
         }
         if total > shown {
             out.push_str(&format!("- ...and {} more groups\n", total - shown));
@@ -502,7 +591,8 @@ impl<S> McpRouter<S>
 where
     S: MaybeSend + Sync + 'static,
 {
-    /// Binds `state` into every route in this router, producing an [`McpRouter<NewS>`].
+    /// Binds `state` into every route (and any configured [`Self::fallback`]) in this router,
+    /// producing an [`McpRouter<NewS>`].
     pub fn with_state<NewS>(self, state: S) -> McpRouter<NewS>
     where
         NewS: MaybeSend + 'static,
@@ -532,10 +622,32 @@ where
             })
             .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config }
+        let fallback = self.fallback.map(|inner_fb| {
+            let state = Arc::clone(&state);
+            let wrapped = ToolRoute::new_dyn(
+                Tool::new("__fallback", "", schema_for_empty_input()),
+                move |ctx: ToolCallContext<'_, NewS>| {
+                    let inner_fb = Arc::clone(&inner_fb);
+                    let state = Arc::clone(&state);
+                    Box::pin(async move {
+                        let mut params = CallToolRequestParams::new(ctx.name);
+                        params.arguments = ctx.arguments;
+                        params.input_responses = ctx.input_responses;
+                        params.request_state = ctx.request_state;
+                        let inner_ctx =
+                            ToolCallContext::new(state.as_ref(), params, ctx.request_context);
+                        (inner_fb)(inner_ctx).await
+                    })
+                },
+            );
+            wrapped.call
+        });
+
+        McpRouter { routes, groups: self.groups, config: self.config, fallback }
     }
 
-    /// Maps an outer state `Outer` to `&S` for every route in this router.
+    /// Maps an outer state `Outer` to `&S` for every route (and any configured [`Self::fallback`])
+    /// in this router.
     pub fn map_state<Outer, F>(self, mapper: F) -> McpRouter<Outer>
     where
         Outer: MaybeSend + 'static,
@@ -566,7 +678,29 @@ where
             })
             .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config }
+        let fallback = self.fallback.map(|inner_fb| {
+            let mapper = mapper.clone();
+            let wrapped = ToolRoute::new_dyn(
+                Tool::new("__fallback", "", schema_for_empty_input()),
+                move |ctx: ToolCallContext<'_, Outer>| {
+                    let inner_fb = Arc::clone(&inner_fb);
+                    let mapper = mapper.clone();
+                    Box::pin(async move {
+                        let inner_service = mapper(ctx.service);
+                        let mut params = CallToolRequestParams::new(ctx.name);
+                        params.arguments = ctx.arguments;
+                        params.input_responses = ctx.input_responses;
+                        params.request_state = ctx.request_state;
+                        let inner_ctx =
+                            ToolCallContext::new(inner_service, params, ctx.request_context);
+                        (inner_fb)(inner_ctx).await
+                    })
+                },
+            );
+            wrapped.call
+        });
+
+        McpRouter { routes, groups: self.groups, config: self.config, fallback }
     }
 }
 
@@ -612,14 +746,21 @@ where
     }
 
     /// Fallible variant of [`Self::into_server_with_state`].
-    pub fn try_into_server_with_state(self, state: S) -> Result<McpServer<S>, RouterError>
+    pub fn try_into_server_with_state(mut self, state: S) -> Result<McpServer<S>, RouterError>
     where
         S: Sync,
     {
         let config = self.build_server_config();
         let manifest = Arc::new(self.manifest());
+        let fallback = self.fallback.take();
         let router = self.try_into_tool_router()?;
-        Ok(McpServer { router: Arc::new(router), state: Arc::new(state), config, manifest })
+        Ok(McpServer {
+            router: Arc::new(router),
+            state: Arc::new(state),
+            config,
+            manifest,
+            fallback,
+        })
     }
 }
 

@@ -3,8 +3,8 @@
 //!
 //! Enabled via the `codemode` Cargo feature (plus optional `codemode-zh` for Jieba Chinese
 //! segmentation). Compiles its [`Catalog`] synchronously from [`crate::RouterManifest`] so
-//! [`crate::Exposure`] and group descriptions flow directly from [`crate::McpRouter`] without
-//! polluting `Tool._meta`.
+//! [`crate::Exposure`], group summaries, and group descriptions flow directly from
+//! [`crate::McpRouter`] without polluting `Tool._meta`.
 
 pub mod browse;
 pub mod catalog;
@@ -38,9 +38,10 @@ use crate::{McpRouter, RouterError, Separator};
 impl McpRouter<()> {
     /// Compiles this stateless router into a built-in [`CodeMode`] server.
     ///
-    /// Automatically reads all group descriptions from [`Self::description`] and all
-    /// resolved per-tool/per-group [`Exposure`] policies from [`crate::RouterManifest`],
-    /// and validates the compiled catalog synchronously.
+    /// Automatically reads all group summaries/descriptions from [`Self::summary`] /
+    /// [`Self::description`] and all resolved per-tool/per-group [`Exposure`] policies from
+    /// [`crate::RouterManifest`], coordinates `inject_instructions` so group overviews are
+    /// never duplicated, and validates the compiled catalog synchronously.
     ///
     /// Requires [`Separator::Dot`] so tool paths map 1:1 to `tools.<group>.<action>` in
     /// the JavaScript sandbox.
@@ -59,8 +60,12 @@ impl McpRouter<()> {
 
     /// Compiles this stateless router into a [`CodeMode`] server with custom
     /// [`CodeModeBuilder`] configuration, validating the compiled catalog immediately.
+    ///
+    /// Automatically suppresses the inner router's own group-list injection so `CodeMode`
+    /// injects the top-level group overview at most once (honoring [`Self::inject_instructions`]
+    /// as the initial default for [`CodeModeBuilder::inject_instructions`]).
     pub fn try_into_codemode_with(
-        self,
+        mut self,
         configure: impl FnOnce(CodeModeBuilder) -> CodeModeBuilder,
     ) -> Result<CodeMode, RouterError> {
         if self.config.separator != Separator::Dot {
@@ -69,8 +74,12 @@ impl McpRouter<()> {
             });
         }
 
+        let router_inject = self.config.inject_instructions;
+        self.config.inject_instructions = false;
+
         let server = self.try_into_server()?;
-        let code_mode = configure(CodeMode::builder(server)).build();
+        let code_mode =
+            configure(CodeMode::builder(server).inject_instructions(router_inject)).build();
         if !code_mode.catalog().validation_errors.is_empty() {
             return Err(RouterError::CodeModeValidation {
                 errors: code_mode.catalog().validation_errors.clone(),
