@@ -266,8 +266,8 @@ fn tokenize(src: &str) -> Vec<Token> {
         }
 
         // Multi-char punctuation
-        let two = if i + 1 < len { &src[i..i + 2] } else { "" };
-        let three = if i + 2 < len { &src[i..i + 3] } else { "" };
+        let two = if i + 1 < len && src.is_char_boundary(i + 2) { &src[i..i + 2] } else { "" };
+        let three = if i + 2 < len && src.is_char_boundary(i + 3) { &src[i..i + 3] } else { "" };
         if matches!(three, "===" | "!==" | "..." | ">>>" | "<<=" | ">>=" | "??=" | "&&=" | "||=") {
             i += 3;
         } else if matches!(
@@ -1047,6 +1047,18 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
         let js_in = "const a = cond ? 1 : 2;\nconst obj = { key: 'val', nested: { n: 3 } };\nreturn { a, obj };";
         let js_out = preprocess_code(js_in, true);
         assert_eq!(js_in, js_out);
+    }
+
+    #[test]
+    fn preserves_utf8_after_ascii_punctuation() {
+        let cases = [
+            r#"return await tools.x(["浙江大学"]);"#,
+            r#"return { name: "浙江大学", city: "東京" };"#,
+            r#"const names = ("浙江大学", "浙江大学");"#,
+        ];
+        for source in cases {
+            assert_eq!(preprocess_code(source, true), source);
+        }
     }
 
     #[test]
