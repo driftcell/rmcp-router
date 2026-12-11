@@ -1,5 +1,9 @@
 # `rmcp-router`
 
+[![CI](https://github.com/driftcell/rmcp-router/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/driftcell/rmcp-router/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/rmcp-router.svg)](https://crates.io/crates/rmcp-router)
+[![docs.rs](https://docs.rs/rmcp-router/badge.svg)](https://docs.rs/rmcp-router)
+
 Axum-style hierarchical tool routing, first-class exposure control, manifest introspection, and optional built-in Code Mode for [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 3.13+ MCP servers.
 
 - **Edition**: Rust 2024
