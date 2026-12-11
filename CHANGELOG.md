@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/driftcell/rmcp-router/compare/v0.3.0...v0.4.0) - 2026-12-11
+
+### Added
+
+- *(router)* [**breaking**] add search metadata to tool routes ([#14](https://github.com/driftcell/rmcp-router/pull/14))
+
 ## [0.3.0](https://github.com/driftcell/rmcp-router/compare/v0.2.0...v0.3.0) - 2026-12-11
 
 ### Added
