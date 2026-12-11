@@ -43,4 +43,18 @@ pub enum RouterError {
         /// The separator string configured on the router.
         found: &'static str,
     },
+
+    /// Code Mode catalog validation failed when compiling the router manifest.
+    #[cfg(feature = "codemode")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode")))]
+    #[error("codemode catalog validation failed ({} error(s)): {}", errors.len(), format_validation_errors(errors))]
+    CodeModeValidation {
+        /// Structural validation errors detected in the compiled catalog.
+        errors: Vec<crate::codemode::ValidationError>,
+    },
+}
+
+#[cfg(feature = "codemode")]
+fn format_validation_errors(errors: &[crate::codemode::ValidationError]) -> String {
+    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }

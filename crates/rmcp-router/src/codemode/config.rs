@@ -1,229 +1,22 @@
 //! Configuration types and builders for catalogs, discovery, execution, and rendering.
 //!
-//! Most applications configure the wrapper fluently through [`CodeModeBuilder`](crate::codemode::CodeModeBuilder)
-//! rather than constructing [`CodeModeConfig`] field by field. The standalone builders are useful
-//! when a configuration is shared between servers or tests.
+//! Most applications configure Code Mode fluently through [`CodeModeBuilder`](crate::codemode::CodeModeBuilder)
+//! via [`crate::McpRouter::try_into_codemode_with`] rather than constructing [`CodeModeConfig`]
+//! field by field.
 //!
 //! # Exposure and precedence
 //!
-//! [`Exposure`] controls three independent surfaces. Its default is code-mode-only so wrapping a
-//! server does not continue to expose every full schema through `tools/list`. Builder overrides
-//! take precedence over router/tool-level [`Exposure`] declarations, which take precedence over
-//! [`CodeModeConfig::default_exposure`]. Later matching override rules win.
-//!
-//! # Defaults and mutation
-//!
-//! Each configuration type documents its defaults and normalization. Builders clamp only the
-//! values explicitly documented; they do not perform catalog validation. Changing a Rust
-//! configuration value after a [`Catalog`](crate::codemode::Catalog) has been built does not retroactively
-//! update that catalog's search index, generated declarations, or bindings. Install the new
-//! configuration when constructing the wrapper and invalidate/rebuild catalogs when tool data or
-//! request-specific inputs change.
-//!
-//! # Feature-independent configuration
-//!
-//! [`SearchConfig`] and [`ExecutionConfig`] exist in every feature combination so applications can
-//! share setup code. Search settings affect the built-in index only with `search`; Jieba settings
-//! additionally require `search-zh`. Execution settings are a contract passed to custom executors
-//! even without `quickjs`.
+//! [`Exposure`] controls three independent surfaces. Per-tool and per-group exposure policies are
+//! declared on [`crate::McpRouter`] and `#[tool_fn(exposure = ...)]` and read directly from
+//! [`crate::RouterManifest`]. Any route without an explicit exposure falls back to
+//! [`CodeModeConfig::default_exposure`] (default [`Exposure::CODE_MODE_ONLY`]).
 
-use std::collections::BTreeMap;
-use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
-use rmcp::service::{RequestContext, RoleServer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::Exposure;
-
-/// Shared closure that splits a raw MCP tool name into `[group..., function]` segments.
-///
-/// Used by [`NamespaceStrategy::Custom`]. Returned segments are filtered for emptiness and then
-/// sanitized by declaration generation; an empty result falls back to one flat raw-name segment.
-pub type NamespaceSplitter = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
-
-/// Shared closure extracting a tenant/session cache key from an incoming server request.
-///
-/// Return `None` to build that request's catalog without cross-request caching. Keys must not mix
-/// callers that can receive different tool sets or authorization scopes.
-pub type CatalogKeyExtractor =
-    Arc<dyn Fn(&RequestContext<RoleServer>) -> Option<String> + Send + Sync>;
-
-/// Caching scope for a compiled tool [`Catalog`](crate::codemode::Catalog).
-///
-/// | Scope | Behavior | Choose when |
-/// | --- | --- | --- |
-/// | `Global` (default) | Lazily builds one snapshot shared by requests and clones | The inner tool set is stable or explicitly invalidated |
-/// | `PerRequest` | Rebuilds for every operation that needs a catalog; no cross-request reuse | Tools vary by caller/request and caching would be unsafe |
-/// | `Keyed` | Builds and caches by tenant/session key, with bounded entries | A bounded number of callers have distinct stable tool sets |
-///
-/// For keyed catalogs, `None` from the extractor means an uncached build, `max_entries = 0` is
-/// treated as one, and eviction at capacity is arbitrary rather than LRU. Concurrent cold
-/// requests may perform duplicate builds; invalidation does not cancel builds already in flight.
-/// Size `max_entries` for the expected active tenants; for unbounded or untrusted key cardinality,
-/// `PerRequest` avoids retaining attacker-selected keys and is often safer.
-///
-/// ```rust
-/// use rmcp_router::codemode::CatalogScope;
-///
-/// fn tenant_scope() -> CatalogScope {
-///     CatalogScope::keyed(
-///         |_context| todo!("extract a stable tenant key from the request"),
-///         32,
-///     )
-/// }
-/// ```
-///
-/// # `get_tool` limitation
-///
-/// `ServerHandler::get_tool` is synchronous and has no request context. For `PerRequest` and
-/// `Keyed`, it reports context-free exposure policy—meta-tools plus tools whose statically
-/// resolved exposure is direct—rather than a tenant's exact `list_tools` set.
-#[derive(Clone, Default)]
-pub enum CatalogScope {
-    /// Single process-wide cached catalog shared across all requests (default).
-    #[default]
-    Global,
-    /// Rebuild the catalog on every request without cross-request caching.
-    PerRequest,
-    /// Cache compiled catalogs keyed by an extractor closure (e.g. tenant or session ID).
-    ///
-    /// When `extractor` returns `None`, the catalog is built for that request without caching.
-    /// `max_entries` bounds the in-memory cache size; zero is treated as one.
-    Keyed {
-        /// Closure extracting a cache key from the incoming `RequestContext`.
-        extractor: CatalogKeyExtractor,
-        /// Maximum number of distinct keys retained in memory.
-        max_entries: usize,
-    },
-}
-
-impl CatalogScope {
-    /// Convenience constructor for [`CatalogScope::Global`].
-    #[must_use]
-    pub const fn global() -> Self {
-        Self::Global
-    }
-
-    /// Convenience constructor for [`CatalogScope::PerRequest`].
-    #[must_use]
-    pub const fn per_request() -> Self {
-        Self::PerRequest
-    }
-
-    /// Convenience constructor for [`CatalogScope::Keyed`].
-    #[must_use]
-    pub fn keyed<F>(extractor: F, max_entries: usize) -> Self
-    where
-        F: Fn(&RequestContext<RoleServer>) -> Option<String> + Send + Sync + 'static,
-    {
-        Self::Keyed { extractor: Arc::new(extractor), max_entries: max_entries.max(1) }
-    }
-}
-
-impl fmt::Debug for CatalogScope {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Global => f.write_str("Global"),
-            Self::PerRequest => f.write_str("PerRequest"),
-            Self::Keyed { max_entries, .. } => {
-                f.debug_struct("Keyed").field("max_entries", max_entries).finish()
-            }
-        }
-    }
-}
-
-/// Strategy for grouping raw MCP tool names into JavaScript/TypeScript namespaces.
-///
-/// The default splits on `.`: `github.pr.create` becomes `tools.github.pr.create(...)`.
-/// Splitting happens before identifier sanitization. Empty delimiter segments are removed; an
-/// empty delimiter behaves like [`NamespaceStrategy::Flat`], and an empty custom result falls
-/// back to the raw name as one segment.
-///
-/// ```rust
-/// use rmcp_router::codemode::NamespaceStrategy;
-///
-/// assert_eq!(
-///     NamespaceStrategy::default().split("github.pr.create"),
-///     ["github", "pr", "create"],
-/// );
-/// let slash = NamespaceStrategy::custom(|name| {
-///     name.split('/').map(str::to_string).collect::<Vec<_>>()
-/// });
-/// assert_eq!(slash.split("github/pr/create"), ["github", "pr", "create"]);
-/// ```
-#[derive(Clone)]
-pub enum NamespaceStrategy {
-    /// Split tool names on a delimiter (default `"."`) into nested namespaces.
-    ///
-    /// Example: `"github.pr.create"` becomes `tools.github.pr.create(...)`.
-    Delimiter(String),
-
-    /// Keep every tool flat under the root namespace without nested sub-namespaces.
-    ///
-    /// Example: `"github-list-pr"` becomes `tools.github_list_pr(...)`.
-    Flat,
-
-    /// Custom path splitter returning `[group_segments..., function_name]`.
-    ///
-    /// If the closure returns an empty `Vec`, the raw tool name is used as a single flat segment.
-    Custom(NamespaceSplitter),
-}
-
-impl NamespaceStrategy {
-    /// Convenience constructor for [`NamespaceStrategy::Delimiter`].
-    #[must_use]
-    pub fn delimiter(sep: impl Into<String>) -> Self {
-        Self::Delimiter(sep.into())
-    }
-
-    /// Convenience constructor for [`NamespaceStrategy::Flat`].
-    #[must_use]
-    pub const fn flat() -> Self {
-        Self::Flat
-    }
-
-    /// Convenience constructor for [`NamespaceStrategy::Custom`].
-    #[must_use]
-    pub fn custom<F>(f: F) -> Self
-    where
-        F: Fn(&str) -> Vec<String> + Send + Sync + 'static,
-    {
-        Self::Custom(Arc::new(f))
-    }
-
-    /// Splits a raw MCP name into unsanitized `[group..., function]` segments.
-    ///
-    /// Use [`sanitize_identifier`](crate::codemode::schema::sanitize_identifier) on each result when constructing
-    /// declarations manually. Empty returned segments are filtered.
-    #[must_use]
-    pub fn split(&self, raw_name: &str) -> Vec<String> {
-        match self {
-            Self::Delimiter(sep) if !sep.is_empty() => {
-                let parts: Vec<String> = raw_name
-                    .split(sep.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .collect();
-                if parts.is_empty() { vec![raw_name.to_string()] } else { parts }
-            }
-            Self::Delimiter(_) | Self::Flat => vec![raw_name.to_string()],
-            Self::Custom(f) => {
-                let parts: Vec<String> =
-                    f(raw_name).into_iter().filter(|s| !s.is_empty()).collect();
-                if parts.is_empty() { vec![raw_name.to_string()] } else { parts }
-            }
-        }
-    }
-}
-
-impl Default for NamespaceStrategy {
-    fn default() -> Self {
-        Self::Delimiter(".".to_string())
-    }
-}
 
 pub(crate) fn normalize_group_key(raw: &str) -> String {
     let mut key = raw.trim();
@@ -242,16 +35,6 @@ pub(crate) fn normalize_group_key(raw: &str) -> String {
         key = stripped;
     }
     key.to_string()
-}
-
-impl fmt::Debug for NamespaceStrategy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Delimiter(sep) => f.debug_tuple("Delimiter").field(sep).finish(),
-            Self::Flat => f.write_str("Flat"),
-            Self::Custom(_) => f.write_str("Custom(<fn>)"),
-        }
-    }
 }
 
 /// Output verbosity for `search_tools`.
@@ -333,7 +116,7 @@ impl Default for Bm25fWeights {
 /// replace the other. Chinese fields remain present without `search-zh` but have no effect.
 ///
 /// A built [`CodeMode`](crate::codemode::CodeMode) has immutable configuration. To apply a different search
-/// configuration, construct a new wrapper or call [`Catalog::build`](crate::codemode::Catalog::build) with
+/// configuration, construct a new wrapper or call [`Catalog::from_manifest`](crate::codemode::Catalog::from_manifest) with
 /// the new configuration. Catalog invalidation only refreshes tool data under the existing
 /// configuration.
 #[derive(Debug, Clone)]
@@ -812,94 +595,19 @@ impl RenderConfigBuilder {
     }
 }
 
-/// Ordered exposure override for exact names and prefix patterns.
-///
-/// Patterns match original MCP tool names, not sanitized JavaScript paths:
-///
-/// | Pattern | Meaning |
-/// | --- | --- |
-/// | `*` | Every tool |
-/// | `github.*` | `github` itself or names below `github` using the configured delimiter |
-/// | `github*` | Raw string prefix match, including names such as `github-enterprise.list` |
-/// | Anything else | Exact tool name |
-///
-/// Later matching rules in [`CodeModeConfig::exposure_overrides`] take precedence over earlier
-/// rules, tool metadata, and the default exposure.
-///
-/// ```rust
-/// use rmcp_router::codemode::{Exposure, ExposureRule};
-///
-/// let rule = ExposureRule { pattern: "github.*".into(), exposure: Exposure::ALL };
-/// assert!(rule.matches("github.pr.create", Some(".")));
-/// assert!(rule.matches("github", Some(".")));
-/// assert!(!rule.matches("github-enterprise.list", Some(".")));
-/// ```
-#[derive(Debug, Clone)]
-pub struct ExposureRule {
-    /// Exact tool name or prefix glob such as `"github.*"` or `"github.pr.*"`.
-    pub pattern: String,
-    /// Exposure applied when the rule matches.
-    pub exposure: Exposure,
-}
-
-impl ExposureRule {
-    /// Checks a raw MCP tool name using an optional namespace delimiter.
-    ///
-    /// `None` defaults the `prefix.*` form to `.`. This method performs matching only; it does not
-    /// apply exposure precedence or validate the configured exposure.
-    #[must_use]
-    pub fn matches(&self, tool_name: &str, delimiter: Option<&str>) -> bool {
-        if self.pattern == "*" {
-            return true;
-        }
-        if let Some(prefix) = self.pattern.strip_suffix(".*") {
-            let sep = delimiter.unwrap_or(".");
-            if tool_name == prefix {
-                return true;
-            }
-            return tool_name.strip_prefix(prefix).is_some_and(|rest| rest.starts_with(sep));
-        }
-        if let Some(prefix) = self.pattern.strip_suffix('*') {
-            return tool_name.starts_with(prefix);
-        }
-        tool_name == self.pattern
-    }
-}
-
 /// Complete immutable configuration used by [`CodeMode`](crate::codemode::CodeMode).
 ///
-/// The defaults are root namespace `tools`, dot-delimited groups,
-/// [`Exposure::CODE_MODE_ONLY`], no overrides, [`CatalogScope::Global`], at most 100 inner
-/// `list_tools` pages, no group descriptions, a browse inline limit of 5, at most 20 browse
-/// entries, instruction injection enabled, and the defaults of [`MetaToolsConfig`],
-/// [`SearchConfig`], [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or the more
-/// convenient [`CodeModeBuilder`](crate::codemode::CodeModeBuilder) for construction.
-///
-/// Exposure precedence is last matching override, then tool metadata, then `default_exposure`.
-/// Building this value does not validate the namespace or tools. Use explicit catalog validation
-/// to reject invalid roots, collisions, unreachable exposure, or dangling schema references.
+/// The defaults are root namespace `tools`, [`Exposure::CODE_MODE_ONLY`] for routes without an
+/// explicit [`crate::McpRouter`] exposure, a browse inline limit of 5, at most 20 browse entries,
+/// instruction injection enabled, and the defaults of [`MetaToolsConfig`], [`SearchConfig`],
+/// [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or
+/// [`CodeModeBuilder`](crate::codemode::CodeModeBuilder) for construction.
 #[derive(Debug, Clone)]
 pub struct CodeModeConfig {
     /// Root JS/TS namespace (default `"tools"`).
     pub namespace: String,
-    /// Strategy for splitting tool names into nested namespaces.
-    pub namespace_strategy: NamespaceStrategy,
-    /// Default exposure for tools without a `Tool.meta` or builder override.
+    /// Default exposure for routes without an explicit or group-inherited [`Exposure`].
     pub default_exposure: Exposure,
-    /// Ordered exposure overrides (later rules win).
-    pub exposure_overrides: Vec<ExposureRule>,
-    /// Caching scope for the compiled tool catalog (default [`CatalogScope::Global`]).
-    pub catalog_scope: CatalogScope,
-    /// Maximum inner `list_tools` pages followed during one catalog build (default 100).
-    ///
-    /// The builder clamps this to at least one. The limit bounds work against misbehaving
-    /// pagination; once it is reached, later cursor pages are not included in that catalog.
-    pub max_list_pages: usize,
-    /// Descriptions for group prefixes, keyed by their dotted JavaScript path without the root.
-    ///
-    /// Keys are normalized by builders and iterated deterministically. Descriptions are used by
-    /// hierarchical browsing and the optional top-level server-instructions overview.
-    pub group_descriptions: BTreeMap<String, String>,
     /// Maximum number of visible tools that browse mode expands directly to full definitions.
     /// Zero disables this short-circuit. Defaults to 5.
     pub browse_inline_limit: usize,
@@ -921,12 +629,7 @@ impl Default for CodeModeConfig {
     fn default() -> Self {
         Self {
             namespace: "tools".to_string(),
-            namespace_strategy: NamespaceStrategy::default(),
             default_exposure: Exposure::CODE_MODE_ONLY,
-            exposure_overrides: Vec::new(),
-            catalog_scope: CatalogScope::Global,
-            max_list_pages: 100,
-            group_descriptions: BTreeMap::new(),
             browse_inline_limit: 5,
             browse_max_entries: 20,
             inject_instructions: true,
@@ -944,17 +647,6 @@ impl CodeModeConfig {
     pub fn builder() -> CodeModeConfigBuilder {
         CodeModeConfigBuilder::default()
     }
-
-    /// Returns the delimiter only for a non-empty [`NamespaceStrategy::Delimiter`].
-    ///
-    /// Flat, custom, and empty-delimiter strategies return `None`.
-    #[must_use]
-    pub fn delimiter(&self) -> Option<&str> {
-        match &self.namespace_strategy {
-            NamespaceStrategy::Delimiter(s) if !s.is_empty() => Some(s.as_str()),
-            _ => None,
-        }
-    }
 }
 
 /// Builder for [`CodeModeConfig`].
@@ -971,66 +663,10 @@ impl CodeModeConfigBuilder {
         self
     }
 
-    /// Sets the [`NamespaceStrategy`].
-    #[must_use]
-    pub fn namespace_strategy(mut self, strategy: NamespaceStrategy) -> Self {
-        self.inner.namespace_strategy = strategy;
-        self
-    }
-
-    /// Sets the default [`Exposure`] for unannotated tools.
+    /// Sets the default [`Exposure`] for routes without an explicit exposure on the router.
     #[must_use]
     pub fn default_exposure(mut self, exposure: Exposure) -> Self {
         self.inner.default_exposure = exposure;
-        self
-    }
-
-    /// Appends an override for an exact tool name or prefix pattern.
-    ///
-    /// Later appended rules win when several rules match. See [`ExposureRule`] for pattern syntax.
-    #[must_use]
-    pub fn override_exposure(mut self, pattern: impl Into<String>, exposure: Exposure) -> Self {
-        self.inner.exposure_overrides.push(ExposureRule { pattern: pattern.into(), exposure });
-        self
-    }
-
-    /// Sets the [`CatalogScope`] controlling multi-tenant / per-request catalog caching.
-    #[must_use]
-    pub fn catalog_scope(mut self, scope: CatalogScope) -> Self {
-        self.inner.catalog_scope = scope;
-        self
-    }
-
-    /// Sets the maximum inner `list_tools` pages followed per build, clamped to at least one.
-    #[must_use]
-    pub fn max_list_pages(mut self, max_pages: usize) -> Self {
-        self.inner.max_list_pages = max_pages.max(1);
-        self
-    }
-
-    /// Adds or replaces a group description. Trailing glob and separator characters are removed.
-    #[must_use]
-    pub fn group_description(
-        mut self,
-        prefix: impl Into<String>,
-        description: impl Into<String>,
-    ) -> Self {
-        let key = normalize_group_key(&prefix.into());
-        self.inner.group_descriptions.insert(key, description.into());
-        self
-    }
-
-    /// Adds or replaces group descriptions from an iterator.
-    #[must_use]
-    pub fn group_descriptions<I, K, V>(mut self, descriptions: I) -> Self
-    where
-        I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
-    {
-        for (prefix, description) in descriptions {
-            self = self.group_description(prefix, description);
-        }
         self
     }
 

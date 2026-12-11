@@ -1,36 +1,26 @@
-//! Compiled tool catalogs, exposure resolution, generated bindings, and validation.
+//! Compiled tool catalogs, generated bindings, and build-time validation.
 //!
-//! A [`Catalog`] is an immutable snapshot derived from raw rmcp tools and [`CodeModeConfig`].
-//! [`CodeMode`](crate::codemode::CodeMode) normally builds and caches it automatically. Use this module
-//! directly for preflight validation, snapshots, standalone declaration generation, or custom
-//! server integration.
+//! A [`Catalog`] is an immutable snapshot compiled synchronously from a [`RouterManifest`] and
+//! [`CodeModeConfig`]. [`CodeMode`](crate::codemode::CodeMode) builds it once during
+//! construction, so there is no lazy `list_tools` fetch or runtime lock contention.
 //!
 //! # Compilation pipeline
 //!
-//! 1. Resolve exposure as last matching builder override, tool metadata, then default.
-//! 2. Split and sanitize JavaScript paths and collect searchable groups.
-//! 3. Build direct tools, code-mode bindings, meta-tool declarations, and the search index.
+//! 1. Resolve each route's [`Exposure`] from [`crate::RouteInfo::resolved_exposure`] using
+//!    [`CodeModeConfig::default_exposure`] as the fallback.
+//! 2. Collect group descriptions directly from [`RouterManifest::groups`].
+//! 3. Sanitize dot-separated path segments and build direct tools, code-mode bindings,
+//!    meta-tool declarations, and the BM25F search index.
 //! 4. Record invalid roots, unreachable exposure, path collisions, and dangling schema references
 //!    in [`Catalog::validation_errors`].
-//!
-//! Construction returns a catalog even when validation errors exist; serving does not
-//! automatically reject that snapshot. Call [`CodeMode::validate_tools`](crate::codemode::CodeMode::validate_tools)
-//! or inspect `validation_errors` when invalid input must be fatal.
-//!
-//! # Feature-dependent search
-//!
-//! With `search`, [`Catalog::build`] accepts a third `Option<Arc<dyn ToolSearcher>>` argument and
-//! the catalog has a `Catalog::searcher` field. `None` builds BM25F from the searchable entries;
-//! a supplied custom backend is stored as-is. Without `search`, `Catalog::build(raw_tools,
-//! config)` has two arguments and no searcher field. The search meta-tool definition is still
-//! compiled internally but is not exposed by the server without the feature.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use rmcp::model::{Tool, ToolAnnotations};
 
-use crate::codemode::config::{CodeModeConfig, Exposure};
+use crate::RouterManifest;
+use crate::codemode::config::{CodeModeConfig, Exposure, normalize_group_key};
 use crate::codemode::error::ValidationError;
 use crate::codemode::runtime::ToolBinding;
 use crate::codemode::schema::{
@@ -40,12 +30,9 @@ use crate::codemode::schema::{
 use crate::codemode::search::{Bm25fSearcher, IndexedTool, ToolSearcher};
 
 /// A single resolved tool entry inside [`Catalog`].
-///
-/// `tool` retains the original declaration, including internal exposure metadata. Only
-/// [`Catalog::direct_tools`] has that metadata stripped for wire output.
 #[derive(Debug, Clone)]
 pub struct CatalogEntry {
-    /// Original tool declaration from the wrapped `ServerHandler`.
+    /// Complete MCP tool declaration from [`crate::RouteInfo`].
     pub tool: Tool,
     /// Effective resolved [`Exposure`].
     pub exposure: Exposure,
@@ -59,13 +46,13 @@ pub struct CatalogEntry {
     pub annotation_badges: Vec<String>,
 }
 
-/// Summary returned by explicit catalog validation.
+/// Summary returned by catalog validation.
 ///
 /// `top_level_groups` counts searchable tools only; direct-only and internal-code-only tools do
 /// not contribute to these discovery hints.
 #[derive(Debug, Clone)]
 pub struct ValidationReport {
-    /// Total tools discovered from the inner `ServerHandler`.
+    /// Total tools compiled from [`RouterManifest`].
     pub total_tools: usize,
     /// Number of tools exposed directly in `tools/list`.
     pub direct_tools: usize,
@@ -77,24 +64,19 @@ pub struct ValidationReport {
     pub top_level_groups: BTreeMap<String, usize>,
 }
 
-/// Immutable compiled snapshot of an inner server's tools.
-///
-/// Entries are keyed by original MCP name. Direct tools have internal metadata removed, code-mode
-/// bindings contain only `code_mode = true` tools, and group counts contain only searchable tools.
-/// Validation errors are retained alongside otherwise usable data so callers can choose whether
-/// to reject or inspect the snapshot.
+/// Immutable compiled snapshot derived directly from a [`RouterManifest`].
 pub struct Catalog {
-    /// All resolved entries by original MCP tool name.
+    /// All resolved entries keyed by original MCP tool name.
     pub entries: HashMap<String, CatalogEntry>,
     /// Tools visible in `tools/list`.
     pub direct_tools: Vec<Tool>,
     /// Tool bindings passed into [`crate::codemode::runtime::CodeExecutor`].
     pub code_mode_bindings: Vec<ToolBinding>,
+    /// Group descriptions collected from [`RouterManifest::groups`], keyed by dotted group path.
+    pub group_descriptions: BTreeMap<String, String>,
     /// Top-level group counts for searchable tools (sorted alphabetically).
     pub top_level_groups: BTreeMap<String, usize>,
     /// Synthesized discovery meta-tool definition.
-    ///
-    /// Built in every feature combination, but exposed by `CodeMode` only with `search`.
     pub search_meta_tool: Tool,
     /// Synthesized `execute_code` meta-tool definition.
     pub execute_meta_tool: Tool,
@@ -105,19 +87,16 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Compiles raw rmcp tool definitions with `config`.
+    /// Compiles a [`RouterManifest`] with `config` and an optional custom [`ToolSearcher`].
     ///
-    /// Validation problems are collected in [`Catalog::validation_errors`]; this function does
-    /// not return `Result` or silently repair collisions.
+    /// Pass `None` as `custom_searcher` to build the default BM25F index over searchable entries,
+    /// or `Some(searcher)` to plug in a prepared backend.
     ///
-    /// # Feature-dependent signature
-    ///
-    /// With `search`, pass `None` as the third argument for BM25F or `Some(custom)` to store a
-    /// prepared backend unchanged. Without `search`, call `Catalog::build(raw_tools, config)`.
-    /// A custom backend is not rebuilt from `raw_tools` and should be indexed appropriately.
+    /// Validation problems are collected in [`Catalog::validation_errors`] rather than silently
+    /// repaired.
     #[must_use]
-    pub fn build(
-        raw_tools: Vec<Tool>,
+    pub fn from_manifest(
+        manifest: &RouterManifest,
         config: &CodeModeConfig,
         custom_searcher: Option<Arc<dyn ToolSearcher>>,
     ) -> Self {
@@ -129,27 +108,41 @@ impl Catalog {
         }
 
         let root_ident = sanitize_identifier(&config.namespace);
-        let delimiter = config.delimiter();
 
-        let mut entries = HashMap::with_capacity(raw_tools.len());
+        let mut group_descriptions = BTreeMap::new();
+        for group in &manifest.groups {
+            if let Some(desc) = &group.description {
+                let sanitized_path = group
+                    .segments
+                    .iter()
+                    .map(|s| sanitize_identifier(s))
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let key = normalize_group_key(&sanitized_path);
+                if !key.is_empty() {
+                    group_descriptions.insert(key, desc.clone());
+                }
+            }
+        }
+
+        let mut entries = HashMap::with_capacity(manifest.routes.len());
         let mut direct_tools = Vec::new();
         let mut code_mode_bindings = Vec::new();
         let mut top_level_groups: BTreeMap<String, usize> = BTreeMap::new();
         let mut indexed_tools = Vec::new();
 
-        // Track sanitized path -> original MCP name for collision detection.
         let mut path_owners: HashMap<String, String> = HashMap::new();
         let mut all_paths: Vec<(Vec<String>, String, String)> = Vec::new();
 
-        for tool in raw_tools {
-            let exposure = resolve_exposure(&tool, config, delimiter);
+        for route in &manifest.routes {
+            let tool = route.tool.clone();
+            let exposure = route.resolved_exposure(config.default_exposure);
             if !exposure.is_valid() {
                 validation_errors.push(ValidationError::UnreachableSearchableTool {
                     tool: tool.name.to_string(),
                 });
             }
 
-            // Check dangling $refs in input & output schemas.
             for ref_str in find_dangling_refs(&tool.input_schema) {
                 validation_errors.push(ValidationError::DanglingSchemaRef {
                     tool: tool.name.to_string(),
@@ -167,9 +160,11 @@ impl Catalog {
                 }
             }
 
-            let raw_segments = config.namespace_strategy.split(tool.name.as_ref());
-            let sanitized_segments: Vec<String> =
-                raw_segments.iter().map(|s| sanitize_identifier(s)).collect();
+            let sanitized_segments: Vec<String> = if route.segments.is_empty() {
+                vec![sanitize_identifier(tool.name.as_ref())]
+            } else {
+                route.segments.iter().map(|s| sanitize_identifier(s)).collect()
+            };
 
             let group_segments = if sanitized_segments.len() > 1 {
                 sanitized_segments[..sanitized_segments.len() - 1].to_vec()
@@ -182,7 +177,6 @@ impl Catalog {
             path_segments.extend(sanitized_segments);
             let js_path = path_segments.join(".");
 
-            // Only check JS/TS namespace collisions for tools participating in search or code_mode.
             if exposure.search || exposure.code_mode {
                 if let Some(prev) = path_owners.get(&js_path) {
                     validation_errors.push(ValidationError::IdentifierCollision {
@@ -260,6 +254,7 @@ impl Catalog {
             entries,
             direct_tools,
             code_mode_bindings,
+            group_descriptions,
             top_level_groups,
             search_meta_tool,
             execute_meta_tool,
@@ -269,18 +264,11 @@ impl Catalog {
     }
 
     /// Generates declarations for original MCP `mcp_names` present in this snapshot.
-    ///
-    /// Unknown names are ignored. Names are split again using `config`'s namespace strategy;
-    /// structural type definitions are deduplicated by the declaration generator. Pass the same
-    /// configuration used to build the catalog for consistent paths.
     #[must_use]
     pub fn render_dts_for(&self, mcp_names: &[String], config: &CodeModeConfig) -> String {
         let tools: Vec<&Tool> =
             mcp_names.iter().filter_map(|name| self.entries.get(name).map(|e| &e.tool)).collect();
-        let opts = TsGenOptions {
-            root_namespace: config.namespace.clone(),
-            namespace_strategy: config.namespace_strategy.clone(),
-        };
+        let opts = TsGenOptions { root_namespace: config.namespace.clone() };
         generate_dts(&tools, &opts)
     }
 
@@ -310,21 +298,6 @@ impl Catalog {
     }
 }
 
-pub(crate) fn resolve_exposure(
-    tool: &Tool,
-    config: &CodeModeConfig,
-    delimiter: Option<&str>,
-) -> Exposure {
-    // Precedence: Builder overrides (last match wins) > Tool.meta > default_exposure
-    if let Some(rule) =
-        config.exposure_overrides.iter().rev().find(|r| r.matches(tool.name.as_ref(), delimiter))
-    {
-        return rule.exposure;
-    }
-
-    config.default_exposure
-}
-
 pub(crate) fn build_search_meta_tool(config: &CodeModeConfig) -> Tool {
     let description = config.meta_tools.search_tool_description.clone().unwrap_or_else(|| {
         format!(
@@ -345,8 +318,6 @@ pub(crate) fn build_search_meta_tool(config: &CodeModeConfig) -> Tool {
     let schema = rmcp::handler::server::tool::schema_for_type::<
         crate::codemode::search::SearchToolsParams,
     >();
-    #[cfg(any())]
-    let schema = Arc::new(rmcp::model::JsonObject::new());
 
     Tool::new(config.meta_tools.search_tool_name.clone(), description, schema).annotate(annotations)
 }
