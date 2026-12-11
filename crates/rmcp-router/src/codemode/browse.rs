@@ -1,0 +1,559 @@
+//! Pure hierarchical browsing over a request's filtered catalog snapshot.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::codemode::catalog::CatalogEntry;
+use crate::codemode::config::{CodeModeConfig, normalize_group_key};
+use crate::codemode::render::{BrowseSubgroupView, BrowseToolView, BrowseToolsView};
+use crate::codemode::runtime::execution_policy_allows;
+use crate::codemode::schema::sanitize_identifier;
+
+pub(crate) enum BrowseOutcome<'a> {
+    Inline(Vec<&'a CatalogEntry>),
+    Flat(Vec<&'a CatalogEntry>),
+    Level(BrowseToolsView),
+}
+
+pub(crate) fn entry_is_browsable(entry: &CatalogEntry, config: &CodeModeConfig) -> bool {
+    entry.exposure.search
+        && execution_policy_allows(entry.tool.annotations.as_ref(), &config.execution)
+}
+
+pub(crate) fn root_most_group_descriptions(
+    descriptions: &BTreeMap<String, String>,
+) -> Vec<(&str, &str)> {
+    descriptions
+        .iter()
+        .filter(|(prefix, _)| {
+            let segments = group_segments(prefix);
+            !segments.is_empty()
+                && !descriptions.keys().any(|candidate| {
+                    let ancestor = group_segments(candidate);
+                    !ancestor.is_empty()
+                        && ancestor.len() < segments.len()
+                        && segments.starts_with(&ancestor)
+                })
+        })
+        .map(|(prefix, description)| (prefix.as_str(), description.as_str()))
+        .collect()
+}
+
+pub(crate) fn browse<'a, I>(
+    entries: I,
+    raw_group: Option<&str>,
+    limit: Option<usize>,
+    config: &CodeModeConfig,
+) -> BrowseOutcome<'a>
+where
+    I: IntoIterator<Item = &'a CatalogEntry>,
+{
+    let root = sanitize_identifier(&config.namespace);
+    let without_root = raw_group
+        .map(str::trim)
+        .and_then(|group| group.strip_prefix(&format!("{root}.")))
+        .unwrap_or_else(|| raw_group.unwrap_or_default().trim());
+    let normalized = normalize_group_key(without_root);
+    let pattern: Vec<String> =
+        normalized.split('.').filter(|segment| !segment.is_empty()).map(str::to_string).collect();
+    let is_glob = pattern.iter().any(|segment| segment.contains('*'));
+
+    let mut matched: Vec<&CatalogEntry> = entries
+        .into_iter()
+        .filter(|entry| entry_is_browsable(entry, config))
+        .filter(|entry| {
+            let segments = tool_segments(entry);
+            if is_glob { matches_glob(segments, &pattern) } else { segments.starts_with(&pattern) }
+        })
+        .collect();
+    matched.sort_by(|left, right| {
+        tool_segments(left)
+            .cmp(tool_segments(right))
+            .then_with(|| left.tool.name.cmp(&right.tool.name))
+    });
+
+    if matched.is_empty() {
+        let prefix = (!pattern.is_empty()).then(|| pattern.join("."));
+        return BrowseOutcome::Level(BrowseToolsView {
+            prefix,
+            total_tools: 0,
+            subgroups: Vec::new(),
+            tools: Vec::new(),
+            total_entries: 0,
+            displayed_entries: 0,
+            search_tool_name: config.meta_tools.search_tool_name.clone(),
+        });
+    }
+
+    if config.browse_inline_limit > 0 && matched.len() <= config.browse_inline_limit {
+        return BrowseOutcome::Inline(matched);
+    }
+    if is_glob {
+        return BrowseOutcome::Flat(matched);
+    }
+
+    let collapsed = collapse_prefix(&pattern, &matched);
+    BrowseOutcome::Level(build_level(collapsed, &matched, limit, config))
+}
+
+fn group_segments(value: &str) -> Vec<&str> {
+    value.split('.').filter(|segment| !segment.is_empty()).collect()
+}
+
+fn tool_segments(entry: &CatalogEntry) -> &[String] {
+    entry.path_segments.get(1..).unwrap_or_default()
+}
+
+fn matches_glob(tool: &[String], pattern: &[String]) -> bool {
+    pattern.len() <= tool.len()
+        && pattern
+            .iter()
+            .zip(&tool[..pattern.len()])
+            .all(|(pattern, segment)| segment_matches(pattern, segment))
+}
+
+fn segment_matches(pattern: &str, segment: &str) -> bool {
+    let text: Vec<char> = segment.chars().collect();
+    let mut previous = vec![false; text.len() + 1];
+    previous[0] = true;
+
+    for token in pattern.chars() {
+        let mut current = vec![false; text.len() + 1];
+        if token == '*' {
+            current[0] = previous[0];
+            for index in 1..=text.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=text.len() {
+                current[index] = previous[index - 1] && token == text[index - 1];
+            }
+        }
+        previous = current;
+    }
+    previous[text.len()]
+}
+
+fn collapse_prefix(prefix: &[String], matched: &[&CatalogEntry]) -> Vec<String> {
+    let mut collapsed = prefix.to_vec();
+    loop {
+        if matched.iter().any(|entry| tool_segments(entry).len() == collapsed.len()) {
+            break;
+        }
+        let next: BTreeSet<&str> = matched
+            .iter()
+            .filter_map(|entry| tool_segments(entry).get(collapsed.len()))
+            .map(String::as_str)
+            .collect();
+        if next.len() != 1 {
+            break;
+        }
+        let segment = next.first().expect("one next segment");
+        let candidate_len = collapsed.len() + 1;
+        if matched.iter().any(|entry| tool_segments(entry).len() == candidate_len) {
+            break;
+        }
+        collapsed.push((*segment).to_string());
+    }
+    collapsed
+}
+
+fn build_level(
+    prefix: Vec<String>,
+    matched: &[&CatalogEntry],
+    limit: Option<usize>,
+    config: &CodeModeConfig,
+) -> BrowseToolsView {
+    let mut children: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
+    let mut direct = Vec::new();
+
+    for entry in matched {
+        let segments = tool_segments(entry);
+        if segments.len() == prefix.len() {
+            direct.push(*entry);
+        } else if let Some(segment) = segments.get(prefix.len()) {
+            children.entry(segment.clone()).or_default().push(*entry);
+        }
+    }
+
+    let mut subgroups = Vec::new();
+    for (segment, members) in children {
+        let mut child_prefix = prefix.clone();
+        child_prefix.push(segment);
+        for entry in &members {
+            if tool_segments(entry).len() == child_prefix.len() {
+                direct.push(*entry);
+            }
+        }
+        if !members.iter().any(|entry| tool_segments(entry).len() > child_prefix.len()) {
+            continue;
+        }
+
+        let collapsed = collapse_prefix(&child_prefix, &members);
+        let count =
+            members.iter().filter(|entry| tool_segments(entry).len() > collapsed.len()).count();
+        let child_names: BTreeSet<&str> = members
+            .iter()
+            .filter_map(|entry| tool_segments(entry).get(collapsed.len()))
+            .map(String::as_str)
+            .collect();
+        let children_preview: Vec<String> =
+            child_names.iter().take(5).map(|name| (*name).to_string()).collect();
+        let path = collapsed.join(".");
+        subgroups.push(BrowseSubgroupView {
+            description: config.group_descriptions.get(&path).cloned(),
+            path,
+            count,
+            remaining_children: child_names.len().saturating_sub(children_preview.len()),
+            children_preview,
+        });
+    }
+
+    subgroups.sort_by(|left, right| left.path.cmp(&right.path));
+    direct.sort_by(|left, right| {
+        tool_segments(left)
+            .cmp(tool_segments(right))
+            .then_with(|| left.tool.name.cmp(&right.tool.name))
+    });
+    let tools: Vec<BrowseToolView> = direct
+        .into_iter()
+        .map(|entry| BrowseToolView {
+            name: tool_segments(entry).join("."),
+            description: first_sentence(entry),
+        })
+        .collect();
+
+    let total_entries = subgroups.len() + tools.len();
+    let limit = limit.unwrap_or(config.browse_max_entries);
+    let subgroup_count = subgroups.len().min(limit);
+    let tool_count = tools.len().min(limit.saturating_sub(subgroup_count));
+    let displayed_entries = subgroup_count + tool_count;
+    let prefix = (!prefix.is_empty()).then(|| prefix.join("."));
+
+    BrowseToolsView {
+        prefix,
+        total_tools: matched.len(),
+        subgroups: subgroups.into_iter().take(subgroup_count).collect(),
+        tools: tools.into_iter().take(tool_count).collect(),
+        total_entries,
+        displayed_entries,
+        search_tool_name: config.meta_tools.search_tool_name.clone(),
+    }
+}
+
+fn first_sentence(entry: &CatalogEntry) -> String {
+    let description = entry
+        .tool
+        .description
+        .as_deref()
+        .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "(no description)".to_string());
+    let sentence_end = description
+        .char_indices()
+        .find_map(|(index, token)| {
+            matches!(token, '.' | '!' | '?' | '。' | '！' | '？')
+                .then_some(index + token.len_utf8())
+        })
+        .unwrap_or(description.len());
+    let sentence = &description[..sentence_end];
+    if sentence.chars().count() <= 100 {
+        sentence.to_string()
+    } else {
+        let mut truncated: String = sentence.chars().take(99).collect();
+        truncated.push('…');
+        truncated
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+
+    use super::*;
+    use crate::Exposure;
+
+    fn entry(name: &str, description: &str) -> CatalogEntry {
+        entry_with(name, description, Exposure::CODE_MODE_ONLY, None)
+    }
+
+    fn entry_with(
+        name: &str,
+        description: &str,
+        exposure: Exposure,
+        annotations: Option<ToolAnnotations>,
+    ) -> CatalogEntry {
+        let segments: Vec<String> = name.split('.').map(str::to_string).collect();
+        let mut path_segments = vec!["tools".to_string()];
+        path_segments.extend(segments.iter().cloned());
+        let mut tool =
+            Tool::new(name.to_string(), description.to_string(), Arc::new(JsonObject::new()));
+        if let Some(annotations) = annotations {
+            tool = tool.annotate(annotations);
+        }
+        CatalogEntry {
+            tool,
+            exposure,
+            path_segments,
+            js_path: format!("tools.{name}"),
+            group_segments: segments[..segments.len() - 1].to_vec(),
+            annotation_badges: Vec::new(),
+        }
+    }
+
+    fn no_inline_config() -> CodeModeConfig {
+        CodeModeConfig::builder().browse_inline_limit(0).build()
+    }
+
+    fn level(outcome: BrowseOutcome<'_>) -> BrowseToolsView {
+        match outcome {
+            BrowseOutcome::Level(view) => view,
+            BrowseOutcome::Inline(tools) => {
+                panic!("expected level, got {} inline tools", tools.len())
+            }
+            BrowseOutcome::Flat(tools) => panic!("expected level, got {} flat tools", tools.len()),
+        }
+    }
+
+    fn read_only() -> ToolAnnotations {
+        let mut annotations = ToolAnnotations::new();
+        annotations.read_only_hint = Some(true);
+        annotations
+    }
+
+    #[test]
+    fn normalizes_trailing_group_syntax() {
+        assert_eq!(normalize_group_key("github.*"), "github");
+        assert_eq!(normalize_group_key("github.**"), "github");
+        assert_eq!(normalize_group_key("github/"), "github");
+        assert_eq!(normalize_group_key("github.*.create"), "github.*.create");
+        assert_eq!(normalize_group_key("*"), "");
+        assert_eq!(normalize_group_key("."), "");
+    }
+
+    #[test]
+    fn segment_globs_do_not_cross_namespace_boundaries() {
+        assert!(segment_matches("git*", "github"));
+        assert!(segment_matches("*", "pr"));
+        assert!(!segment_matches("pr", "project"));
+    }
+
+    #[test]
+    fn root_nested_and_multilevel_prefixes_use_segment_boundaries() {
+        let entries = [
+            entry("github.pr.create", "Create"),
+            entry("github.pr.list", "List"),
+            entry("github.pr.review", "Review"),
+            entry("github.project.list", "Projects"),
+            entry("github.repo.get", "Get"),
+            entry("github.repo.list_tags", "Tags"),
+            entry("gmail.send", "Send"),
+        ];
+        let config = no_inline_config();
+
+        let root = level(browse(entries.iter(), None, None, &config));
+        assert_eq!(root.prefix, None);
+        assert_eq!(root.total_tools, 7);
+        let github = root.subgroups.iter().find(|group| group.path == "github").unwrap();
+        assert_eq!(github.count, 6);
+        assert_eq!(github.children_preview, ["pr", "project", "repo"]);
+
+        for raw_group in ["github.pr", "github.pr.*", "github.pr.**"] {
+            let nested = level(browse(entries.iter(), Some(raw_group), None, &config));
+            assert_eq!(nested.prefix.as_deref(), Some("github.pr"));
+            assert_eq!(nested.total_tools, 3);
+            assert!(nested.tools.iter().all(|tool| tool.name.starts_with("github.pr.")));
+            assert!(!nested.tools.iter().any(|tool| tool.name.contains("project")));
+        }
+
+        let github = level(browse(entries.iter(), Some("github.*"), None, &config));
+        assert_eq!(github.total_tools, 6);
+        assert!(github.subgroups.iter().any(|group| group.path == "github.project"));
+    }
+
+    #[test]
+    fn inline_short_circuit_handles_small_groups_and_exact_tools() {
+        let entries = [entry("a.b.c", "One"), entry("a.b.d", "Two")];
+        let default = CodeModeConfig::default();
+        match browse(entries.iter(), Some("a.b.*"), None, &default) {
+            BrowseOutcome::Inline(tools) => assert_eq!(tools.len(), 2),
+            _ => panic!("small group should inline"),
+        }
+        match browse(entries.iter(), Some("a.b.c"), None, &default) {
+            BrowseOutcome::Inline(tools) => {
+                assert_eq!(tools[0].tool.name.as_ref(), "a.b.c");
+            }
+            _ => panic!("exact tool should inline"),
+        }
+
+        let glob_entries = [entry("github.pr.create", "Create")];
+        match browse(glob_entries.iter(), Some("*.pr"), None, &default) {
+            BrowseOutcome::Inline(tools) => assert_eq!(tools.len(), 1),
+            _ => panic!("small glob match should inline"),
+        }
+
+        let disabled = no_inline_config();
+        let view = level(browse(entries.iter(), Some("a.b.c"), None, &disabled));
+        assert_eq!(view.total_tools, 1);
+        assert_eq!(view.tools[0].name, "a.b.c");
+    }
+
+    #[test]
+    fn radix_collapses_requested_and_child_prefix_chains() {
+        let entries = [
+            entry("a.b.c.one", "One"),
+            entry("a.b.c.two", "Two"),
+            entry("github.pr.create", "Create"),
+            entry("github.pr.list", "List"),
+            entry("github.branch.rule.create", "Create"),
+            entry("github.branch.rule.list", "List"),
+            entry("github.branch.rule.update", "Update"),
+        ];
+        let config = CodeModeConfig::builder()
+            .browse_inline_limit(0)
+            .group_description("github.branch.rule.*", "Branch protection rules")
+            .build();
+
+        let collapsed = level(browse(entries.iter(), Some("a"), None, &config));
+        assert_eq!(collapsed.prefix.as_deref(), Some("a.b.c"));
+        assert_eq!(collapsed.tools.len(), 2);
+
+        let github = level(browse(entries.iter(), Some("github"), None, &config));
+        let branch = github
+            .subgroups
+            .iter()
+            .find(|group| group.path == "github.branch.rule")
+            .expect("collapsed branch subgroup");
+        assert_eq!(branch.count, 3);
+        assert_eq!(branch.description.as_deref(), Some("Branch protection rules"));
+        assert_eq!(branch.children_preview, ["create", "list", "update"]);
+
+        let deep = level(browse(entries.iter(), Some("github.branch.rule.*"), None, &config));
+        assert_eq!(deep.prefix.as_deref(), Some("github.branch.rule"));
+        assert_eq!(deep.total_tools, 3);
+    }
+
+    #[test]
+    fn leaf_and_parent_at_the_same_segment_are_both_preserved() {
+        let entries = [entry("a.b", "Leaf"), entry("a.b.c", "Child C"), entry("a.b.d", "Child D")];
+        let config = no_inline_config();
+        let view = level(browse(entries.iter(), Some("a"), None, &config));
+        assert_eq!(view.subgroups[0].path, "a.b");
+        assert_eq!(view.subgroups[0].count, 2);
+        assert_eq!(view.tools.len(), 1);
+        assert_eq!(view.tools[0].name, "a.b");
+    }
+
+    #[test]
+    fn descriptions_previews_and_cjk_truncation_are_deterministic() {
+        let mut entries: Vec<CatalogEntry> = ["create", "merge", "list", "review", "diff", "close"]
+            .into_iter()
+            .map(|action| entry(&format!("github.pr.{action}"), action))
+            .collect();
+        entries.push(entry("github.repo.get", "Get"));
+        entries.push(entry("catalog.warehouse.list", &"测".repeat(120)));
+        let config = CodeModeConfig::builder()
+            .browse_inline_limit(0)
+            .group_description("github.pr", "Pull request operations")
+            .build();
+
+        let github = level(browse(entries.iter(), Some("github"), None, &config));
+        let pr = github.subgroups.iter().find(|group| group.path == "github.pr").unwrap();
+        assert_eq!(pr.description.as_deref(), Some("Pull request operations"));
+        assert_eq!(pr.children_preview.len(), 5);
+        assert_eq!(pr.remaining_children, 1);
+
+        let catalog = level(browse(entries.iter(), Some("catalog.warehouse"), None, &config));
+        let description = &catalog.tools[0].description;
+        assert!(description.ends_with('…'));
+        assert_eq!(description.chars().count(), 100);
+        assert!(!description.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn glob_empty_matches_and_entry_limits_have_recovery_paths() {
+        let entries = [
+            entry("github.pr.create", "Create"),
+            entry("gitlab.pr.list", "List"),
+            entry("github.repo.get", "Get"),
+            entry("root_tool", "Root"),
+        ];
+        let config = CodeModeConfig::builder().browse_inline_limit(0).browse_max_entries(2).build();
+
+        match browse(entries.iter(), Some("*.pr"), None, &config) {
+            BrowseOutcome::Flat(tools) => {
+                assert_eq!(tools.len(), 2);
+                assert!(tools.iter().all(|entry| tool_segments(entry)[1] == "pr"));
+            }
+            _ => panic!("mid-string glob should render a flat list"),
+        }
+        match browse(entries.iter(), Some("github.*.create"), None, &config) {
+            BrowseOutcome::Flat(tools) => assert_eq!(tools.len(), 1),
+            _ => panic!("full-path glob should render a flat list"),
+        }
+
+        let empty = level(browse(entries.iter(), Some("missing"), None, &config));
+        assert_eq!(empty.total_tools, 0);
+        assert_eq!(empty.prefix.as_deref(), Some("missing"));
+
+        let limited = level(browse(entries.iter(), None, None, &config));
+        assert_eq!(limited.displayed_entries, 2);
+        assert_eq!(limited.total_entries, 3);
+        assert_eq!(limited.subgroups.len(), 2);
+        assert!(limited.tools.is_empty());
+        let explicit = level(browse(entries.iter(), None, Some(3), &config));
+        assert_eq!(explicit.displayed_entries, 3);
+    }
+
+    #[test]
+    fn exposure_and_annotation_policies_filter_counts_and_previews() {
+        let entries = [
+            entry_with("safe.group.read", "Read", Exposure::CODE_MODE_ONLY, Some(read_only())),
+            entry("safe.group.write", "Write"),
+            entry_with("direct.group.visible", "Direct", Exposure::DIRECT, Some(read_only())),
+            entry_with(
+                "internal.group.secret",
+                "Secret",
+                Exposure::INTERNAL_CODE_ONLY,
+                Some(read_only()),
+            ),
+        ];
+        let deny = CodeModeConfig::builder()
+            .browse_inline_limit(0)
+            .execution(
+                crate::codemode::config::ExecutionConfig::builder().deny_destructive(true).build(),
+            )
+            .build();
+        let view = level(browse(entries.iter(), None, None, &deny));
+        assert_eq!(view.total_tools, 1);
+        assert_eq!(view.tools[0].name, "safe.group.read");
+        assert!(!view.subgroups.iter().any(|group| group.path.contains("direct")));
+
+        let read_only = CodeModeConfig::builder()
+            .browse_inline_limit(0)
+            .execution(
+                crate::codemode::config::ExecutionConfig::builder().read_only_only(true).build(),
+            )
+            .build();
+        let view = level(browse(entries.iter(), None, None, &read_only));
+        assert_eq!(view.total_tools, 1);
+        assert_eq!(view.tools[0].name, "safe.group.read");
+    }
+
+    #[test]
+    fn l0_descriptions_keep_only_root_most_segment_prefixes() {
+        let descriptions = BTreeMap::from([
+            ("github".to_string(), "GitHub".to_string()),
+            ("github.pr".to_string(), "PRs".to_string()),
+            ("github.branch.rule".to_string(), "Rules".to_string()),
+            ("gitlab.pr".to_string(), "GitLab PRs".to_string()),
+            ("gitlab.project".to_string(), "GitLab projects".to_string()),
+        ]);
+        let roots = root_most_group_descriptions(&descriptions);
+        assert_eq!(
+            roots.into_iter().map(|(prefix, _)| prefix).collect::<Vec<_>>(),
+            ["github", "gitlab.pr", "gitlab.project"]
+        );
+    }
+}

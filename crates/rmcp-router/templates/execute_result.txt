@@ -1,0 +1,30 @@
+{%- if ok -%}
+## Execution Succeeded ({{ duration_ms }}ms, {{ tool_calls }} tool call{% if tool_calls != 1 %}s{% endif %})
+
+### Result
+```json
+{{ result_json }}
+```
+{%- if result_is_null %}
+> Note: Script returned `null`/`undefined`. Use `return { ... }` to return data from `{{ execute_tool_name }}`.
+{%- endif -%}
+{%- else -%}
+## Execution Failed ({{ duration_ms }}ms, {{ tool_calls }} tool call{% if tool_calls != 1 %}s{% endif %})
+
+### Error (`{{ error_kind }}`)
+{{ error_message }}
+{%- if let Some(stack) = error_stack %}
+```text
+{{ stack }}
+```
+{%- endif -%}
+{%- endif -%}
+{%- if !logs.is_empty() %}
+
+### Console Logs{% if logs_truncated %} (truncated){% endif %}
+```text
+{%- for entry in logs %}
+[{{ entry.level }}] {{ entry.message }}
+{%- endfor %}
+```
+{%- endif -%}

@@ -1,0 +1,768 @@
+//! JSON Schema to TypeScript `.d.ts` declaration generator with namespace grouping
+//! and structural `$defs` deduplication.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+
+use rmcp::model::{JsonObject, Tool, ToolAnnotations};
+use serde_json::Value;
+
+use crate::codemode::config::NamespaceStrategy;
+use crate::codemode::schema::sanitize::{
+    format_ts_property_key, sanitize_identifier, to_pascal_case,
+};
+
+/// Options controlling namespace layout in generated declarations.
+///
+/// The default root is `tools` and the default strategy splits MCP names on `.`. Thus
+/// `github.pr.list` becomes `tools.github.pr.list`. The root and path segments are sanitized;
+/// use catalog validation when collisions should be reported rather than merely rendered.
+#[derive(Debug, Clone)]
+pub struct TsGenOptions {
+    /// Root declaration namespace, sanitized with [`sanitize_identifier`]. Defaults to `"tools"`.
+    pub root_namespace: String,
+    /// Strategy for turning an MCP name into groups and a function name. Defaults to dot splitting.
+    pub namespace_strategy: NamespaceStrategy,
+}
+
+impl Default for TsGenOptions {
+    fn default() -> Self {
+        Self {
+            root_namespace: "tools".to_string(),
+            namespace_strategy: NamespaceStrategy::default(),
+        }
+    }
+}
+
+/// Generates a complete `declare namespace <root> { ... }` string for `tools`.
+///
+/// Tool namespaces, function names, and generated types are deterministically ordered. Functions
+/// return `Promise<T>` because the declarations describe asynchronous MCP calls. Empty input
+/// objects omit the argument; absent outputs use `unknown`. See the [module guide](crate::codemode::schema)
+/// for a runnable example and schema conversion details.
+///
+/// This function renders declarations but does not reject collisions or dangling references.
+/// Use [`find_dangling_refs`] or [`CodeMode::validate_tools`](crate::codemode::CodeMode::validate_tools)
+/// when invalid declarations should be diagnosed explicitly.
+#[must_use]
+pub fn generate_dts(tools: &[&Tool], options: &TsGenOptions) -> String {
+    let mut root = NamespaceNode::default();
+
+    for tool in tools {
+        let raw_segments = options.namespace_strategy.split(tool.name.as_ref());
+        let sanitized: Vec<String> = raw_segments.iter().map(|s| sanitize_identifier(s)).collect();
+        let (groups, fn_name) = match sanitized.split_last() {
+            Some((last, prefix)) => (prefix, last.clone()),
+            None => continue,
+        };
+
+        let mut node = &mut root;
+        for g in groups {
+            node = node.children.entry(g.clone()).or_default();
+        }
+        node.tools.push(ToolInNamespace { tool, fn_name });
+    }
+
+    let root_ident = sanitize_identifier(&options.root_namespace);
+    let mut out = String::new();
+    let _ = writeln!(out, "declare namespace {root_ident} {{");
+    render_namespace_body(&root, 1, &mut out);
+    out.push('}');
+    out
+}
+
+/// Returns sorted, deduplicated `$ref` strings that do not resolve locally.
+///
+/// Only `#/$defs/...` and `#/definitions/...` pointers can resolve. External URLs and other
+/// reference forms are returned as dangling because this generator does not fetch external
+/// schemas. An empty vector means every reference in this schema resolves locally; it does not
+/// validate the rest of the JSON Schema.
+#[must_use]
+pub fn find_dangling_refs(schema: &JsonObject) -> Vec<String> {
+    let defs = collect_defs(schema);
+    let mut dangling = Vec::new();
+    let root_val = Value::Object(schema.clone());
+    collect_dangling_refs_inner(&root_val, &defs, &mut dangling);
+    dangling.sort();
+    dangling.dedup();
+    dangling
+}
+
+struct ToolInNamespace<'a> {
+    tool: &'a Tool,
+    fn_name: String,
+}
+
+#[derive(Default)]
+struct NamespaceNode<'a> {
+    tools: Vec<ToolInNamespace<'a>>,
+    children: BTreeMap<String, NamespaceNode<'a>>,
+}
+
+struct HoistedType {
+    name: String,
+    doc: Option<String>,
+    body: TypeDeclBody,
+}
+
+enum TypeDeclBody {
+    Interface(Vec<InterfaceField>),
+    Alias(String),
+}
+
+struct InterfaceField {
+    key: String,
+    optional: bool,
+    ts_type: String,
+    doc: Option<String>,
+}
+
+struct NamespaceScope {
+    /// Hoisted type declarations in deterministic insertion order.
+    types: Vec<HoistedType>,
+    /// Map from canonical JSON string -> allocated TS type name (structural deduplication).
+    canonical_to_name: HashMap<String, String>,
+    /// Set of already-allocated type names in this namespace (for collision disambiguation).
+    used_names: HashSet<String>,
+}
+
+impl NamespaceScope {
+    fn new() -> Self {
+        Self { types: Vec::new(), canonical_to_name: HashMap::new(), used_names: HashSet::new() }
+    }
+
+    fn allocate_name(&mut self, preferred: &str, tool_prefix: &str) -> String {
+        let base = to_pascal_case(preferred);
+        if !self.used_names.contains(&base) {
+            self.used_names.insert(base.clone());
+            return base;
+        }
+        let prefixed = format!("{}{}", to_pascal_case(tool_prefix), base);
+        if !self.used_names.contains(&prefixed) {
+            self.used_names.insert(prefixed.clone());
+            return prefixed;
+        }
+        let mut i = 2usize;
+        loop {
+            let candidate = format!("{prefixed}{i}");
+            if !self.used_names.contains(&candidate) {
+                self.used_names.insert(candidate.clone());
+                return candidate;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn render_namespace_body(node: &NamespaceNode<'_>, indent: usize, out: &mut String) {
+    let mut scope = NamespaceScope::new();
+    let mut fn_decls: Vec<String> = Vec::new();
+
+    // Sort tools deterministically by sanitized fn_name.
+    let mut tools_sorted: Vec<&ToolInNamespace<'_>> = node.tools.iter().collect();
+    tools_sorted.sort_by(|a, b| a.fn_name.cmp(&b.fn_name));
+
+    for entry in tools_sorted {
+        let tool = entry.tool;
+        let fn_name = &entry.fn_name;
+        let pascal_fn = to_pascal_case(fn_name);
+
+        // Input type
+        let input_param = if is_empty_object_schema(&tool.input_schema) {
+            String::new()
+        } else {
+            let input_defs = collect_defs(&tool.input_schema);
+            let input_val = Value::Object((*tool.input_schema).clone());
+            let input_type_name = hoist_top_level_type(
+                &mut scope,
+                &format!("{pascal_fn}Input"),
+                fn_name,
+                &input_val,
+                &input_defs,
+            );
+            format!("input: {input_type_name}")
+        };
+
+        // Output type
+        let output_type = match &tool.output_schema {
+            Some(schema) => {
+                let output_defs = collect_defs(schema);
+                let output_val = Value::Object((**schema).clone());
+                if is_object_with_properties(&output_val) {
+                    hoist_top_level_type(
+                        &mut scope,
+                        &format!("{pascal_fn}Output"),
+                        fn_name,
+                        &output_val,
+                        &output_defs,
+                    )
+                } else {
+                    let mut ctx = ResolveCtx {
+                        scope: &mut scope,
+                        defs: &output_defs,
+                        tool_prefix: fn_name,
+                        in_progress: HashMap::new(),
+                    };
+                    schema_to_ts_type(&output_val, &mut ctx)
+                }
+            }
+            None => "unknown".to_string(),
+        };
+
+        let mut fn_buf = String::new();
+        let doc = build_tool_jsdoc(tool, fn_name);
+        if !doc.is_empty() {
+            write_jsdoc(&doc, indent, &mut fn_buf);
+        }
+        write_indent(indent, &mut fn_buf);
+        let _ =
+            writeln!(fn_buf, "export function {fn_name}({input_param}): Promise<{output_type}>;");
+        fn_decls.push(fn_buf);
+    }
+
+    let mut wrote_section = false;
+
+    // 1. Emit unique hoisted types first.
+    for ty in &scope.types {
+        if wrote_section {
+            out.push('\n');
+        }
+        render_hoisted_type(ty, indent, out);
+        wrote_section = true;
+    }
+
+    // 2. Emit functions.
+    for decl in &fn_decls {
+        if wrote_section {
+            out.push('\n');
+        }
+        out.push_str(decl);
+        wrote_section = true;
+    }
+
+    // 3. Emit nested child namespaces.
+    for (child_name, child_node) in &node.children {
+        if wrote_section {
+            out.push('\n');
+        }
+        write_indent(indent, out);
+        let _ = writeln!(out, "namespace {child_name} {{");
+        render_namespace_body(child_node, indent + 1, out);
+        write_indent(indent, out);
+        out.push_str("}\n");
+        wrote_section = true;
+    }
+}
+
+fn hoist_top_level_type(
+    scope: &mut NamespaceScope,
+    preferred_name: &str,
+    tool_prefix: &str,
+    schema: &Value,
+    defs: &BTreeMap<String, Value>,
+) -> String {
+    let type_name = scope.allocate_name(preferred_name, tool_prefix);
+    let doc = extract_schema_doc(schema);
+    let mut ctx = ResolveCtx { scope, defs, tool_prefix, in_progress: HashMap::new() };
+    let body = build_type_decl_body(schema, &mut ctx);
+    ctx.scope.types.push(HoistedType { name: type_name.clone(), doc, body });
+    type_name
+}
+
+struct ResolveCtx<'a> {
+    scope: &'a mut NamespaceScope,
+    defs: &'a BTreeMap<String, Value>,
+    tool_prefix: &'a str,
+    /// Tracks `$ref` keys currently being expanded to prevent infinite recursion on cyclic schemas.
+    in_progress: HashMap<String, String>,
+}
+
+fn has_additional_properties(schema: &Value) -> bool {
+    matches!(schema.get("additionalProperties"), Some(Value::Bool(true) | Value::Object(_)))
+}
+
+fn build_type_decl_body(schema: &Value, ctx: &mut ResolveCtx<'_>) -> TypeDeclBody {
+    // Emit an `export interface` only for pure object schemas without combinators or
+    // `additionalProperties` (mixing typed properties with an index signature inside an
+    // interface causes TypeScript error TS2411; use an intersection type alias instead).
+    if is_object_with_properties(schema)
+        && !has_additional_properties(schema)
+        && schema.get("oneOf").is_none()
+        && schema.get("anyOf").is_none()
+        && schema.get("allOf").is_none()
+    {
+        let fields = extract_interface_fields(schema, ctx);
+        TypeDeclBody::Interface(fields)
+    } else {
+        let ts_type = schema_to_ts_type(schema, ctx);
+        TypeDeclBody::Alias(ts_type)
+    }
+}
+
+fn extract_interface_fields(schema: &Value, ctx: &mut ResolveCtx<'_>) -> Vec<InterfaceField> {
+    let required: BTreeSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+
+    let mut fields = Vec::new();
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        let mut keys: Vec<&String> = props.keys().collect();
+        keys.sort();
+        for key in keys {
+            let prop_schema = &props[key];
+            let ts_type = schema_to_ts_type(prop_schema, ctx);
+            let doc = extract_schema_doc(prop_schema);
+            fields.push(InterfaceField {
+                key: format_ts_property_key(key),
+                optional: !required.contains(key.as_str()),
+                ts_type,
+                doc,
+            });
+        }
+    }
+    fields
+}
+
+fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
+    if let Some(b) = schema.as_bool() {
+        return if b { "unknown" } else { "never" }.to_string();
+    }
+
+    let Some(obj) = schema.as_object() else {
+        return "unknown".to_string();
+    };
+
+    // $ref
+    if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
+        return resolve_ref(ref_str, ctx);
+    }
+
+    // const
+    if let Some(const_val) = obj.get("const") {
+        return json_literal_to_ts(const_val);
+    }
+
+    // enum
+    if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
+        let mut parts: Vec<String> = enum_vals.iter().map(json_literal_to_ts).collect();
+        if obj.get("nullable").and_then(Value::as_bool) == Some(true)
+            && !parts.iter().any(|p| p == "null")
+        {
+            parts.push("null".to_string());
+        }
+        return if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+    }
+
+    let has_sibling_obj = is_object_with_properties(schema) || has_additional_properties(schema);
+
+    // oneOf / anyOf (preserving sibling `properties` e.g. from `#[serde(flatten)]`)
+    for kw in ["oneOf", "anyOf"] {
+        if let Some(variants) = obj.get(kw).and_then(Value::as_array) {
+            let mut parts: Vec<String> = Vec::with_capacity(variants.len());
+            for v in variants {
+                let t = schema_to_ts_type(v, ctx);
+                if !parts.contains(&t) {
+                    parts.push(t);
+                }
+            }
+            let union_ty = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            if has_sibling_obj {
+                let obj_ty = inline_object_type(schema, ctx);
+                let wrapped =
+                    if union_ty.contains(" | ") { format!("({union_ty})") } else { union_ty };
+                return format!("{obj_ty} & {wrapped}");
+            }
+            return union_ty;
+        }
+    }
+
+    // allOf (preserving sibling `properties` e.g. from `#[serde(flatten)]`)
+    if let Some(members) = obj.get("allOf").and_then(Value::as_array) {
+        let mut parts: Vec<String> = Vec::new();
+        if has_sibling_obj {
+            parts.push(inline_object_type(schema, ctx));
+        }
+        for m in members {
+            let t = schema_to_ts_type(m, ctx);
+            parts.push(if t.contains(" | ") { format!("({t})") } else { t });
+        }
+        return if parts.is_empty() { "unknown".to_string() } else { parts.join(" & ") };
+    }
+
+    let nullable = obj.get("nullable").and_then(Value::as_bool) == Some(true);
+
+    // type: string | [string, ...]
+    if let Some(ty_val) = obj.get("type") {
+        let base = match ty_val {
+            Value::String(s) => primitive_or_compound_type(s, schema, ctx),
+            Value::Array(arr) => {
+                let mut parts: Vec<String> = Vec::new();
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        let t = primitive_or_compound_type(s, schema, ctx);
+                        if !parts.contains(&t) {
+                            parts.push(t);
+                        }
+                    }
+                }
+                if parts.is_empty() { "unknown".to_string() } else { parts.join(" | ") }
+            }
+            _ => "unknown".to_string(),
+        };
+        return if nullable && !base.split(" | ").any(|p| p == "null") {
+            format!("{base} | null")
+        } else {
+            base
+        };
+    }
+
+    // Implicit object if properties or additionalProperties present without explicit "type"
+    if obj.contains_key("properties") || obj.contains_key("additionalProperties") {
+        let base = inline_object_type(schema, ctx);
+        return if nullable { format!("{base} | null") } else { base };
+    }
+
+    "unknown".to_string()
+}
+
+fn primitive_or_compound_type(ty: &str, schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
+    match ty {
+        "string" => "string".to_string(),
+        "integer" | "number" => "number".to_string(),
+        "boolean" => "boolean".to_string(),
+        "null" => "null".to_string(),
+        "array" => {
+            if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
+                let elems: Vec<String> =
+                    prefix_items.iter().map(|s| schema_to_ts_type(s, ctx)).collect();
+                return format!("[{}]", elems.join(", "));
+            }
+            if let Some(items) = schema.get("items") {
+                if let Some(tuple_arr) = items.as_array() {
+                    let elems: Vec<String> =
+                        tuple_arr.iter().map(|s| schema_to_ts_type(s, ctx)).collect();
+                    return format!("[{}]", elems.join(", "));
+                }
+                let inner = schema_to_ts_type(items, ctx);
+                if inner.contains(" | ") || inner.contains(" & ") {
+                    return format!("({inner})[]");
+                }
+                return format!("{inner}[]");
+            }
+            "unknown[]".to_string()
+        }
+        "object" => inline_object_type(schema, ctx),
+        _ => "unknown".to_string(),
+    }
+}
+
+fn inline_object_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
+    let has_props = is_object_with_properties(schema);
+    let addl_record = match schema.get("additionalProperties") {
+        Some(Value::Bool(true)) => Some("Record<string, unknown>".to_string()),
+        Some(addl @ Value::Object(_)) => {
+            let val_t = schema_to_ts_type(addl, ctx);
+            Some(format!("Record<string, {val_t}>"))
+        }
+        Some(Value::Bool(false)) if !has_props => Some("Record<string, never>".to_string()),
+        _ => None,
+    };
+
+    if !has_props {
+        return addl_record.unwrap_or_else(|| "Record<string, unknown>".to_string());
+    }
+
+    let fields = extract_interface_fields(schema, ctx);
+    let parts: Vec<String> = fields
+        .into_iter()
+        .map(|f| {
+            let opt = if f.optional { "?" } else { "" };
+            format!("{}{opt}: {}", f.key, f.ts_type)
+        })
+        .collect();
+    let props_obj = format!("{{ {} }}", parts.join("; "));
+
+    match addl_record {
+        Some(rec) => format!("{props_obj} & {rec}"),
+        None => props_obj,
+    }
+}
+
+fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
+    let def_key = ref_str
+        .strip_prefix("#/$defs/")
+        .or_else(|| ref_str.strip_prefix("#/definitions/"))
+        .unwrap_or(ref_str);
+
+    if let Some(existing) = ctx.in_progress.get(def_key) {
+        return existing.clone();
+    }
+
+    let Some(def_schema) = ctx.defs.get(def_key).cloned() else {
+        return "unknown".to_string();
+    };
+
+    let canonical = canonical_json(&def_schema);
+    if let Some(existing_name) = ctx.scope.canonical_to_name.get(&canonical) {
+        return existing_name.clone();
+    }
+
+    let allocated = ctx.scope.allocate_name(def_key, ctx.tool_prefix);
+    ctx.scope.canonical_to_name.insert(canonical, allocated.clone());
+    ctx.in_progress.insert(def_key.to_string(), allocated.clone());
+
+    let doc = extract_schema_doc(&def_schema);
+    let body = build_type_decl_body(&def_schema, ctx);
+    ctx.in_progress.remove(def_key);
+
+    ctx.scope.types.push(HoistedType { name: allocated.clone(), doc, body });
+    allocated
+}
+
+fn render_hoisted_type(ty: &HoistedType, indent: usize, out: &mut String) {
+    if let Some(doc) = &ty.doc {
+        write_jsdoc(doc, indent, out);
+    }
+    match &ty.body {
+        TypeDeclBody::Interface(fields) => {
+            write_indent(indent, out);
+            let _ = writeln!(out, "export interface {} {{", ty.name);
+            for field in fields {
+                if let Some(fdoc) = &field.doc {
+                    write_jsdoc(fdoc, indent + 1, out);
+                }
+                write_indent(indent + 1, out);
+                let opt = if field.optional { "?" } else { "" };
+                let _ = writeln!(out, "{}{opt}: {};", field.key, field.ts_type);
+            }
+            write_indent(indent, out);
+            out.push_str("}\n");
+        }
+        TypeDeclBody::Alias(rhs) => {
+            write_indent(indent, out);
+            let _ = writeln!(out, "export type {} = {rhs};", ty.name);
+        }
+    }
+}
+
+fn build_tool_jsdoc(tool: &Tool, sanitized_fn: &str) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(desc) = &tool.description {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+    }
+
+    if tool.name.as_ref() != sanitized_fn && !tool.name.ends_with(sanitized_fn) {
+        lines.push(format!("@mcpTool {}", tool.name));
+    }
+
+    if let Some(ann) = &tool.annotations {
+        let badges = format_annotation_pairs(ann);
+        if !badges.is_empty() {
+            lines.push(format!("@annotations {}", badges.join(", ")));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Formats annotation hints as `key=value` JSDoc pairs.
+///
+/// Includes `readOnly`, `destructive`, `idempotent`, and `openWorld` when each is present, keeping
+/// explicit `false` values. Other fields, including `title`, are omitted.
+#[must_use]
+pub fn format_annotation_pairs(ann: &ToolAnnotations) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(v) = ann.read_only_hint {
+        out.push(format!("readOnly={v}"));
+    }
+    if let Some(v) = ann.destructive_hint {
+        out.push(format!("destructive={v}"));
+    }
+    if let Some(v) = ann.idempotent_hint {
+        out.push(format!("idempotent={v}"));
+    }
+    if let Some(v) = ann.open_world_hint {
+        out.push(format!("openWorld={v}"));
+    }
+    out
+}
+
+/// Formats concise human/agent annotation badges.
+///
+/// `read-only`, `destructive`, and `idempotent` are emitted only for explicit `true` hints.
+/// `open-world` and `closed-world` are emitted for explicit `true` and `false` respectively.
+///
+/// ```rust
+/// use rmcp::model::ToolAnnotations;
+/// use rmcp_router::codemode::schema::format_annotation_badges;
+///
+/// let mut annotations = ToolAnnotations::new();
+/// annotations.read_only_hint = Some(true);
+/// annotations.idempotent_hint = Some(true);
+/// assert_eq!(format_annotation_badges(&annotations), ["read-only", "idempotent"]);
+/// ```
+#[must_use]
+pub fn format_annotation_badges(ann: &ToolAnnotations) -> Vec<String> {
+    let mut out = Vec::new();
+    if ann.read_only_hint == Some(true) {
+        out.push("read-only".to_string());
+    }
+    if ann.destructive_hint == Some(true) {
+        out.push("destructive".to_string());
+    }
+    if ann.idempotent_hint == Some(true) {
+        out.push("idempotent".to_string());
+    }
+    if let Some(v) = ann.open_world_hint {
+        out.push(if v { "open-world".to_string() } else { "closed-world".to_string() });
+    }
+    out
+}
+
+fn extract_schema_doc(schema: &Value) -> Option<String> {
+    let obj = schema.as_object()?;
+    let mut lines = Vec::new();
+    if let Some(desc) = obj.get("description").and_then(Value::as_str) {
+        let trimmed = desc.trim();
+        if !trimmed.is_empty() {
+            lines.push(trimmed.to_string());
+        }
+    }
+    if let Some(default) = obj.get("default") {
+        lines.push(format!("@default {default}"));
+    }
+    if obj.get("deprecated").and_then(Value::as_bool) == Some(true) {
+        lines.push("@deprecated".to_string());
+    }
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
+}
+
+fn write_jsdoc(doc: &str, indent: usize, out: &mut String) {
+    let escaped = doc.replace("*/", "*\\/");
+    let lines: Vec<&str> = escaped.lines().collect();
+    if lines.len() == 1 {
+        write_indent(indent, out);
+        let _ = writeln!(out, "/** {} */", lines[0]);
+    } else {
+        write_indent(indent, out);
+        out.push_str("/**\n");
+        for line in lines {
+            write_indent(indent, out);
+            if line.is_empty() {
+                out.push_str(" *\n");
+            } else {
+                let _ = writeln!(out, " * {line}");
+            }
+        }
+        write_indent(indent, out);
+        out.push_str(" */\n");
+    }
+}
+
+fn write_indent(level: usize, out: &mut String) {
+    for _ in 0..level {
+        out.push_str("  ");
+    }
+}
+
+fn collect_defs(schema: &JsonObject) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    for key in ["$defs", "definitions"] {
+        if let Some(Value::Object(map)) = schema.get(key) {
+            for (k, v) in map {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_dangling_refs_inner(val: &Value, defs: &BTreeMap<String, Value>, out: &mut Vec<String>) {
+    match val {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get("$ref") {
+                let key = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/"));
+                match key {
+                    Some(k) if defs.contains_key(k) => {}
+                    _ => out.push(r.clone()),
+                }
+            }
+            for v in map.values() {
+                collect_dangling_refs_inner(v, defs, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_dangling_refs_inner(v, defs, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_empty_object_schema(schema: &JsonObject) -> bool {
+    let has_props =
+        schema.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty());
+    let has_combinator = schema.contains_key("oneOf")
+        || schema.contains_key("anyOf")
+        || schema.contains_key("allOf")
+        || schema.contains_key("$ref");
+    let has_addl =
+        matches!(schema.get("additionalProperties"), Some(Value::Bool(true) | Value::Object(_)));
+    !has_props && !has_combinator && !has_addl
+}
+
+fn is_object_with_properties(schema: &Value) -> bool {
+    schema.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty())
+}
+
+fn json_literal_to_ts(val: &Value) -> String {
+    match val {
+        Value::Null => "null".to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\"")),
+        other => other.to_string(),
+    }
+}
+
+/// Produces a deterministic canonical JSON string (keys sorted recursively) for structural deduplication.
+fn canonical_json(val: &Value) -> String {
+    match val {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let mut buf = String::from("{");
+            for (idx, k) in keys.into_iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                let _ = write!(
+                    buf,
+                    "{}:{}",
+                    serde_json::to_string(k).unwrap_or_default(),
+                    canonical_json(&map[k])
+                );
+            }
+            buf.push('}');
+            buf
+        }
+        Value::Array(arr) => {
+            let mut buf = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(',');
+                }
+                buf.push_str(&canonical_json(item));
+            }
+            buf.push(']');
+            buf
+        }
+        other => other.to_string(),
+    }
+}

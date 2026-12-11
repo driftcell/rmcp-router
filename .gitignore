@@ -1,0 +1,36 @@
+/target
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Local tools and environment
+.rustup/
+.claude/settings.local.json
+.direnv/
+.env
+.env.*
+.envrc
+.idea/
+
+# Debug and temporary files
+*.dSYM
+*.pdb
+*.log
+*.swp
+*.tmp
+rustc-ice-*.txt

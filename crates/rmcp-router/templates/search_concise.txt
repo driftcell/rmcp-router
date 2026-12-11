@@ -1,0 +1,19 @@
+{%- if let Some(g) = group -%}
+Tools in group `{{ g }}` ({{ matched.len() }} of {{ total_matched }} shown):
+{%- else -%}
+Matched {{ matched.len() }} of {{ total_matched }} tool(s):
+{%- endif %}
+{% if matched.is_empty() %}
+No matching tools found.{% if !available_groups.is_empty() %} Available groups: {{ available_groups|join(", ") }}.{% endif %}
+{%- if !not_found.is_empty() %}
+Not found: {{ not_found|join(", ") }}
+{%- endif -%}
+{% else -%}
+{% for t in matched %}
+- `{{ t.js_path }}`{% if t.mcp_name != t.js_path %} (mcp: `{{ t.mcp_name }}`){% endif %}{% if !t.annotation_badges.is_empty() %} [{{ t.annotation_badges|join(", ") }}]{% endif %}: {{ t.description }}
+{%- endfor %}
+{% if !not_found.is_empty() %}
+Not found: {{ not_found|join(", ") }}
+{% endif %}
+Next step: call `{{ search_tool_name }}` with `format: "detailed"` and `tools: [...]` (or `group: "..."`) to inspect full TypeScript definitions before calling `{{ execute_tool_name }}`.
+{%- endif -%}

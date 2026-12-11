@@ -1,0 +1,48 @@
+[package]
+name = "rmcp-router"
+description = "Axum-style hierarchical namespace routing, scoped state, exposure control, and optional built-in Code Mode for rmcp."
+edition.workspace = true
+rust-version.workspace = true
+version.workspace = true
+license.workspace = true
+readme.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[package.metadata.docs.rs]
+features = ["macros", "codemode", "codemode-zh"]
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = ["macros"]
+macros = ["dep:rmcp-router-macros"]
+local = ["rmcp/local"]
+codemode = [
+    "dep:askama",
+    "dep:rquickjs",
+    "dep:schemars",
+    "dep:tokio",
+    "dep:tokio-util",
+    "dep:unicode-normalization",
+]
+codemode-zh = ["codemode", "dep:jieba-rs"]
+
+[dependencies]
+askama = { workspace = true, optional = true }
+jieba-rs = { workspace = true, optional = true }
+rmcp.workspace = true
+rmcp-router-macros = { workspace = true, optional = true }
+rquickjs = { workspace = true, optional = true }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
+unicode-normalization = { workspace = true, optional = true }
+
+[dev-dependencies]
+rmcp = { workspace = true, features = ["server", "macros", "schemars", "client", "transport-async-rw"] }
+schemars.workspace = true
+tokio = { workspace = true, features = ["full"] }

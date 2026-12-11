@@ -1,0 +1,843 @@
+//! QuickJS-backed implementation of [`CodeExecutor`].
+//!
+//! [`QuickJsExecutor`] evaluates each request in a fresh restricted `rquickjs` runtime on a
+//! blocking thread. It installs only the current catalog's tool bindings, freezes the generated
+//! namespace and `console` objects, removes shared-memory globals, and converts tool responses
+//! and return values to JSON. No JavaScript state is intentionally reused between executions.
+//!
+//! # Processing pipeline
+//!
+//! 1. Remove one outer Markdown fence and, when configured, erasable TypeScript syntax.
+//! 2. Create a fresh runtime with the configured memory and stack limits.
+//! 3. Install interrupt checks for cancellation, wall-clock deadline, and step budget.
+//! 4. Install frozen `console.*` functions and null-prototype tool namespaces.
+//! 5. Evaluate the source as an async function and bridge tool calls through [`ToolInvoker`].
+//! 6. Normalize the return value and return an [`ExecuteOutput`], including logs and errors.
+//!
+//! # Security model
+//!
+//! This is resource-constrained **in-process** execution, not an operating-system security
+//! boundary. There are no default filesystem or network APIs, but a runtime or host bug still
+//! shares the server process. Use external isolation for hostile multi-tenant workloads. Tool
+//! policies depend on accurate MCP annotations and are not authorization. See the
+//! [crate security guide](crate#security).
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rquickjs::atom::PredefinedAtom;
+use rquickjs::context::intrinsic::{
+    Date, Eval, Json, MapSet, Promise as PromiseIntrinsic, Proxy, RegExp, RegExpCompiler,
+    TypedArrays,
+};
+use rquickjs::function::Async;
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, Exception, Function,
+    Promise, Value as JsValue,
+};
+use serde_json::{Map, Value};
+use tokio::runtime::Handle;
+use tokio_util::sync::CancellationToken;
+
+use crate::codemode::config::ExecutionConfig;
+use crate::codemode::error::ExecutionErrorKind;
+use crate::codemode::runtime::console::ConsoleCollector;
+use crate::codemode::runtime::preprocess::preprocess_code;
+use crate::codemode::runtime::{
+    CodeExecutor, ConsoleLevel, ExecuteError, ExecuteOutput, ToolBinding, ToolInvoker,
+    explicitly_non_destructive, read_only_allowed,
+};
+
+type SafeIntrinsics =
+    (Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, PromiseIntrinsic);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaughtPhase {
+    Compile,
+    Runtime,
+}
+
+const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
+
+/// Default resource-constrained JavaScript executor backed by `rquickjs` (quickjs-ng).
+///
+/// This type is available with `quickjs` and is installed automatically by
+/// [`CodeModeBuilder::build`](crate::codemode::CodeModeBuilder::build) when no custom executor is supplied.
+/// It is a stateless unit struct:
+/// each call to [`CodeExecutor::execute`] creates a fresh runtime and blocking task.
+///
+/// # Tool policies and errors
+///
+/// Only the supplied [`ToolBinding`] list is callable. `read_only_only` permits tools annotated
+/// `read_only_hint = true`; `deny_destructive` fails closed for unannotated tools unless they
+/// are explicitly read-only or non-destructive. Timeouts, cancellation, limits, syntax/runtime
+/// failures, and tool failures are classified with [`ExecutionErrorKind`]. An invoked tool's
+/// error kind is preserved rather than inferred from its message.
+///
+/// # Return-value conversion
+///
+/// JSON values pass through directly. `undefined` becomes `null`; `BigInt` becomes a string with
+/// a trailing `n`; `Date` becomes an ISO string; `RegExp` becomes its string form (including the
+/// pattern and flags); `Map`
+/// becomes an object with stringified keys; `Set` becomes an array; `Error` becomes an object;
+/// and circular references become `"[Circular]"`. Object properties containing functions,
+/// symbols, or `undefined` are omitted. These conversions favor predictable agent-facing JSON
+/// over preserving JavaScript identity.
+///
+/// # Cancellation
+///
+/// Cancel the supplied [`CancellationToken`](https://docs.rs/tokio-util/latest/tokio_util/sync/struct.CancellationToken.html) to interrupt both QuickJS and in-flight tool calls.
+/// Dropping the execution future alone does not guarantee that the spawned blocking task stops
+/// immediately; use the token and configured limits to bound cleanup.
+///
+/// ```rust
+/// use rmcp_router::codemode::QuickJsExecutor;
+///
+/// let executor = QuickJsExecutor::new();
+/// # let _ = executor;
+/// ```
+#[derive(Debug, Default, Clone, Copy)]
+pub struct QuickJsExecutor;
+
+impl QuickJsExecutor {
+    /// Creates a stateless executor.
+    ///
+    /// Runtime state is created per execution, not stored in this value.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl CodeExecutor for QuickJsExecutor {
+    fn execute<'a>(
+        &'a self,
+        code: &'a str,
+        bindings: &'a [ToolBinding],
+        invoker: Arc<dyn ToolInvoker>,
+        config: &'a ExecutionConfig,
+        cancel: CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = ExecuteOutput> + Send + 'a>> {
+        let processed_code = preprocess_code(code, config.strip_typescript);
+        let bindings = bindings.to_vec();
+        let config = config.clone();
+
+        Box::pin(async move {
+            let started = Instant::now();
+            let deadline = started + config.timeout;
+
+            if cancel.is_cancelled() {
+                return ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled before start".to_string(),
+                        stack: None,
+                    }),
+                    logs: Vec::new(),
+                    logs_truncated: false,
+                    duration_ms: 0,
+                    tool_calls: 0,
+                };
+            }
+
+            let outer_handle = Handle::current();
+            let console =
+                ConsoleCollector::new(config.max_console_entries, config.max_console_bytes);
+            let tool_calls = Arc::new(AtomicUsize::new(0));
+            let interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>> =
+                Arc::new(Mutex::new(None));
+            let tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+
+            // Child token cancelled on either external cancellation OR outer timeout, so any
+            // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
+            // leaking `spawn_blocking` threads.
+            let run_cancel = cancel.child_token();
+
+            let console_clone = console.clone();
+            let tool_calls_clone = Arc::clone(&tool_calls);
+            let interrupt_clone = Arc::clone(&interrupt_reason);
+            let tool_errors_clone = Arc::clone(&tool_errors);
+            let config_clone = config.clone();
+            let run_cancel_clone = run_cancel.clone();
+
+            let blocking_fut = tokio::task::spawn_blocking(move || {
+                let local_rt =
+                    match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            return Err(ExecuteError {
+                                kind: ExecutionErrorKind::Internal,
+                                message: format!("failed to create local runtime: {e}"),
+                                stack: None,
+                            });
+                        }
+                    };
+
+                local_rt.block_on(run_in_quickjs(
+                    processed_code,
+                    bindings,
+                    invoker,
+                    outer_handle,
+                    config_clone,
+                    deadline,
+                    run_cancel_clone,
+                    console_clone,
+                    tool_calls_clone,
+                    interrupt_clone,
+                    tool_errors_clone,
+                ))
+            });
+
+            // Race blocking execution against wall-clock timeout and caller cancellation.
+            let outcome = tokio::select! {
+                res = tokio::time::timeout(config.timeout, blocking_fut) => {
+                    match res {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(join_err)) => Err(ExecuteError {
+                            kind: ExecutionErrorKind::Internal,
+                            message: format!("sandbox task panicked or was cancelled: {join_err}"),
+                            stack: None,
+                        }),
+                        Err(_) => {
+                            run_cancel.cancel();
+                            Err(ExecuteError {
+                                kind: ExecutionErrorKind::Timeout,
+                                message: format!(
+                                    "execution timed out after {}ms",
+                                    config.timeout.as_millis()
+                                ),
+                                stack: None,
+                            })
+                        }
+                    }
+                }
+                () = cancel.cancelled() => {
+                    run_cancel.cancel();
+                    Err(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled by client".to_string(),
+                        stack: None,
+                    })
+                }
+            };
+
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let (logs, logs_truncated) = console.snapshot();
+            let calls_count = tool_calls.load(Ordering::Relaxed);
+
+            match outcome {
+                Ok(result) => ExecuteOutput {
+                    ok: true,
+                    result,
+                    error: None,
+                    logs,
+                    logs_truncated,
+                    duration_ms,
+                    tool_calls: calls_count,
+                },
+                Err(error) => ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(error),
+                    logs,
+                    logs_truncated,
+                    duration_ms,
+                    tool_calls: calls_count,
+                },
+            }
+        })
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared execution state is required across the QuickJS host boundary"
+)]
+async fn run_in_quickjs(
+    code: String,
+    bindings: Vec<ToolBinding>,
+    invoker: Arc<dyn ToolInvoker>,
+    outer_handle: Handle,
+    config: ExecutionConfig,
+    deadline: Instant,
+    cancel: CancellationToken,
+    console: ConsoleCollector,
+    tool_calls: Arc<AtomicUsize>,
+    interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>>,
+    tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>>,
+) -> Result<Value, ExecuteError> {
+    let runtime = AsyncRuntime::new().map_err(|e| ExecuteError {
+        kind: ExecutionErrorKind::Internal,
+        message: format!("failed to initialize QuickJS runtime: {e}"),
+        stack: None,
+    })?;
+
+    runtime.set_memory_limit(config.memory_limit).await;
+    runtime.set_max_stack_size(config.max_stack_size).await;
+
+    let steps = Arc::new(AtomicU64::new(0));
+    let tool_error_seq = Arc::new(AtomicU64::new(1));
+    let max_steps = config.max_steps;
+    let reason_for_cb = Arc::clone(&interrupt_reason);
+    let cancel_for_cb = cancel.clone();
+
+    runtime
+        .set_interrupt_handler(Some(Box::new(move || {
+            if cancel_for_cb.is_cancelled() {
+                if let Ok(mut guard) = reason_for_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(ExecutionErrorKind::Cancelled);
+                }
+                return true;
+            }
+            if Instant::now() >= deadline {
+                if let Ok(mut guard) = reason_for_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(ExecutionErrorKind::Timeout);
+                }
+                return true;
+            }
+            if max_steps > 0 && steps.fetch_add(1, Ordering::Relaxed) + 1 >= max_steps {
+                if let Ok(mut guard) = reason_for_cb.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(ExecutionErrorKind::StepLimit);
+                }
+                return true;
+            }
+            false
+        })))
+        .await;
+
+    let context =
+        AsyncContext::custom::<SafeIntrinsics>(&runtime).await.map_err(|e| ExecuteError {
+            kind: ExecutionErrorKind::Internal,
+            message: format!("failed to initialize QuickJS context: {e}"),
+            stack: None,
+        })?;
+
+    let binding_map: Arc<HashMap<String, ToolBinding>> =
+        Arc::new(bindings.iter().map(|b| (b.mcp_name.clone(), b.clone())).collect());
+
+    let binding_specs: Vec<(String, Vec<String>)> =
+        bindings.iter().map(|b| (b.mcp_name.clone(), b.path_segments.clone())).collect();
+    let specs_json = serde_json::to_string(&binding_specs).unwrap_or_else(|_| "[]".to_string());
+
+    let result = context
+        .async_with(async |ctx| -> Result<Value, ExecuteError> {
+            // 1. Build hidden console emitter function.
+            let console_for_fn = console.clone();
+            let log_fn = Function::new(ctx.clone(), move |level_str: String, msg: String| {
+                let level = match level_str.as_str() {
+                    "info" => ConsoleLevel::Info,
+                    "warn" => ConsoleLevel::Warn,
+                    "error" => ConsoleLevel::Error,
+                    "debug" => ConsoleLevel::Debug,
+                    _ => ConsoleLevel::Log,
+                };
+                console_for_fn.push(level, msg);
+            })
+            .map_err(|e| internal_err("failed to bind console emitter", e))?;
+
+            // 2. Build hidden async MCP tool invoker function.
+            let invoker_for_fn = Arc::clone(&invoker);
+            let handle_for_fn = outer_handle.clone();
+            let map_for_fn = Arc::clone(&binding_map);
+            let calls_for_fn = Arc::clone(&tool_calls);
+            let tool_errors_for_fn = Arc::clone(&tool_errors);
+            let tool_error_seq_for_fn = Arc::clone(&tool_error_seq);
+            let cfg_for_fn = config.clone();
+            let cancel_for_fn = cancel.clone();
+
+            let invoke_fn = Function::new(
+                ctx.clone(),
+                Async(move |mcp_name: String, args_json: String| {
+                    let invoker = Arc::clone(&invoker_for_fn);
+                    let handle = handle_for_fn.clone();
+                    let bindings = Arc::clone(&map_for_fn);
+                    let calls = Arc::clone(&calls_for_fn);
+                    let tool_errors = Arc::clone(&tool_errors_for_fn);
+                    let tool_error_seq = Arc::clone(&tool_error_seq_for_fn);
+                    let cfg = cfg_for_fn.clone();
+                    let cancel_tok = cancel_for_fn.clone();
+
+                    async move {
+                        let resp = invoke_tool_checked(
+                            &mcp_name,
+                            &args_json,
+                            &bindings,
+                            &invoker,
+                            &handle,
+                            &calls,
+                            &cfg,
+                            deadline,
+                            &cancel_tok,
+                        )
+                        .await;
+
+                        match resp {
+                            Ok(val) => serde_json::json!({ "ok": true, "value": val }).to_string(),
+                            Err((kind, message)) => {
+                                let id = tool_error_seq.fetch_add(1, Ordering::Relaxed);
+                                if let Ok(mut guard) = tool_errors.lock() {
+                                    guard.insert(id, kind);
+                                }
+                                serde_json::json!({
+                                    "ok": false,
+                                    "kind": kind.to_string(),
+                                    "message": message,
+                                    "tool_error_id": id.to_string(),
+                                })
+                                .to_string()
+                            }
+                        }
+                    }
+                }),
+            )
+            .map_err(|e| internal_err("failed to bind tool invoker", e))?;
+
+            // 3. Bootstrap `globalThis.console` and frozen `globalThis.<namespace>.*` inside a
+            //    private closure; returns a private `serializeResult` helper without exposing any
+            //    host hooks on `globalThis`.
+            let bootstrap_fn: Function = ctx.eval(BOOTSTRAP_JS).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
+
+            let serialize_fn: Function =
+                bootstrap_fn.call((log_fn, invoke_fn, specs_json)).catch(&ctx).map_err(|e| {
+                    map_caught_error(
+                        e,
+                        CaughtPhase::Runtime,
+                        &interrupt_reason,
+                        &tool_errors,
+                        &config,
+                    )
+                })?;
+
+            // 4. Wrap and evaluate user code in an async IIFE on line 1 so stack trace line
+            //    numbers align directly with the user's source.
+            let wrapped = format!("(async () => {{ {code}\n}})()");
+
+            let promise: Promise = ctx.eval(wrapped.as_bytes()).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Compile, &interrupt_reason, &tool_errors, &config)
+            })?;
+
+            let js_val: JsValue = promise.into_future().await.catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
+
+            let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
+                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+            })?;
+
+            serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
+                kind: ExecutionErrorKind::RuntimeError,
+                message: format!("failed to serialize script return value as JSON: {e}"),
+                stack: None,
+            })
+        })
+        .await;
+
+    // Drain any remaining runtime microtasks cleanly before drop.
+    let _ = runtime.idle().await;
+    match result {
+        Ok(inner) => inner,
+        Err(job_err) => Err(ExecuteError {
+            kind: ExecutionErrorKind::Internal,
+            message: format!("QuickJS async job error: {job_err}"),
+            stack: None,
+        }),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared execution state is required across the QuickJS host boundary"
+)]
+async fn invoke_tool_checked(
+    mcp_name: &str,
+    args_json: &str,
+    bindings: &HashMap<String, ToolBinding>,
+    invoker: &Arc<dyn ToolInvoker>,
+    outer_handle: &Handle,
+    tool_calls: &AtomicUsize,
+    config: &ExecutionConfig,
+    deadline: Instant,
+    cancel: &CancellationToken,
+) -> Result<Value, (ExecutionErrorKind, String)> {
+    if cancel.is_cancelled() {
+        return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+    }
+
+    let Some(binding) = bindings.get(mcp_name) else {
+        return Err((
+            ExecutionErrorKind::PolicyDenied,
+            format!("tool '{mcp_name}' is not authorized in code mode"),
+        ));
+    };
+
+    if config.read_only_only && !read_only_allowed(binding.annotations.as_ref()) {
+        return Err((
+            ExecutionErrorKind::PolicyDenied,
+            format!(
+                "tool '{mcp_name}' blocked by read_only_only sandbox policy (read_only_hint != true)"
+            ),
+        ));
+    }
+
+    if config.deny_destructive && !explicitly_non_destructive(binding.annotations.as_ref()) {
+        return Err((
+            ExecutionErrorKind::PolicyDenied,
+            format!(
+                "tool '{mcp_name}' blocked by deny_destructive sandbox policy (must declare read_only_hint=true or destructive_hint=false)"
+            ),
+        ));
+    }
+
+    let prev = tool_calls.fetch_add(1, Ordering::Relaxed);
+    if prev >= config.max_tool_calls {
+        tool_calls.fetch_sub(1, Ordering::Relaxed);
+        return Err((
+            ExecutionErrorKind::ToolCallLimit,
+            format!(
+                "exceeded maximum tool calls limit ({}) in a single execution",
+                config.max_tool_calls
+            ),
+        ));
+    }
+
+    // Normalize empty/null arguments to an empty JSON object `{}` so MCP handlers expecting
+    // object parameters for zero-arg tools never reject `None`.
+    let arguments: Option<Map<String, Value>> = if args_json.trim().is_empty() {
+        Some(Map::new())
+    } else {
+        match serde_json::from_str::<Value>(args_json) {
+            Ok(Value::Null) => Some(Map::new()),
+            Ok(Value::Object(map)) => Some(map),
+            Ok(other) => {
+                return Err((
+                    ExecutionErrorKind::RuntimeError,
+                    format!(
+                        "tool '{mcp_name}' expects an object argument, got {}",
+                        json_type_name(&other)
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err((
+                    ExecutionErrorKind::RuntimeError,
+                    format!("failed to parse arguments for tool '{mcp_name}': {e}"),
+                ));
+            }
+        }
+    };
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err((
+            ExecutionErrorKind::Timeout,
+            format!("execution timed out after {}ms", config.timeout.as_millis()),
+        ));
+    }
+
+    let invoker_owned = Arc::clone(invoker);
+    let name_owned = mcp_name.to_string();
+
+    let join_handle =
+        outer_handle.spawn(async move { invoker_owned.invoke(&name_owned, arguments).await });
+    let abort_handle = join_handle.abort_handle();
+
+    let call_result = tokio::select! {
+        res = tokio::time::timeout(remaining, join_handle) => {
+            match res {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(e)) => {
+                    return Err((
+                        ExecutionErrorKind::Internal,
+                        format!("tool invocation task failed: {e}"),
+                    ));
+                }
+                Err(_) => {
+                    abort_handle.abort();
+                    return Err((
+                        ExecutionErrorKind::Timeout,
+                        format!("execution timed out after {}ms", config.timeout.as_millis()),
+                    ));
+                }
+            }
+        }
+        () = cancel.cancelled() => {
+            abort_handle.abort();
+            return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+        }
+    };
+
+    call_result.map_err(|e| (e.kind, e.message))
+}
+
+fn exception_name(exc: &Exception<'_>) -> Option<String> {
+    exc.as_object()
+        .get::<_, Option<Coerced<String>>>(PredefinedAtom::Name)
+        .ok()
+        .flatten()
+        .map(|name| name.0)
+}
+
+fn matched_tool_error_kind(
+    exc: &Exception<'_>,
+    tool_errors: &Mutex<HashMap<u64, ExecutionErrorKind>>,
+) -> Option<ExecutionErrorKind> {
+    let marker = exc.as_object().get::<_, Option<String>>(TOOL_ERROR_ID_PROP).ok().flatten()?;
+    let id = marker.parse::<u64>().ok()?;
+    tool_errors.lock().ok()?.get(&id).copied()
+}
+
+fn is_oom_exception(exc: &Exception<'_>, message: &str) -> bool {
+    exception_name(exc).as_deref() == Some("InternalError")
+        && message.eq_ignore_ascii_case("out of memory")
+}
+
+fn map_caught_error(
+    caught: CaughtError<'_>,
+    phase: CaughtPhase,
+    interrupt_reason: &Mutex<Option<ExecutionErrorKind>>,
+    tool_errors: &Mutex<HashMap<u64, ExecutionErrorKind>>,
+    config: &ExecutionConfig,
+) -> ExecuteError {
+    if let Ok(guard) = interrupt_reason.lock()
+        && let Some(kind) = *guard
+    {
+        let message = match kind {
+            ExecutionErrorKind::Timeout => {
+                format!("execution timed out after {}ms", config.timeout.as_millis())
+            }
+            ExecutionErrorKind::StepLimit => {
+                format!("execution exceeded max_steps budget ({})", config.max_steps)
+            }
+            ExecutionErrorKind::Cancelled => "execution cancelled by client".to_string(),
+            other => format!("execution interrupted ({other})"),
+        };
+        return ExecuteError { kind, message, stack: None };
+    }
+
+    match caught {
+        CaughtError::Exception(exc) => {
+            let msg = exc.message().unwrap_or_else(|| exc.to_string());
+            let stack = exc.stack().filter(|s| !s.trim().is_empty());
+
+            if let Some(kind) = matched_tool_error_kind(&exc, tool_errors) {
+                return ExecuteError { kind, message: msg, stack };
+            }
+
+            let kind = if is_oom_exception(&exc, &msg) {
+                ExecutionErrorKind::MemoryLimit
+            } else if phase == CaughtPhase::Compile
+                && exception_name(&exc).as_deref() == Some("SyntaxError")
+            {
+                ExecutionErrorKind::SyntaxError
+            } else {
+                ExecutionErrorKind::RuntimeError
+            };
+
+            ExecuteError { kind, message: msg, stack }
+        }
+        CaughtError::Value(val) => {
+            // Before user code runs, a null exception can only be QuickJS's emergency
+            // allocation-failure fallback. At runtime it is indistinguishable from `throw null`.
+            if phase == CaughtPhase::Compile && val.is_null() {
+                ExecuteError {
+                    kind: ExecutionErrorKind::MemoryLimit,
+                    message: format!(
+                        "execution exceeded memory limit ({} bytes)",
+                        config.memory_limit
+                    ),
+                    stack: None,
+                }
+            } else {
+                ExecuteError {
+                    kind: ExecutionErrorKind::RuntimeError,
+                    message: format!("uncaught thrown value: {val:?}"),
+                    stack: None,
+                }
+            }
+        }
+        CaughtError::Error(err) => {
+            let kind = if matches!(&err, rquickjs::Error::Allocation) {
+                ExecutionErrorKind::MemoryLimit
+            } else {
+                ExecutionErrorKind::Internal
+            };
+            ExecuteError { kind, message: err.to_string(), stack: None }
+        }
+    }
+}
+
+fn internal_err(ctx_msg: &str, err: rquickjs::Error) -> ExecuteError {
+    ExecuteError {
+        kind: ExecutionErrorKind::Internal,
+        message: format!("{ctx_msg}: {err}"),
+        stack: None,
+    }
+}
+
+fn json_type_name(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Private bootstrap closure that:
+/// 1. Removes shared-memory globals (`SharedArrayBuffer`, `Atomics`) if present.
+/// 2. Installs frozen `globalThis.console`.
+/// 3. Installs null-prototype, deeply frozen `globalThis.<namespace>.<group>.<fn>` async proxies.
+/// 4. Returns a private `serializeReturnValue` function handling `BigInt`, `Error`, `Map`, `Set`,
+///    and circular references cleanly without exposing host hooks on `globalThis`.
+const BOOTSTRAP_JS: &str = r#"
+(function (__emitLog, __invokeTool, specsJson) {
+  try { delete globalThis.SharedArrayBuffer; } catch (_e) {}
+  try { delete globalThis.Atomics; } catch (_e) {}
+
+  function normalizeForJson(val, seen) {
+    if (val === undefined) return null;
+    if (val === null) return null;
+    const t = typeof val;
+    if (t === "bigint") return val.toString() + "n";
+    if (t !== "object") return val;
+    if (val instanceof Error) {
+      return {
+        name: val.name,
+        message: val.message,
+        stack: val.stack || undefined,
+      };
+    }
+    if (val instanceof Date) return val.toISOString();
+    if (val instanceof RegExp) return val.toString();
+    if (seen.has(val)) return "[Circular]";
+    seen.add(val);
+    if (val instanceof Set) {
+      const arr = [];
+      for (const item of val) arr.push(normalizeForJson(item, seen));
+      return arr;
+    }
+    if (val instanceof Map) {
+      const obj = {};
+      for (const [k, v] of val.entries()) {
+        obj[String(k)] = normalizeForJson(v, seen);
+      }
+      return obj;
+    }
+    if (Array.isArray(val)) {
+      return val.map((item) => normalizeForJson(item, seen));
+    }
+    const out = {};
+    for (const k of Object.keys(val)) {
+      const v = val[k];
+      if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
+        out[k] = normalizeForJson(v, seen);
+      }
+    }
+    return out;
+  }
+
+  function serializeReturnValue(val) {
+    if (val === undefined) return "null";
+    try {
+      const normalized = normalizeForJson(val, new WeakSet());
+      const s = JSON.stringify(normalized);
+      return s === undefined ? "null" : s;
+    } catch (_e) {
+      return JSON.stringify(String(val));
+    }
+  }
+
+  function safeStringify(val) {
+    if (typeof val === "string") return val;
+    if (val === undefined) return "undefined";
+    if (val === null) return "null";
+    if (typeof val === "bigint") return val.toString() + "n";
+    if (val instanceof Error) return val.stack || (val.name + ": " + val.message);
+    try {
+      return JSON.stringify(normalizeForJson(val, new WeakSet()));
+    } catch (_e) {
+      return String(val);
+    }
+  }
+
+  function formatArgs(args) {
+    const parts = [];
+    for (let i = 0; i < args.length; i++) {
+      parts.push(safeStringify(args[i]));
+    }
+    return parts.join(" ");
+  }
+
+  globalThis.console = Object.freeze({
+    log: (...args) => __emitLog("log", formatArgs(args)),
+    info: (...args) => __emitLog("info", formatArgs(args)),
+    warn: (...args) => __emitLog("warn", formatArgs(args)),
+    error: (...args) => __emitLog("error", formatArgs(args)),
+    debug: (...args) => __emitLog("debug", formatArgs(args)),
+  });
+
+  function deepFreeze(obj) {
+    if (typeof obj !== "object" || obj === null) return obj;
+    for (const k of Object.keys(obj)) {
+      deepFreeze(obj[k]);
+    }
+    return Object.freeze(obj);
+  }
+
+  const rootNames = new Set();
+  const specs = JSON.parse(specsJson);
+  for (const [mcpName, segments] of specs) {
+    if (!Array.isArray(segments) || segments.length === 0) continue;
+    rootNames.add(segments[0]);
+    let cursor = globalThis;
+    for (let i = 0; i < segments.length - 1; i++) {
+      const seg = segments[i];
+      if (typeof cursor[seg] !== "object" || cursor[seg] === null) {
+        cursor[seg] = Object.create(null);
+      }
+      cursor = cursor[seg];
+    }
+    const fnName = segments[segments.length - 1];
+    cursor[fnName] = Object.freeze(async function (input) {
+      const payload = input === undefined ? "{}" : JSON.stringify(input);
+      const raw = await __invokeTool(mcpName, payload);
+      const parsed = JSON.parse(raw);
+      if (!parsed.ok) {
+        const err = new Error(parsed.message || "Tool call failed");
+        err.kind = parsed.kind || "tool_error";
+        err.__codemode_tool_error_id = parsed.tool_error_id;
+        throw err;
+      }
+      return parsed.value;
+    });
+  }
+
+  for (const root of rootNames) {
+    if (typeof globalThis[root] === "object" && globalThis[root] !== null) {
+      deepFreeze(globalThis[root]);
+    }
+  }
+
+  return serializeReturnValue;
+})
+"#;
+
+#[allow(dead_code)]
+fn _assert_ctx_send(_: &Ctx<'_>) {}

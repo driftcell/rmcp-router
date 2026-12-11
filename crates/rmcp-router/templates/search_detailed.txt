@@ -1,0 +1,11 @@
+{%- if matched_count == 0 -%}
+No matching tools found.{% if !available_groups.is_empty() %} Available groups: {{ available_groups|join(", ") }}.{% endif %}{% if !not_found.is_empty() %} Not found: {{ not_found|join(", ") }}.{% endif %}
+{%- else -%}
+Found {{ matched_count }} of {{ total_matched }} tool(s). Call them inside `{{ execute_tool_name }}` using pure JavaScript (`async`/`await`) and return your final value via `return { ... }`.
+{% if !not_found.is_empty() %}
+Not found: {{ not_found|join(", ") }}
+{% endif %}
+```ts
+{{ dts }}
+```
+{%- endif -%}

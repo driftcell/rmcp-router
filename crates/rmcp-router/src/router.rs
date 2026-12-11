@@ -1,0 +1,691 @@
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
+
+use rmcp::{
+    handler::server::{
+        router::tool::{ToolRoute, ToolRouter},
+        tool::ToolCallContext,
+    },
+    model::{
+        CallToolRequestParams, Implementation, ServerCapabilities, ServerConfig, ToolAnnotations,
+    },
+    service::MaybeSend,
+};
+
+use crate::{
+    Exposure, GroupInfo, IntoRouterRoute, McpServer, RouteInfo, RouterError, RouterManifest,
+};
+
+const MAX_TOOL_NAME_LEN: usize = 128;
+const MAX_L0_INSTRUCTIONS_GROUPS: usize = 12;
+
+/// Separator used when flattening logical path segments into MCP tool names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Separator {
+    /// Dot-separated names (e.g. `github.pr.create`). Required for built-in Code Mode.
+    #[default]
+    Dot,
+    /// Underscore-separated names (e.g. `github_pr_create`). Compatible with strict legacy clients.
+    Underscore,
+    /// Dash-separated names (e.g. `github-pr-create`).
+    Dash,
+    /// Custom separator string.
+    Custom(&'static str),
+}
+
+impl Separator {
+    /// Returns the string representation of this separator.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dot => ".",
+            Self::Underscore => "_",
+            Self::Dash => "-",
+            Self::Custom(s) => s,
+        }
+    }
+}
+
+/// Strategy when two routes resolve to the same full path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConflictPolicy {
+    /// Return [`RouterError::DuplicateRoute`] (or panic in infallible builder methods).
+    #[default]
+    Fail,
+    /// Replace the earlier route with the later one.
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct GroupMeta {
+    pub(crate) description: Option<String>,
+    pub(crate) default_annotations: Option<ToolAnnotations>,
+    pub(crate) default_exposure: Option<Exposure>,
+}
+
+pub(crate) struct RouteEntry<S> {
+    pub(crate) route: ToolRoute<S>,
+    pub(crate) exposure: Option<Exposure>,
+}
+
+impl<S> Clone for RouteEntry<S> {
+    fn clone(&self) -> Self {
+        Self { route: self.route.clone(), exposure: self.exposure }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct RouterConfig {
+    pub(crate) separator: Separator,
+    pub(crate) conflict_policy: ConflictPolicy,
+    pub(crate) inject_instructions: bool,
+    pub(crate) server_info: Implementation,
+    pub(crate) base_instructions: Option<String>,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            separator: Separator::default(),
+            conflict_policy: ConflictPolicy::default(),
+            inject_instructions: true,
+            server_info: Implementation::from_build_env(),
+            base_instructions: None,
+        }
+    }
+}
+
+/// An Axum-style hierarchical MCP tool router that compiles down to [`ToolRouter`],
+/// [`McpServer`], or (with the `codemode` feature) a built-in Code Mode server.
+pub struct McpRouter<S = ()> {
+    pub(crate) routes: BTreeMap<Vec<String>, RouteEntry<S>>,
+    pub(crate) groups: BTreeMap<Vec<String>, GroupMeta>,
+    pub(crate) config: RouterConfig,
+}
+
+impl<S> Default for McpRouter<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<S> Clone for McpRouter<S> {
+    fn clone(&self) -> Self {
+        Self {
+            routes: self.routes.clone(),
+            groups: self.groups.clone(),
+            config: self.config.clone(),
+        }
+    }
+}
+
+impl<S> McpRouter<S> {
+    /// Creates an empty [`McpRouter`].
+    pub fn new() -> Self {
+        Self { routes: BTreeMap::new(), groups: BTreeMap::new(), config: RouterConfig::default() }
+    }
+
+    /// Attaches a human-readable description to the current router group.
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.groups.entry(Vec::new()).or_default().description = Some(description.into());
+        self
+    }
+
+    /// Sets default [`ToolAnnotations`] inherited by tools in this router and nested sub-routers.
+    ///
+    /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
+    pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
+        self
+    }
+
+    /// Sets default [`Exposure`] inherited by tools in this router and nested sub-routers.
+    ///
+    /// Leaf tool exposure (`#[tool_fn(exposure = ...)]`) and closer child groups take precedence.
+    pub fn exposure(mut self, exposure: Exposure) -> Self {
+        self.groups.entry(Vec::new()).or_default().default_exposure = Some(exposure);
+        for entry in self.routes.values_mut() {
+            if entry.exposure.is_none() {
+                entry.exposure = Some(exposure);
+            }
+        }
+        self
+    }
+
+    /// Sets the separator used when flattening tool names. Defaults to [`Separator::Dot`].
+    pub fn separator(mut self, separator: Separator) -> Self {
+        self.config.separator = separator;
+        self
+    }
+
+    /// Sets how duplicate route paths are handled. Defaults to [`ConflictPolicy::Fail`].
+    pub fn conflict_policy(mut self, policy: ConflictPolicy) -> Self {
+        self.config.conflict_policy = policy;
+        self
+    }
+
+    /// Controls whether top-level group descriptions are appended to `ServerInfo.instructions`.
+    /// Defaults to `true`.
+    pub fn inject_instructions(mut self, enabled: bool) -> Self {
+        self.config.inject_instructions = enabled;
+        self
+    }
+
+    /// Sets the [`Implementation`] metadata reported by `ServerHandler::get_info`.
+    pub fn server_info(mut self, info: Implementation) -> Self {
+        self.config.server_info = info;
+        self
+    }
+
+    /// Sets base `instructions` for `ServerHandler::get_info`.
+    pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.config.base_instructions = Some(instructions.into());
+        self
+    }
+
+    /// Returns a deterministic map of `group_path -> description` formatted with the current [`Separator`].
+    pub fn group_descriptions(&self) -> BTreeMap<String, String> {
+        let sep = self.config.separator.as_str();
+        self.groups
+            .iter()
+            .filter_map(|(path, meta)| {
+                if path.is_empty() {
+                    return None;
+                }
+                meta.description.as_ref().map(|desc| (path.join(sep), desc.clone()))
+            })
+            .collect()
+    }
+
+    /// Builds a read-only [`RouterManifest`] snapshot of all groups and flattened routes.
+    pub fn manifest(&self) -> RouterManifest {
+        let sep = self.config.separator.as_str();
+        let groups = self
+            .groups
+            .iter()
+            .filter(|(path, _)| !path.is_empty())
+            .map(|(path, meta)| {
+                let tool_count = self
+                    .routes
+                    .keys()
+                    .filter(|route_path| route_path.starts_with(path.as_slice()))
+                    .count();
+                GroupInfo {
+                    path: path.join(sep),
+                    segments: path.clone(),
+                    description: meta.description.clone(),
+                    default_annotations: meta.default_annotations.clone(),
+                    default_exposure: meta.default_exposure,
+                    tool_count,
+                }
+            })
+            .collect();
+
+        let routes = self
+            .routes
+            .iter()
+            .map(|(segments, entry)| {
+                let path = segments.join(sep);
+                let mut tool = entry.route.attr.clone();
+                tool.name = Cow::Owned(path.clone());
+                RouteInfo { path, segments: segments.clone(), tool, exposure: entry.exposure }
+            })
+            .collect();
+
+        RouterManifest { separator: self.config.separator, groups, routes }
+    }
+
+    /// Wraps every route currently registered in this router with a transformation function.
+    pub fn layer<F>(mut self, mut wrapper: F) -> Self
+    where
+        F: FnMut(ToolRoute<S>) -> ToolRoute<S>,
+    {
+        self.routes = self
+            .routes
+            .into_iter()
+            .map(|(path, mut entry)| {
+                entry.route = wrapper(entry.route);
+                (path, entry)
+            })
+            .collect();
+        self
+    }
+
+    /// Registers a tool route under `name` (supports dotted paths like `"pr.create"`).
+    ///
+    /// # Panics
+    /// Panics if `name` is invalid or conflicts with an existing route under [`ConflictPolicy::Fail`].
+    pub fn route<R, M>(self, name: impl AsRef<str>, route: R) -> Self
+    where
+        R: IntoRouterRoute<S, M>,
+    {
+        self.try_route(name, route).unwrap_or_else(|e| panic!("failed to register route: {e}"))
+    }
+
+    /// Fallible variant of [`Self::route`].
+    pub fn try_route<R, M>(mut self, name: impl AsRef<str>, route: R) -> Result<Self, RouterError>
+    where
+        R: IntoRouterRoute<S, M>,
+    {
+        let segments = parse_segments(name.as_ref())?;
+        let (mut tool_route, leaf_exposure) = route.into_router_route();
+        self.apply_root_annotations(&mut tool_route);
+        let exposure = leaf_exposure.or_else(|| self.root_exposure());
+        self.insert_route(segments, RouteEntry { route: tool_route, exposure })?;
+        Ok(self)
+    }
+
+    /// Registers a tool route using its existing `attr.name`.
+    ///
+    /// # Panics
+    /// Panics if the tool's name is invalid or conflicts with an existing route.
+    pub fn route_tool<R, M>(self, route: R) -> Self
+    where
+        R: IntoRouterRoute<S, M>,
+    {
+        self.try_route_tool(route).unwrap_or_else(|e| panic!("failed to register route_tool: {e}"))
+    }
+
+    /// Fallible variant of [`Self::route_tool`].
+    pub fn try_route_tool<R, M>(mut self, route: R) -> Result<Self, RouterError>
+    where
+        R: IntoRouterRoute<S, M>,
+    {
+        let (mut tool_route, leaf_exposure) = route.into_router_route();
+        let segments = parse_segments(tool_route.attr.name.as_ref())?;
+        self.apply_root_annotations(&mut tool_route);
+        let exposure = leaf_exposure.or_else(|| self.root_exposure());
+        self.insert_route(segments, RouteEntry { route: tool_route, exposure })?;
+        Ok(self)
+    }
+
+    /// Nests a sub-router under `prefix` (supports dotted prefixes like `"github.pr"`).
+    ///
+    /// # Panics
+    /// Panics if `prefix` is invalid or any nested route conflicts under [`ConflictPolicy::Fail`].
+    pub fn nest(self, prefix: impl AsRef<str>, sub: McpRouter<S>) -> Self {
+        self.try_nest(prefix, sub).unwrap_or_else(|e| panic!("failed to nest router: {e}"))
+    }
+
+    /// Fallible variant of [`Self::nest`].
+    pub fn try_nest(
+        mut self,
+        prefix: impl AsRef<str>,
+        sub: McpRouter<S>,
+    ) -> Result<Self, RouterError> {
+        let prefix_segs = parse_segments(prefix.as_ref())?;
+        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
+        let root_exp = self.root_exposure();
+
+        for (sub_group_path, meta) in sub.groups {
+            let mut full_group_path = prefix_segs.clone();
+            full_group_path.extend(sub_group_path);
+            let entry = self.groups.entry(full_group_path).or_default();
+            if meta.description.is_some() {
+                entry.description = meta.description;
+            }
+            entry.default_annotations =
+                merge_annotations(root_ann.as_ref(), meta.default_annotations);
+            entry.default_exposure = meta.default_exposure.or(root_exp);
+        }
+
+        for (sub_path, mut entry) in sub.routes {
+            let mut full_path = prefix_segs.clone();
+            full_path.extend(sub_path);
+            if let Some(ref ann) = root_ann {
+                entry.route.attr.annotations =
+                    merge_annotations(Some(ann), entry.route.attr.annotations);
+            }
+            if entry.exposure.is_none() {
+                entry.exposure = root_exp;
+            }
+            self.insert_route(full_path, entry)?;
+        }
+
+        Ok(self)
+    }
+
+    /// Merges another router at the same namespace level.
+    ///
+    /// # Panics
+    /// Panics if any route conflicts under [`ConflictPolicy::Fail`].
+    pub fn merge(self, other: McpRouter<S>) -> Self {
+        self.try_merge(other).unwrap_or_else(|e| panic!("failed to merge router: {e}"))
+    }
+
+    /// Fallible variant of [`Self::merge`].
+    pub fn try_merge(mut self, other: McpRouter<S>) -> Result<Self, RouterError> {
+        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
+        let root_exp = self.root_exposure();
+
+        for (group_path, meta) in other.groups {
+            let entry = self.groups.entry(group_path).or_default();
+            if entry.description.is_none() {
+                entry.description = meta.description;
+            }
+            if entry.default_annotations.is_none() {
+                entry.default_annotations = meta.default_annotations;
+            }
+            if entry.default_exposure.is_none() {
+                entry.default_exposure = meta.default_exposure;
+            }
+        }
+
+        for (path, mut entry) in other.routes {
+            if let Some(ref ann) = root_ann {
+                entry.route.attr.annotations =
+                    merge_annotations(Some(ann), entry.route.attr.annotations);
+            }
+            if entry.exposure.is_none() {
+                entry.exposure = root_exp;
+            }
+            self.insert_route(path, entry)?;
+        }
+
+        Ok(self)
+    }
+
+    /// Mounts an existing `rmcp::ToolRouter<S>` under `prefix`.
+    /// Disabled routes in `router` are automatically excluded.
+    ///
+    /// # Panics
+    /// Panics if `prefix` or any tool name is invalid, or on route conflict.
+    pub fn nest_tool_router(self, prefix: impl AsRef<str>, router: ToolRouter<S>) -> Self {
+        self.try_nest_tool_router(prefix, router)
+            .unwrap_or_else(|e| panic!("failed to nest ToolRouter: {e}"))
+    }
+
+    /// Fallible variant of [`Self::nest_tool_router`].
+    pub fn try_nest_tool_router(
+        mut self,
+        prefix: impl AsRef<str>,
+        router: ToolRouter<S>,
+    ) -> Result<Self, RouterError> {
+        let prefix_segs = parse_segments(prefix.as_ref())?;
+        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
+        let root_exp = self.root_exposure();
+
+        for mut route in router {
+            let tool_segs = parse_segments(route.attr.name.as_ref())?;
+            let mut full_path = prefix_segs.clone();
+            full_path.extend(tool_segs);
+            if let Some(ref ann) = root_ann {
+                route.attr.annotations = merge_annotations(Some(ann), route.attr.annotations);
+            }
+            self.insert_route(full_path, RouteEntry { route, exposure: root_exp })?;
+        }
+
+        Ok(self)
+    }
+
+    fn root_exposure(&self) -> Option<Exposure> {
+        self.groups.get(&Vec::new()).and_then(|g| g.default_exposure)
+    }
+
+    fn apply_root_annotations(&self, route: &mut ToolRoute<S>) {
+        if let Some(root_ann) =
+            self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.as_ref())
+        {
+            route.attr.annotations =
+                merge_annotations(Some(root_ann), route.attr.annotations.take());
+        }
+    }
+
+    fn insert_route(&mut self, path: Vec<String>, entry: RouteEntry<S>) -> Result<(), RouterError> {
+        if self.config.conflict_policy == ConflictPolicy::Fail && self.routes.contains_key(&path) {
+            return Err(RouterError::DuplicateRoute {
+                path: path.join(self.config.separator.as_str()),
+            });
+        }
+        self.routes.insert(path, entry);
+        Ok(())
+    }
+
+    pub(crate) fn build_server_config(&self) -> ServerConfig {
+        let mut config = ServerConfig::default();
+        config.capabilities = ServerCapabilities::builder().enable_tools().build();
+        config.server_info = self.config.server_info.clone();
+        config.instructions = self.config.base_instructions.clone();
+
+        if self.config.inject_instructions {
+            let l0 = self.format_l0_instructions();
+            if let Some(l0) = l0 {
+                config.instructions = Some(match config.instructions {
+                    Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{l0}"),
+                    _ => l0,
+                });
+            }
+        }
+
+        config
+    }
+
+    fn format_l0_instructions(&self) -> Option<String> {
+        let sep = self.config.separator.as_str();
+        let mut described_roots: Vec<(&Vec<String>, &str)> = Vec::new();
+
+        for (path, meta) in &self.groups {
+            if path.is_empty() {
+                continue;
+            }
+            let Some(desc) = meta.description.as_deref() else {
+                continue;
+            };
+            let has_described_ancestor = (1..path.len()).any(|len| {
+                self.groups.get(&path[..len]).is_some_and(|ancestor| ancestor.description.is_some())
+            });
+            if !has_described_ancestor {
+                described_roots.push((path, desc));
+            }
+        }
+
+        if described_roots.is_empty() {
+            return None;
+        }
+
+        let total = described_roots.len();
+        let shown = total.min(MAX_L0_INSTRUCTIONS_GROUPS);
+        let mut out = String::from("Available tool groups:\n");
+        for (path, desc) in described_roots.into_iter().take(shown) {
+            out.push_str(&format!("- `{}`: {}\n", path.join(sep), desc));
+        }
+        if total > shown {
+            out.push_str(&format!("- ...and {} more groups\n", total - shown));
+        }
+        Some(out.trim_end().to_string())
+    }
+}
+
+impl<S> McpRouter<S>
+where
+    S: MaybeSend + Sync + 'static,
+{
+    /// Binds `state` into every route in this router, producing an [`McpRouter<NewS>`].
+    pub fn with_state<NewS>(self, state: S) -> McpRouter<NewS>
+    where
+        NewS: MaybeSend + 'static,
+    {
+        let state = Arc::new(state);
+        let routes = self
+            .routes
+            .into_iter()
+            .map(|(path, entry)| {
+                let inner_call = entry.route.call;
+                let state = Arc::clone(&state);
+                let wrapped =
+                    ToolRoute::new_dyn(entry.route.attr, move |ctx: ToolCallContext<'_, NewS>| {
+                        let inner_call = Arc::clone(&inner_call);
+                        let state = Arc::clone(&state);
+                        Box::pin(async move {
+                            let mut params = CallToolRequestParams::new(ctx.name);
+                            params.arguments = ctx.arguments;
+                            params.input_responses = ctx.input_responses;
+                            params.request_state = ctx.request_state;
+                            let inner_ctx =
+                                ToolCallContext::new(state.as_ref(), params, ctx.request_context);
+                            (inner_call)(inner_ctx).await
+                        })
+                    });
+                (path, RouteEntry { route: wrapped, exposure: entry.exposure })
+            })
+            .collect();
+
+        McpRouter { routes, groups: self.groups, config: self.config }
+    }
+
+    /// Maps an outer state `Outer` to `&S` for every route in this router.
+    pub fn map_state<Outer, F>(self, mapper: F) -> McpRouter<Outer>
+    where
+        Outer: MaybeSend + 'static,
+        F: Fn(&Outer) -> &S + MaybeSend + Sync + Clone + 'static,
+    {
+        let routes = self
+            .routes
+            .into_iter()
+            .map(|(path, entry)| {
+                let inner_call = entry.route.call;
+                let mapper = mapper.clone();
+                let wrapped =
+                    ToolRoute::new_dyn(entry.route.attr, move |ctx: ToolCallContext<'_, Outer>| {
+                        let inner_call = Arc::clone(&inner_call);
+                        let mapper = mapper.clone();
+                        Box::pin(async move {
+                            let inner_service = mapper(ctx.service);
+                            let mut params = CallToolRequestParams::new(ctx.name);
+                            params.arguments = ctx.arguments;
+                            params.input_responses = ctx.input_responses;
+                            params.request_state = ctx.request_state;
+                            let inner_ctx =
+                                ToolCallContext::new(inner_service, params, ctx.request_context);
+                            (inner_call)(inner_ctx).await
+                        })
+                    });
+                (path, RouteEntry { route: wrapped, exposure: entry.exposure })
+            })
+            .collect();
+
+        McpRouter { routes, groups: self.groups, config: self.config }
+    }
+}
+
+impl<S> McpRouter<S>
+where
+    S: MaybeSend + 'static,
+{
+    /// Compiles this router into a standard [`ToolRouter<S>`].
+    pub fn into_tool_router(self) -> ToolRouter<S> {
+        self.try_into_tool_router().unwrap_or_else(|e| panic!("failed to build ToolRouter: {e}"))
+    }
+
+    /// Fallible variant of [`Self::into_tool_router`].
+    pub fn try_into_tool_router(self) -> Result<ToolRouter<S>, RouterError> {
+        let sep = self.config.separator.as_str();
+        let conflict_policy = self.config.conflict_policy;
+        let mut out = ToolRouter::new();
+        let mut seen: HashMap<String, ()> = HashMap::new();
+
+        for (segments, mut entry) in self.routes {
+            let full_name = segments.join(sep);
+            if full_name.len() > MAX_TOOL_NAME_LEN {
+                return Err(RouterError::ToolNameTooLong { len: full_name.len(), name: full_name });
+            }
+            if conflict_policy == ConflictPolicy::Fail && seen.contains_key(&full_name) {
+                return Err(RouterError::DuplicateRoute { path: full_name });
+            }
+            seen.insert(full_name.clone(), ());
+            entry.route.attr.name = Cow::Owned(full_name);
+            out.add_route(entry.route);
+        }
+
+        Ok(out)
+    }
+
+    /// Compiles this router with `state` into a ready-to-serve [`McpServer<S>`].
+    pub fn into_server_with_state(self, state: S) -> McpServer<S>
+    where
+        S: Sync,
+    {
+        self.try_into_server_with_state(state)
+            .unwrap_or_else(|e| panic!("failed to build McpServer: {e}"))
+    }
+
+    /// Fallible variant of [`Self::into_server_with_state`].
+    pub fn try_into_server_with_state(self, state: S) -> Result<McpServer<S>, RouterError>
+    where
+        S: Sync,
+    {
+        let config = self.build_server_config();
+        let manifest = Arc::new(self.manifest());
+        let router = self.try_into_tool_router()?;
+        Ok(McpServer { router: Arc::new(router), state: Arc::new(state), config, manifest })
+    }
+}
+
+impl McpRouter<()> {
+    /// Creates an empty stateless [`McpRouter<()>`].
+    pub fn stateless() -> Self {
+        Self::new()
+    }
+
+    /// Compiles this stateless router into a ready-to-serve [`McpServer<()>`].
+    pub fn into_server(self) -> McpServer<()> {
+        self.into_server_with_state(())
+    }
+
+    /// Fallible variant of [`Self::into_server`].
+    pub fn try_into_server(self) -> Result<McpServer<()>, RouterError> {
+        self.try_into_server_with_state(())
+    }
+}
+
+pub(crate) fn parse_segments(input: &str) -> Result<Vec<String>, RouterError> {
+    if input.is_empty() {
+        return Err(RouterError::EmptySegment { input: input.to_string() });
+    }
+
+    let mut segments = Vec::new();
+    for raw in input.split('.') {
+        if raw.is_empty() {
+            return Err(RouterError::EmptySegment { input: input.to_string() });
+        }
+        if !raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(RouterError::InvalidSegment {
+                segment: raw.to_string(),
+                input: input.to_string(),
+            });
+        }
+        segments.push(raw.to_string());
+    }
+
+    Ok(segments)
+}
+
+fn merge_annotations(
+    parent: Option<&ToolAnnotations>,
+    child: Option<ToolAnnotations>,
+) -> Option<ToolAnnotations> {
+    match (parent, child) {
+        (None, child) => child,
+        (Some(parent), None) => Some(parent.clone()),
+        (Some(parent), Some(mut child)) => {
+            if child.title.is_none() {
+                child.title.clone_from(&parent.title);
+            }
+            if child.read_only_hint.is_none() {
+                child.read_only_hint = parent.read_only_hint;
+            }
+            if child.destructive_hint.is_none() {
+                child.destructive_hint = parent.destructive_hint;
+            }
+            if child.idempotent_hint.is_none() {
+                child.idempotent_hint = parent.idempotent_hint;
+            }
+            if child.open_world_hint.is_none() {
+                child.open_world_hint = parent.open_world_hint;
+            }
+            Some(child)
+        }
+    }
+}
