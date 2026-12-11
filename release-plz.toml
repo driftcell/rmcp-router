@@ -1,0 +1,23 @@
+[workspace]
+release_always = false
+release_commits = "^(feat|fix|perf|refactor|docs)[(:!]"
+publish_timeout = "10m"
+semver_check = true
+
+[changelog]
+protect_breaking_commits = true
+
+[[package]]
+name = "rmcp-router"
+version_group = "rmcp-router"
+publish_features = ["macros", "codemode", "codemode-zh"]
+changelog_path = "CHANGELOG.md"
+git_tag_name = "v{{ version }}"
+
+[[package]]
+name = "rmcp-router-macros"
+version_group = "rmcp-router"
+semver_check = false
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
