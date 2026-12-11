@@ -2,9 +2,18 @@
 
 ## Version Control & Commit Standards
 
-- **Conventional Commits:** Use `<type>[optional scope]: <description>` (e.g., `feat(api): add user authentication`).
+- **Conventional Commits:** Use `<type>[optional scope][!]: <description>` (e.g., `feat(api): add user authentication`).
 - **Imperative Mood:** The description must be in the imperative mood, lowercase, and without a trailing period. Use backticks for code symbols.
 - **Allowed Types:** `feat`, `fix`, `refactor`, `perf`, `chore`, `docs`, `test`, `build`, `ci`.
+- **Breaking Changes:** Append `!` after the type or scope for every breaking change, such as `feat(router)!: rename route registration methods` or `refactor(codemode)!: remove middleware compatibility layer`. Never disguise a breaking change as a non-breaking feature or refactor. Include a `BREAKING CHANGE:` footer with migration guidance when the break is not obvious.
+
+## Release Management (`release-plz`)
+
+- **Configuration Source of Truth:** `release-plz.toml` defines the release workflow. Review it before changing versions, tags, changelogs, or publishing behavior.
+- **Release Triggers:** Only matching `feat`, `fix`, `perf`, and `refactor` commits create or update a Release PR. `docs`, `chore`, `ci`, `test`, and `build` commits do not trigger a release by themselves.
+- **Breaking Versioning:** `cargo-semver-checks` supplements but does not replace the mandatory `!` marker. Mark breaking intent in the commit even when the API checker detects it.
+- **Release PR Ownership:** With `release_always = false`, publishing happens only after the generated Release PR is merged. Do not manually bump crate versions, update internal dependency versions, edit `CHANGELOG.md`, or create release tags on feature branches; release-plz owns those changes.
+- **Synchronized Crates:** `rmcp-router` and `rmcp-router-macros` share the `rmcp-router` version group. Review the Release PR for the intended semver level, synchronized versions, internal dependency update, and changelog before merging it through the normal required-CI squash flow.
 
 ## Local Development & Task Runner (`just`)
 
