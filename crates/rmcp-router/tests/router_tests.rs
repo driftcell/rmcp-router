@@ -483,3 +483,44 @@ async fn builtin_codemode_end_to_end_browse_search_and_execute() {
     let _ = client.cancel().await;
     server_task.abort();
 }
+
+#[cfg(feature = "codemode")]
+#[test]
+fn codemode_validates_synchronously_at_build_time() {
+    use rmcp_router::codemode::ValidationError;
+
+    let err = McpRouter::stateless()
+        .route("sys.ping", tool!(ping))
+        .try_into_codemode_with(|b| b.namespace("123-invalid"))
+        .err()
+        .expect("invalid JS root namespace should fail at build time");
+
+    match err {
+        RouterError::CodeModeValidation { errors } => {
+            assert!(errors.iter().any(|e| matches!(
+                e,
+                ValidationError::InvalidRootNamespace { namespace } if namespace == "123-invalid"
+            )));
+        }
+        other => panic!("expected CodeModeValidation, got {other:?}"),
+    }
+
+    #[tool_fn(exposure = "code_mode_only")]
+    async fn internal_check() -> String {
+        "ok".to_string()
+    }
+
+    let code_mode = McpRouter::stateless()
+        .route("sys.ping", tool!(ping))
+        .route("sys.check", tool!(internal_check))
+        .into_codemode();
+
+    let report = code_mode.validate().expect("valid catalog");
+    assert_eq!(report.total_tools, 2);
+    assert_eq!(report.direct_tools, 1);
+    assert_eq!(report.code_mode_tools, 1);
+
+    let dts = code_mode.render_dts();
+    assert!(dts.contains("declare namespace tools"));
+    assert!(dts.contains("check"));
+}

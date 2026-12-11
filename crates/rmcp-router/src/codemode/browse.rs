@@ -42,6 +42,7 @@ pub(crate) fn browse<'a, I>(
     entries: I,
     raw_group: Option<&str>,
     limit: Option<usize>,
+    group_descriptions: &BTreeMap<String, String>,
     config: &CodeModeConfig,
 ) -> BrowseOutcome<'a>
 where
@@ -92,7 +93,7 @@ where
     }
 
     let collapsed = collapse_prefix(&pattern, &matched);
-    BrowseOutcome::Level(build_level(collapsed, &matched, limit, config))
+    BrowseOutcome::Level(build_level(collapsed, &matched, limit, group_descriptions, config))
 }
 
 fn group_segments(value: &str) -> Vec<&str> {
@@ -161,6 +162,7 @@ fn build_level(
     prefix: Vec<String>,
     matched: &[&CatalogEntry],
     limit: Option<usize>,
+    group_descriptions: &BTreeMap<String, String>,
     config: &CodeModeConfig,
 ) -> BrowseToolsView {
     let mut children: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
@@ -200,7 +202,7 @@ fn build_level(
             child_names.iter().take(5).map(|name| (*name).to_string()).collect();
         let path = collapsed.join(".");
         subgroups.push(BrowseSubgroupView {
-            description: config.group_descriptions.get(&path).cloned(),
+            description: group_descriptions.get(&path).cloned(),
             path,
             count,
             remaining_children: child_names.len().saturating_sub(children_preview.len()),
@@ -352,7 +354,7 @@ mod tests {
         ];
         let config = no_inline_config();
 
-        let root = level(browse(entries.iter(), None, None, &config));
+        let root = level(browse(entries.iter(), None, None, &BTreeMap::new(), &config));
         assert_eq!(root.prefix, None);
         assert_eq!(root.total_tools, 7);
         let github = root.subgroups.iter().find(|group| group.path == "github").unwrap();
@@ -360,14 +362,16 @@ mod tests {
         assert_eq!(github.children_preview, ["pr", "project", "repo"]);
 
         for raw_group in ["github.pr", "github.pr.*", "github.pr.**"] {
-            let nested = level(browse(entries.iter(), Some(raw_group), None, &config));
+            let nested =
+                level(browse(entries.iter(), Some(raw_group), None, &BTreeMap::new(), &config));
             assert_eq!(nested.prefix.as_deref(), Some("github.pr"));
             assert_eq!(nested.total_tools, 3);
             assert!(nested.tools.iter().all(|tool| tool.name.starts_with("github.pr.")));
             assert!(!nested.tools.iter().any(|tool| tool.name.contains("project")));
         }
 
-        let github = level(browse(entries.iter(), Some("github.*"), None, &config));
+        let github =
+            level(browse(entries.iter(), Some("github.*"), None, &BTreeMap::new(), &config));
         assert_eq!(github.total_tools, 6);
         assert!(github.subgroups.iter().any(|group| group.path == "github.project"));
     }
@@ -376,11 +380,11 @@ mod tests {
     fn inline_short_circuit_handles_small_groups_and_exact_tools() {
         let entries = [entry("a.b.c", "One"), entry("a.b.d", "Two")];
         let default = CodeModeConfig::default();
-        match browse(entries.iter(), Some("a.b.*"), None, &default) {
+        match browse(entries.iter(), Some("a.b.*"), None, &BTreeMap::new(), &default) {
             BrowseOutcome::Inline(tools) => assert_eq!(tools.len(), 2),
             _ => panic!("small group should inline"),
         }
-        match browse(entries.iter(), Some("a.b.c"), None, &default) {
+        match browse(entries.iter(), Some("a.b.c"), None, &BTreeMap::new(), &default) {
             BrowseOutcome::Inline(tools) => {
                 assert_eq!(tools[0].tool.name.as_ref(), "a.b.c");
             }
@@ -388,13 +392,13 @@ mod tests {
         }
 
         let glob_entries = [entry("github.pr.create", "Create")];
-        match browse(glob_entries.iter(), Some("*.pr"), None, &default) {
+        match browse(glob_entries.iter(), Some("*.pr"), None, &BTreeMap::new(), &default) {
             BrowseOutcome::Inline(tools) => assert_eq!(tools.len(), 1),
             _ => panic!("small glob match should inline"),
         }
 
         let disabled = no_inline_config();
-        let view = level(browse(entries.iter(), Some("a.b.c"), None, &disabled));
+        let view = level(browse(entries.iter(), Some("a.b.c"), None, &BTreeMap::new(), &disabled));
         assert_eq!(view.total_tools, 1);
         assert_eq!(view.tools[0].name, "a.b.c");
     }
@@ -410,16 +414,17 @@ mod tests {
             entry("github.branch.rule.list", "List"),
             entry("github.branch.rule.update", "Update"),
         ];
-        let config = CodeModeConfig::builder()
-            .browse_inline_limit(0)
-            .group_description("github.branch.rule.*", "Branch protection rules")
-            .build();
+        let config = CodeModeConfig::builder().browse_inline_limit(0).build();
+        let descriptions = BTreeMap::from([(
+            normalize_group_key("github.branch.rule.*"),
+            "Branch protection rules".to_string(),
+        )]);
 
-        let collapsed = level(browse(entries.iter(), Some("a"), None, &config));
+        let collapsed = level(browse(entries.iter(), Some("a"), None, &descriptions, &config));
         assert_eq!(collapsed.prefix.as_deref(), Some("a.b.c"));
         assert_eq!(collapsed.tools.len(), 2);
 
-        let github = level(browse(entries.iter(), Some("github"), None, &config));
+        let github = level(browse(entries.iter(), Some("github"), None, &descriptions, &config));
         let branch = github
             .subgroups
             .iter()
@@ -429,7 +434,13 @@ mod tests {
         assert_eq!(branch.description.as_deref(), Some("Branch protection rules"));
         assert_eq!(branch.children_preview, ["create", "list", "update"]);
 
-        let deep = level(browse(entries.iter(), Some("github.branch.rule.*"), None, &config));
+        let deep = level(browse(
+            entries.iter(),
+            Some("github.branch.rule.*"),
+            None,
+            &BTreeMap::new(),
+            &config,
+        ));
         assert_eq!(deep.prefix.as_deref(), Some("github.branch.rule"));
         assert_eq!(deep.total_tools, 3);
     }
@@ -438,7 +449,7 @@ mod tests {
     fn leaf_and_parent_at_the_same_segment_are_both_preserved() {
         let entries = [entry("a.b", "Leaf"), entry("a.b.c", "Child C"), entry("a.b.d", "Child D")];
         let config = no_inline_config();
-        let view = level(browse(entries.iter(), Some("a"), None, &config));
+        let view = level(browse(entries.iter(), Some("a"), None, &BTreeMap::new(), &config));
         assert_eq!(view.subgroups[0].path, "a.b");
         assert_eq!(view.subgroups[0].count, 2);
         assert_eq!(view.tools.len(), 1);
@@ -453,18 +464,23 @@ mod tests {
             .collect();
         entries.push(entry("github.repo.get", "Get"));
         entries.push(entry("catalog.warehouse.list", &"测".repeat(120)));
-        let config = CodeModeConfig::builder()
-            .browse_inline_limit(0)
-            .group_description("github.pr", "Pull request operations")
-            .build();
+        let config = CodeModeConfig::builder().browse_inline_limit(0).build();
+        let descriptions =
+            BTreeMap::from([("github.pr".to_string(), "Pull request operations".to_string())]);
 
-        let github = level(browse(entries.iter(), Some("github"), None, &config));
+        let github = level(browse(entries.iter(), Some("github"), None, &descriptions, &config));
         let pr = github.subgroups.iter().find(|group| group.path == "github.pr").unwrap();
         assert_eq!(pr.description.as_deref(), Some("Pull request operations"));
         assert_eq!(pr.children_preview.len(), 5);
         assert_eq!(pr.remaining_children, 1);
 
-        let catalog = level(browse(entries.iter(), Some("catalog.warehouse"), None, &config));
+        let catalog = level(browse(
+            entries.iter(),
+            Some("catalog.warehouse"),
+            None,
+            &BTreeMap::new(),
+            &config,
+        ));
         let description = &catalog.tools[0].description;
         assert!(description.ends_with('…'));
         assert_eq!(description.chars().count(), 100);
@@ -481,28 +497,28 @@ mod tests {
         ];
         let config = CodeModeConfig::builder().browse_inline_limit(0).browse_max_entries(2).build();
 
-        match browse(entries.iter(), Some("*.pr"), None, &config) {
+        match browse(entries.iter(), Some("*.pr"), None, &BTreeMap::new(), &config) {
             BrowseOutcome::Flat(tools) => {
                 assert_eq!(tools.len(), 2);
                 assert!(tools.iter().all(|entry| tool_segments(entry)[1] == "pr"));
             }
             _ => panic!("mid-string glob should render a flat list"),
         }
-        match browse(entries.iter(), Some("github.*.create"), None, &config) {
+        match browse(entries.iter(), Some("github.*.create"), None, &BTreeMap::new(), &config) {
             BrowseOutcome::Flat(tools) => assert_eq!(tools.len(), 1),
             _ => panic!("full-path glob should render a flat list"),
         }
 
-        let empty = level(browse(entries.iter(), Some("missing"), None, &config));
+        let empty = level(browse(entries.iter(), Some("missing"), None, &BTreeMap::new(), &config));
         assert_eq!(empty.total_tools, 0);
         assert_eq!(empty.prefix.as_deref(), Some("missing"));
 
-        let limited = level(browse(entries.iter(), None, None, &config));
+        let limited = level(browse(entries.iter(), None, None, &BTreeMap::new(), &config));
         assert_eq!(limited.displayed_entries, 2);
         assert_eq!(limited.total_entries, 3);
         assert_eq!(limited.subgroups.len(), 2);
         assert!(limited.tools.is_empty());
-        let explicit = level(browse(entries.iter(), None, Some(3), &config));
+        let explicit = level(browse(entries.iter(), None, Some(3), &BTreeMap::new(), &config));
         assert_eq!(explicit.displayed_entries, 3);
     }
 
@@ -525,7 +541,7 @@ mod tests {
                 crate::codemode::config::ExecutionConfig::builder().deny_destructive(true).build(),
             )
             .build();
-        let view = level(browse(entries.iter(), None, None, &deny));
+        let view = level(browse(entries.iter(), None, None, &BTreeMap::new(), &deny));
         assert_eq!(view.total_tools, 1);
         assert_eq!(view.tools[0].name, "safe.group.read");
         assert!(!view.subgroups.iter().any(|group| group.path.contains("direct")));
@@ -536,7 +552,7 @@ mod tests {
                 crate::codemode::config::ExecutionConfig::builder().read_only_only(true).build(),
             )
             .build();
-        let view = level(browse(entries.iter(), None, None, &read_only));
+        let view = level(browse(entries.iter(), None, None, &BTreeMap::new(), &read_only));
         assert_eq!(view.total_tools, 1);
         assert_eq!(view.tools[0].name, "safe.group.read");
     }

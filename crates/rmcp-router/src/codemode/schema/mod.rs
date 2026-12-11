@@ -1,10 +1,9 @@
 //! Standalone JSON Schema to TypeScript declaration generation.
 //!
 //! Use this module when an agent or another consumer needs typed MCP tool signatures without
-//! running a [`CodeMode`](crate::codemode::CodeMode) server. It is available with no default features and
-//! has no QuickJS, search, or template dependency.
+//! running a [`CodeMode`](crate::codemode::CodeMode) server.
 //!
-//! [`generate_dts`] groups original MCP names according to [`NamespaceStrategy`](crate::codemode::NamespaceStrategy), sanitizes each
+//! [`generate_dts`] splits dot-delimited MCP tool names into nested namespaces, sanitizes each
 //! path segment, and emits async functions inside a `declare namespace` block. Input and output
 //! JSON Schemas become TypeScript types; structurally identical local definitions are hoisted and
 //! deduplicated. Descriptions, defaults, deprecation markers, original MCP names, and annotation

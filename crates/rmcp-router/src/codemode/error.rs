@@ -11,8 +11,8 @@
 //! | Script timeout, policy denial, tool failure, and similar expected execution outcomes | [`ExecuteOutput::error`](crate::codemode::ExecuteOutput::error) with [`ExecutionErrorKind`] |
 //! | Invalid meta-tool parameters | `rmcp::ErrorData` with invalid-parameters semantics |
 //!
-//! Catalog validation is opt-in through [`CodeMode::validate_tools`](crate::codemode::CodeMode::validate_tools)
-//! or [`CodeMode::validate_with_context`](crate::codemode::CodeMode::validate_with_context). Normal script
+//! Catalog validation runs automatically during `McpRouter::try_into_codemode*` and can also be
+//! inspected via [`CodeMode::validate`](crate::codemode::CodeMode::validate). Normal script
 //! failures do not become [`CodeModeError::Execution`]; that variant is available to custom
 //! execution flows that need a top-level error. This distinction lets an MCP client receive a
 //! structured, self-correctable execution result without losing the session.

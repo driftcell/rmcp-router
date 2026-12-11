@@ -7,30 +7,24 @@ use std::fmt::Write as _;
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::Value;
 
-use crate::codemode::config::NamespaceStrategy;
 use crate::codemode::schema::sanitize::{
     format_ts_property_key, sanitize_identifier, to_pascal_case,
 };
 
 /// Options controlling namespace layout in generated declarations.
 ///
-/// The default root is `tools` and the default strategy splits MCP names on `.`. Thus
-/// `github.pr.list` becomes `tools.github.pr.list`. The root and path segments are sanitized;
-/// use catalog validation when collisions should be reported rather than merely rendered.
+/// The default root is `tools`, and dot-delimited MCP names such as `github.pr.list` become
+/// `tools.github.pr.list`. The root and path segments are sanitized; use catalog validation when
+/// collisions should be reported rather than merely rendered.
 #[derive(Debug, Clone)]
 pub struct TsGenOptions {
     /// Root declaration namespace, sanitized with [`sanitize_identifier`]. Defaults to `"tools"`.
     pub root_namespace: String,
-    /// Strategy for turning an MCP name into groups and a function name. Defaults to dot splitting.
-    pub namespace_strategy: NamespaceStrategy,
 }
 
 impl Default for TsGenOptions {
     fn default() -> Self {
-        Self {
-            root_namespace: "tools".to_string(),
-            namespace_strategy: NamespaceStrategy::default(),
-        }
+        Self { root_namespace: "tools".to_string() }
     }
 }
 
@@ -42,14 +36,18 @@ impl Default for TsGenOptions {
 /// for a runnable example and schema conversion details.
 ///
 /// This function renders declarations but does not reject collisions or dangling references.
-/// Use [`find_dangling_refs`] or [`CodeMode::validate_tools`](crate::codemode::CodeMode::validate_tools)
+/// Use [`find_dangling_refs`] or [`CodeMode::validate`](crate::codemode::CodeMode::validate)
 /// when invalid declarations should be diagnosed explicitly.
 #[must_use]
 pub fn generate_dts(tools: &[&Tool], options: &TsGenOptions) -> String {
     let mut root = NamespaceNode::default();
 
     for tool in tools {
-        let raw_segments = options.namespace_strategy.split(tool.name.as_ref());
+        let raw_segments: Vec<&str> = {
+            let parts: Vec<&str> =
+                tool.name.as_ref().split('.').filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() { vec![tool.name.as_ref()] } else { parts }
+        };
         let sanitized: Vec<String> = raw_segments.iter().map(|s| sanitize_identifier(s)).collect();
         let (groups, fn_name) = match sanitized.split_last() {
             Some((last, prefix)) => (prefix, last.clone()),
