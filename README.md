@@ -32,7 +32,7 @@ use std::sync::Arc;
 use rmcp::handler::server::tool::ToolName;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ToolAnnotations};
-use rmcp_router::{Exposure, McpRouter, middleware, tool, tool_fn};
+use rmcp_router::{Exposure, McpRouter, middleware, tool, tool_fn, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +53,7 @@ struct CreatePrOutput {
 
 /// Create a pull request in a repository.
 #[tool_fn(
+    name = "create",
     title = "Create Pull Request",
     annotations(destructive_hint = false),
     exposure = "code_mode_only"
@@ -82,11 +83,11 @@ fn build_router(gh: GithubState) -> McpRouter<()> {
         .summary("Pull request workflows")
         .description("Full routing rules and prerequisites shown when entering `github.prs`.")
         .annotations(ToolAnnotations::new().open_world(true))
-        .route("create", tool!(create_pr))
+        .tools(tools![create_pr])
         .with_state(gh);
 
     McpRouter::stateless()
-        .route("ping", tool!(ping))
+        .tool(tool!(ping))
         .nest("github.prs", prs)
         .fallback(not_found)
         .layer(middleware::from_fn(|ctx, next| async move {

@@ -134,3 +134,12 @@ where
         (ToolRoute::new(spec.tool, handler), spec.exposure)
     }
 }
+
+/// Marker adapter for pre-normalized `(ToolRoute<S>, Option<Exposure>)` pairs emitted by `tools![]`.
+pub struct NormalizedRouteAdapter;
+
+impl<S> IntoRouterRoute<S, NormalizedRouteAdapter> for (ToolRoute<S>, Option<Exposure>) {
+    fn into_router_route(self) -> (ToolRoute<S>, Option<Exposure>) {
+        self
+    }
+}

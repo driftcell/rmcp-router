@@ -845,3 +845,62 @@ async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() 
     let _ = client2.cancel().await;
     server_task2.abort();
 }
+
+#[tokio::test]
+async fn cohesive_tool_and_batch_tools_macro_registration() {
+    use rmcp::{ServiceExt, model::CallToolRequestParams};
+    use rmcp_router::tools;
+
+    struct DemandState {
+        tenant: String,
+    }
+
+    #[tool_fn]
+    async fn list_demands(state: &DemandState) -> String {
+        format!("list:{}", state.tenant)
+    }
+
+    #[tool_fn(name = "get")]
+    async fn get_demand(state: &DemandState) -> String {
+        format!("get:{}", state.tenant)
+    }
+
+    #[tool_fn(exposure = "direct")]
+    async fn health() -> String {
+        "ok".into()
+    }
+
+    let demands = McpRouter::new()
+        .summary("Demand workflows")
+        .tools(tools![list_demands, get_demand, health])
+        .tools(tools![]) // empty batch compiles cleanly without type annotations
+        .with_state(DemandState { tenant: "acme".into() });
+
+    let server = McpRouter::stateless().tool(tool!(ping)).nest("demands", demands).into_server();
+
+    let names: Vec<String> = server.manifest().routes.iter().map(|r| r.path.clone()).collect();
+    assert_eq!(names, vec!["demands.get", "demands.health", "demands.list_demands", "ping"]);
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let list_res = client
+        .call_tool(CallToolRequestParams::new("demands.list_demands"))
+        .await
+        .expect("demands.list_demands");
+    assert!(format!("{list_res:?}").contains("list:acme"));
+
+    let get_res =
+        client.call_tool(CallToolRequestParams::new("demands.get")).await.expect("demands.get");
+    assert!(format!("{get_res:?}").contains("get:acme"));
+
+    let ping_res = client.call_tool(CallToolRequestParams::new("ping")).await.expect("ping");
+    assert!(format!("{ping_res:?}").contains("pong"));
+
+    let _ = client.cancel().await;
+    server_task.abort();
+}

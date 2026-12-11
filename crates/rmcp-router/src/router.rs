@@ -354,19 +354,22 @@ impl<S> McpRouter<S> {
         Ok(self)
     }
 
-    /// Registers a tool route using its existing `attr.name`.
+    /// Registers a tool using its own declared name (from `#[tool_fn]` or `Tool::name`).
+    ///
+    /// Prefer this over [`Self::route`] when the tool's name is defined cohesively on the
+    /// handler function itself; use [`Self::route`] when overriding or aliasing the path.
     ///
     /// # Panics
     /// Panics if the tool's name is invalid or conflicts with an existing route.
-    pub fn route_tool<R, M>(self, route: R) -> Self
+    pub fn tool<R, M>(self, route: R) -> Self
     where
         R: IntoRouterRoute<S, M>,
     {
-        self.try_route_tool(route).unwrap_or_else(|e| panic!("failed to register route_tool: {e}"))
+        self.try_tool(route).unwrap_or_else(|e| panic!("failed to register tool: {e}"))
     }
 
-    /// Fallible variant of [`Self::route_tool`].
-    pub fn try_route_tool<R, M>(mut self, route: R) -> Result<Self, RouterError>
+    /// Fallible variant of [`Self::tool`].
+    pub fn try_tool<R, M>(mut self, route: R) -> Result<Self, RouterError>
     where
         R: IntoRouterRoute<S, M>,
     {
@@ -375,6 +378,38 @@ impl<S> McpRouter<S> {
         self.apply_root_annotations(&mut tool_route);
         let exposure = leaf_exposure.or_else(|| self.root_exposure());
         self.insert_route(segments, RouteEntry { route: tool_route, exposure })?;
+        Ok(self)
+    }
+
+    /// Registers a batch of tools using each tool's own declared name.
+    ///
+    /// Pairs with `tools![fn_a, fn_b, ...]` for concise, explicit group registration:
+    ///
+    /// ```rust,ignore
+    /// McpRouter::new()
+    ///     .summary("Pull request workflows")
+    ///     .tools(tools![list_prs, get_pr, create_pr])
+    /// ```
+    ///
+    /// # Panics
+    /// Panics if any tool name is invalid or conflicts with an existing route.
+    pub fn tools<I, R, M>(self, routes: I) -> Self
+    where
+        I: IntoIterator<Item = R>,
+        R: IntoRouterRoute<S, M>,
+    {
+        self.try_tools(routes).unwrap_or_else(|e| panic!("failed to register tools: {e}"))
+    }
+
+    /// Fallible variant of [`Self::tools`].
+    pub fn try_tools<I, R, M>(mut self, routes: I) -> Result<Self, RouterError>
+    where
+        I: IntoIterator<Item = R>,
+        R: IntoRouterRoute<S, M>,
+    {
+        for route in routes {
+            self = self.try_tool(route)?;
+        }
         Ok(self)
     }
 
