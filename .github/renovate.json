@@ -1,0 +1,50 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:best-practices",
+    "security:minimumReleaseAgeCrate"
+  ],
+  "timezone": "Asia/Shanghai",
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "prConcurrentLimit": 5,
+  "semanticCommits": "enabled",
+  "semanticCommitType": "chore",
+  "semanticCommitScope": "deps",
+  "cargo": {
+    "rangeStrategy": "auto"
+  },
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": [
+      "before 6am on monday"
+    ]
+  },
+  "packageRules": [
+    {
+      "description": "Require 3 days release age for GitHub Actions and group them",
+      "matchManagers": ["github-actions"],
+      "minimumReleaseAge": "3 days",
+      "groupName": "github-actions"
+    },
+    {
+      "description": "Keep cargo commits as chore(deps) so they do not trigger release-plz",
+      "matchManagers": ["cargo"],
+      "semanticCommitType": "chore",
+      "semanticCommitScope": "deps"
+    },
+    {
+      "description": "Group non-major Rust dependency updates",
+      "matchManagers": ["cargo"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "rust dependencies (non-major)"
+    },
+    {
+      "description": "Keep rmcp updates in a dedicated PR",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["rmcp"],
+      "groupName": "rmcp"
+    }
+  ]
+}
