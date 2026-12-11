@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/driftcell/rmcp-router/compare/v0.1.0...v0.2.0) - 2026-12-11
+
+### Other
+
+- *(codemode)* compile catalog from router manifest ([#4](https://github.com/driftcell/rmcp-router/pull/4))
+
 ## [0.1.0](https://github.com/driftcell/rmcp-router/releases/tag/v0.1.0) - 2026-12-11
 
 ### Added
