@@ -50,7 +50,9 @@ pub mod state;
 pub mod codemode;
 
 pub use error::RouterError;
-pub use exposure::{Exposure, IntoRouterRoute, RmcpRouteAdapter, ToolSpec, ToolSpecAdapter};
+pub use exposure::{
+    Exposure, IntoRouterRoute, NormalizedRouteAdapter, RmcpRouteAdapter, ToolSpec, ToolSpecAdapter,
+};
 pub use manifest::{GroupInfo, RouteInfo, RouterManifest};
 pub use middleware::{BoxFuture, Next};
 pub use router::{ConflictPolicy, McpRouter, Separator};
@@ -59,4 +61,4 @@ pub use state::State;
 
 #[cfg(feature = "macros")]
 #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]
-pub use rmcp_router_macros::{tool, tool_fn};
+pub use rmcp_router_macros::{tool, tool_fn, tools};

@@ -10,7 +10,10 @@ use darling::{FromMeta, ast::NestedMeta};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{ToTokens, format_ident, quote};
-use syn::{Attribute, Expr, FnArg, ItemFn, Path, ReturnType, Signature, Type, parse_macro_input};
+use syn::{
+    Attribute, Expr, FnArg, ItemFn, Path, ReturnType, Signature, Token, Type, parse_macro_input,
+    punctuated::Punctuated,
+};
 
 #[derive(FromMeta, Default, Debug)]
 #[darling(default)]
@@ -57,7 +60,7 @@ pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// Expands `tool!(path::to::handler_fn)` into
 /// `(path::to::handler_fn_tool_spec(), path::to::handler_fn_tool_handler)`.
 ///
-/// Pairs seamlessly with [`macro@tool_fn`] and `McpRouter::route` / `McpRouter::route_tool`.
+/// Pairs seamlessly with [`macro@tool_fn`] and `McpRouter::tool` / `McpRouter::route`.
 #[proc_macro]
 pub fn tool(input: TokenStream) -> TokenStream {
     let path = parse_macro_input!(input as Path);
@@ -72,6 +75,48 @@ pub fn tool(input: TokenStream) -> TokenStream {
     spec_last.ident = format_ident!("{}_tool_spec", spec_last.ident);
     handler_last.ident = format_ident!("{}_tool_handler", handler_last.ident);
     quote! { (#spec_path(), #handler_path) }.into()
+}
+
+/// Expands `tools![fn_a, mod_b::fn_b, ...]` into a heterogeneous `Vec` of normalized routes
+/// ready to pass into `McpRouter::tools` / `McpRouter::try_tools`.
+///
+/// Each function's tool name is taken from its `#[tool_fn]` metadata (defaulting to the
+/// function name, or overridden via `#[tool_fn(name = "...")]`).
+#[proc_macro]
+pub fn tools(input: TokenStream) -> TokenStream {
+    let paths = parse_macro_input!(input with Punctuated::<Path, Token![,]>::parse_terminated);
+    if paths.is_empty() {
+        return quote! {
+            ::std::vec::Vec::<(
+                ::rmcp::handler::server::router::tool::ToolRoute<_>,
+                ::core::option::Option<::rmcp_router::Exposure>,
+            )>::new()
+        }
+        .into();
+    }
+
+    let mut entries = Vec::with_capacity(paths.len());
+    for path in paths {
+        let mut spec_path = path.clone();
+        let mut handler_path = path.clone();
+        let Some(spec_last) = spec_path.segments.last_mut() else {
+            return syn::Error::new_spanned(path, "expected a function path")
+                .to_compile_error()
+                .into();
+        };
+        let Some(handler_last) = handler_path.segments.last_mut() else {
+            return syn::Error::new_spanned(path, "expected a function path")
+                .to_compile_error()
+                .into();
+        };
+        spec_last.ident = format_ident!("{}_tool_spec", spec_last.ident);
+        handler_last.ident = format_ident!("{}_tool_handler", handler_last.ident);
+        entries.push(quote! {
+            ::rmcp_router::IntoRouterRoute::into_router_route((#spec_path(), #handler_path))
+        });
+    }
+
+    quote! { ::std::vec![#(#entries),*] }.into()
 }
 
 fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> {
