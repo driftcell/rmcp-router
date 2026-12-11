@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/driftcell/rmcp-router/compare/v0.2.0...v0.3.0) - 2026-12-11
+
+### Added
+
+- *(router)* add batch tool registration ([#12](https://github.com/driftcell/rmcp-router/pull/12))
+- *(router)* add typed middleware and borrowed state ([#10](https://github.com/driftcell/rmcp-router/pull/10))
+
+### Other
+
+- *(readme)* center title and badges ([#9](https://github.com/driftcell/rmcp-router/pull/9))
+- *(readme)* add project badges ([#6](https://github.com/driftcell/rmcp-router/pull/6))
+
 ## [0.2.0](https://github.com/driftcell/rmcp-router/compare/v0.1.0...v0.2.0) - 2026-12-11
 
 ### Other
