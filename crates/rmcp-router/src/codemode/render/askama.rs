@@ -41,6 +41,7 @@ struct SearchDetailedTemplate<'a> {
 #[template(path = "browse_tools.md", escape = "none")]
 struct BrowseToolsTemplate<'a> {
     prefix: Option<&'a str>,
+    description: Option<&'a str>,
     total_tools: usize,
     subgroups: &'a [BrowseSubgroupView],
     tools: &'a [BrowseToolView],
@@ -102,6 +103,7 @@ impl OutputRenderer for AskamaRenderer {
     fn render_browse(&self, view: &BrowseToolsView) -> Result<String, CodeModeError> {
         let tpl = BrowseToolsTemplate {
             prefix: view.prefix.as_deref(),
+            description: view.description.as_deref(),
             total_tools: view.total_tools,
             subgroups: &view.subgroups,
             tools: &view.tools,

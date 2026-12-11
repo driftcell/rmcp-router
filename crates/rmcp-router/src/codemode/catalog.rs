@@ -8,7 +8,8 @@
 //!
 //! 1. Resolve each route's [`Exposure`] from [`crate::RouteInfo::resolved_exposure`] using
 //!    [`CodeModeConfig::default_exposure`] as the fallback.
-//! 2. Collect group descriptions directly from [`RouterManifest::groups`].
+//! 2. Collect concise group summaries and full group descriptions directly from
+//!    [`RouterManifest::groups`].
 //! 3. Sanitize dot-separated path segments and build direct tools, code-mode bindings,
 //!    meta-tool declarations, and the BM25F search index.
 //! 4. Record invalid roots, unreachable exposure, path collisions, and dangling schema references
@@ -72,7 +73,10 @@ pub struct Catalog {
     pub direct_tools: Vec<Tool>,
     /// Tool bindings passed into [`crate::codemode::runtime::CodeExecutor`].
     pub code_mode_bindings: Vec<ToolBinding>,
-    /// Group descriptions collected from [`RouterManifest::groups`], keyed by dotted group path.
+    /// Concise one-line group summaries (explicit or derived from description) for L0 instructions
+    /// and parent browse rows, keyed by dotted group path.
+    pub group_summaries: BTreeMap<String, String>,
+    /// Full detailed group descriptions shown only when drilling into a group, keyed by dotted group path.
     pub group_descriptions: BTreeMap<String, String>,
     /// Top-level group counts for searchable tools (sorted alphabetically).
     pub top_level_groups: BTreeMap<String, usize>,
@@ -109,19 +113,20 @@ impl Catalog {
 
         let root_ident = sanitize_identifier(&config.namespace);
 
+        let mut group_summaries = BTreeMap::new();
         let mut group_descriptions = BTreeMap::new();
         for group in &manifest.groups {
+            let sanitized_path =
+                group.segments.iter().map(|s| sanitize_identifier(s)).collect::<Vec<_>>().join(".");
+            let key = normalize_group_key(&sanitized_path);
+            if key.is_empty() {
+                continue;
+            }
+            if let Some(summary) = group.effective_summary() {
+                group_summaries.insert(key.clone(), summary);
+            }
             if let Some(desc) = &group.description {
-                let sanitized_path = group
-                    .segments
-                    .iter()
-                    .map(|s| sanitize_identifier(s))
-                    .collect::<Vec<_>>()
-                    .join(".");
-                let key = normalize_group_key(&sanitized_path);
-                if !key.is_empty() {
-                    group_descriptions.insert(key, desc.clone());
-                }
+                group_descriptions.insert(key, desc.clone());
             }
         }
 
@@ -254,6 +259,7 @@ impl Catalog {
             entries,
             direct_tools,
             code_mode_bindings,
+            group_summaries,
             group_descriptions,
             top_level_groups,
             search_meta_tool,

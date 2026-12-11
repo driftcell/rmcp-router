@@ -4,12 +4,14 @@ use rmcp::model::{Tool, ToolAnnotations};
 
 use crate::{Exposure, Separator};
 
+const MAX_DERIVED_SUMMARY_CHARS: usize = 100;
+
 /// Read-only snapshot of an [`crate::McpRouter`]'s hierarchical groups and flattened routes.
 #[derive(Debug, Clone)]
 pub struct RouterManifest {
     /// Separator configured for formatting `path` fields.
     pub separator: Separator,
-    /// Described, annotated, or exposure-configured groups in deterministic lexicographical order.
+    /// Described, summarized, annotated, or exposure-configured groups in deterministic lexicographical order.
     pub groups: Vec<GroupInfo>,
     /// Registered tool routes in deterministic lexicographical order.
     pub routes: Vec<RouteInfo>,
@@ -22,7 +24,9 @@ pub struct GroupInfo {
     pub path: String,
     /// Raw path segments (e.g. `["github", "pr"]`).
     pub segments: Vec<String>,
-    /// Optional description attached via [`crate::McpRouter::description`].
+    /// Optional concise one-line summary attached via [`crate::McpRouter::summary`].
+    pub summary: Option<String>,
+    /// Optional detailed description attached via [`crate::McpRouter::description`].
     pub description: Option<String>,
     /// Default [`ToolAnnotations`] configured on this group, if any.
     pub default_annotations: Option<ToolAnnotations>,
@@ -30,6 +34,52 @@ pub struct GroupInfo {
     pub default_exposure: Option<Exposure>,
     /// Number of registered tools under this group subtree.
     pub tool_count: usize,
+}
+
+impl GroupInfo {
+    /// Returns the concise one-line summary for top-level `instructions` and parent browse rows.
+    ///
+    /// Uses [`Self::summary`] when set; otherwise derives a single-line summary from the
+    /// first sentence or line of [`Self::description`] (capped at 100 characters).
+    #[must_use]
+    pub fn effective_summary(&self) -> Option<String> {
+        effective_summary_from(self.summary.as_deref(), self.description.as_deref())
+    }
+}
+
+/// Derives a concise one-line summary from an optional explicit `summary` and fallback `description`.
+pub(crate) fn effective_summary_from(
+    summary: Option<&str>,
+    description: Option<&str>,
+) -> Option<String> {
+    if let Some(text) = summary.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    description.and_then(summarize_description)
+}
+
+/// Extracts the first non-empty line/sentence from a multi-line description, capped on a UTF-8 boundary.
+pub(crate) fn summarize_description(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let normalized = first_line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+    let sentence_end = normalized
+        .char_indices()
+        .find_map(|(index, token)| {
+            matches!(token, '.' | '!' | '?' | '。' | '！' | '？')
+                .then_some(index + token.len_utf8())
+        })
+        .unwrap_or(normalized.len());
+    let sentence = &normalized[..sentence_end];
+    if sentence.chars().count() <= MAX_DERIVED_SUMMARY_CHARS {
+        Some(sentence.to_string())
+    } else {
+        let mut truncated: String = sentence.chars().take(MAX_DERIVED_SUMMARY_CHARS - 1).collect();
+        truncated.push('…');
+        Some(truncated)
+    }
 }
 
 /// Metadata for a single flattened tool route in a [`RouterManifest`].
@@ -62,8 +112,10 @@ impl fmt::Display for RouterManifest {
         if !self.groups.is_empty() {
             writeln!(f, "  Groups:")?;
             for g in &self.groups {
-                match &g.description {
-                    Some(desc) => writeln!(f, "    - {} ({}): {}", g.path, g.tool_count, desc)?,
+                match g.effective_summary() {
+                    Some(summary) => {
+                        writeln!(f, "    - {} ({}): {}", g.path, g.tool_count, summary)?;
+                    }
                     None => writeln!(f, "    - {} ({})", g.path, g.tool_count)?,
                 }
             }

@@ -134,6 +134,7 @@ impl CodeMode {
                 self.catalog.entries.values(),
                 params.group.as_deref(),
                 params.limit,
+                &self.catalog.group_summaries,
                 &self.catalog.group_descriptions,
                 &self.config,
             );
@@ -156,9 +157,35 @@ impl CodeMode {
         limit: Option<usize>,
     ) -> Result<CallToolResponse, McpError> {
         match outcome {
-            BrowseOutcome::Inline(tools) => {
+            BrowseOutcome::Inline { tools, prefix, group_description } => {
                 let outcome = Self::browse_search_outcome(tools, None);
-                self.render_search_outcome(outcome, SearchFormat::Detailed)
+                let mut resp = self.render_search_outcome(outcome, SearchFormat::Detailed)?;
+                if let Some(desc) = group_description
+                    && let CallToolResponse::Complete(ref mut result) = resp
+                {
+                    let header = match prefix {
+                        Some(ref p) => format!("## Group: `{p}`\n\n{desc}\n\n"),
+                        None => format!("{desc}\n\n"),
+                    };
+                    if let Some(existing) = result
+                        .content
+                        .first()
+                        .and_then(|block| block.as_text())
+                        .map(|t| t.text.as_str())
+                    {
+                        let combined = format!("{header}{existing}");
+                        result.content[0] = ContentBlock::text(combined);
+                    } else {
+                        result.content.insert(0, ContentBlock::text(header));
+                    }
+                    if let Some(Value::Object(ref mut obj)) = result.structured_content {
+                        if let Some(p) = prefix {
+                            obj.insert("group".to_string(), Value::String(p));
+                        }
+                        obj.insert("description".to_string(), Value::String(desc));
+                    }
+                }
+                Ok(resp)
             }
             BrowseOutcome::Flat(tools) => {
                 let limit = Some(limit.unwrap_or(self.config.browse_max_entries));
@@ -334,7 +361,7 @@ impl CodeMode {
 
     fn group_overview_note(&self) -> String {
         let search = &self.config.meta_tools.search_tool_name;
-        let roots = root_most_group_descriptions(&self.catalog.group_descriptions);
+        let roots = root_most_group_descriptions(&self.catalog.group_summaries);
         let mut lines = Vec::new();
 
         if !roots.is_empty() {
@@ -342,8 +369,8 @@ impl CodeMode {
             lines.push(format!(
                 "Tool groups available via `{search}` (omit `query` to browse, or pass `group` to drill down):"
             ));
-            for (prefix, description) in roots.into_iter().take(12) {
-                lines.push(format!("- `{prefix}`: {description}"));
+            for (prefix, summary) in roots.into_iter().take(12) {
+                lines.push(format!("- `{prefix}`: {summary}"));
             }
             if omitted > 0 {
                 lines.push(format!("...and {omitted} more groups"));
@@ -517,9 +544,9 @@ fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
 
 /// Fluent builder for [`CodeMode`].
 ///
-/// Group descriptions and per-route [`Exposure`] policies are read directly from the wrapped
-/// [`McpServer`]'s [`RouterManifest`]. Use this builder to customize the JS root namespace,
-/// fallback exposure, search/execution/render configs, or plug in custom backends.
+/// Group summaries, descriptions, and per-route [`Exposure`] policies are read directly from
+/// the wrapped [`McpServer`]'s [`RouterManifest`]. Use this builder to customize the JS root
+/// namespace, fallback exposure, search/execution/render configs, or plug in custom backends.
 pub struct CodeModeBuilder {
     inner: McpServer<()>,
     config: CodeModeConfigBuilder,
@@ -663,10 +690,11 @@ fn browse_structured_content(view: &BrowseToolsView) -> Value {
         "mode": "browse",
         "total_matched": view.total_tools,
         "group": view.prefix.as_deref(),
+        "description": view.description.as_deref(),
         "subgroups": view.subgroups.iter().map(|group| serde_json::json!({
             "path": group.path,
             "count": group.count,
-            "description": group.description,
+            "summary": group.summary,
             "children_preview": group.children_preview,
             "remaining_children": group.remaining_children,
         })).collect::<Vec<_>>(),

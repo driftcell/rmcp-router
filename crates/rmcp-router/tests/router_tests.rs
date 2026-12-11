@@ -524,3 +524,324 @@ fn codemode_validates_synchronously_at_build_time() {
     assert!(dts.contains("declare namespace tools"));
     assert!(dts.contains("check"));
 }
+
+#[tokio::test]
+async fn borrowed_state_zero_clone_async_and_sync_tool_fn() {
+    use rmcp::{ServiceExt, model::CallToolRequestParams, schemars::JsonSchema};
+
+    // Intentionally does NOT implement `Clone` to prove zero-clone borrowed state `&S`.
+    struct NonCloneState {
+        prefix: String,
+        hits: AtomicUsize,
+    }
+
+    #[derive(Deserialize, JsonSchema)]
+    struct EchoInput {
+        msg: String,
+    }
+
+    /// Async tool borrowing `&NonCloneState` directly.
+    #[tool_fn(title = "Async Borrowed Echo")]
+    async fn async_echo(state: &NonCloneState, Parameters(input): Parameters<EchoInput>) -> String {
+        let n = state.hits.fetch_add(1, Ordering::SeqCst) + 1;
+        format!("{}:{}#{n}", state.prefix, input.msg)
+    }
+
+    /// Sync tool borrowing `&NonCloneState` directly.
+    #[tool_fn]
+    fn sync_count(state: &NonCloneState) -> String {
+        format!("count={}", state.hits.load(Ordering::SeqCst))
+    }
+
+    // Original functions remain directly callable in unit tests without any macro wrapper.
+    let direct_state = NonCloneState { prefix: "unit".into(), hits: AtomicUsize::new(0) };
+    assert_eq!(
+        async_echo(&direct_state, Parameters(EchoInput { msg: "hi".into() })).await,
+        "unit:hi#1"
+    );
+    assert_eq!(sync_count(&direct_state), "count=1");
+
+    let router = McpRouter::new()
+        .route("echo", tool!(async_echo))
+        .route("count", tool!(sync_count))
+        .with_state(NonCloneState { prefix: "live".into(), hits: AtomicUsize::new(0) });
+
+    let server = McpRouter::stateless().nest("svc", router).into_server();
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let mut req = CallToolRequestParams::new("svc.echo");
+    req.arguments = serde_json::json!({ "msg": "hello" }).as_object().cloned();
+    let res = client.call_tool(req).await.expect("svc.echo");
+    assert!(format!("{res:?}").contains("live:hello#1"));
+
+    let count_res =
+        client.call_tool(CallToolRequestParams::new("svc.count")).await.expect("svc.count");
+    assert!(format!("{count_res:?}").contains("count=1"));
+
+    let _ = client.cancel().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn typed_middleware_from_fn_with_state_and_borrowed() {
+    use std::sync::Mutex;
+
+    use rmcp::{
+        ServiceExt,
+        handler::server::tool::ToolCallContext,
+        model::{CallToolRequestParams, CallToolResponse},
+    };
+    use rmcp_router::{Next, middleware};
+
+    struct BorrowedCfg {
+        tag: String,
+    }
+
+    #[tool_fn]
+    async fn read_tag(cfg: &BorrowedCfg) -> String {
+        cfg.tag.clone()
+    }
+
+    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    async fn named_audit(
+        log: Arc<Mutex<Vec<String>>>,
+        ctx: ToolCallContext<'static, ()>,
+        next: Next<()>,
+    ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        let name = ctx.name.to_string();
+        log.lock().unwrap().push(format!("named:before:{name}"));
+        let res = next.run(ctx).await;
+        log.lock().unwrap().push(format!("named:after:{name}"));
+        res
+    }
+
+    let trace_borrowed = Arc::clone(&trace);
+    let inner = McpRouter::new()
+        .route("tag", tool!(read_tag))
+        .layer(middleware::from_fn_borrowed(move |ctx: ToolCallContext<'_, BorrowedCfg>, next| {
+            let log = Arc::clone(&trace_borrowed);
+            Box::pin(async move {
+                log.lock().unwrap().push(format!("borrowed:{}", ctx.service.tag));
+                next.run(ctx).await
+            })
+        }))
+        .with_state(BorrowedCfg { tag: "alpha".into() });
+
+    let trace_outer = Arc::clone(&trace);
+    let server = McpRouter::stateless()
+        .nest("mw", inner)
+        .layer(middleware::from_fn_with_state(Arc::clone(&trace), named_audit))
+        .layer(middleware::from_fn(move |ctx, next| {
+            let log = Arc::clone(&trace_outer);
+            async move {
+                log.lock().unwrap().push(format!("outer:{}", ctx.name));
+                next.run(ctx).await
+            }
+        }))
+        .into_server();
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let res = client.call_tool(CallToolRequestParams::new("mw.tag")).await.expect("mw.tag");
+    assert!(format!("{res:?}").contains("alpha"));
+
+    let events = trace.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        vec!["outer:mw.tag", "named:before:mw.tag", "borrowed:alpha", "named:after:mw.tag",]
+    );
+
+    let _ = client.cancel().await;
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn fallback_hook_handles_unregistered_tools_and_integrates_with_layer() {
+    use rmcp::{
+        ServiceExt,
+        handler::server::tool::ToolName,
+        model::{CallToolRequestParams, CallToolResult, ContentBlock},
+    };
+    use rmcp_router::middleware;
+
+    async fn structured_not_found(ToolName(name): ToolName) -> CallToolResult {
+        CallToolResult::error(vec![ContentBlock::text(
+            serde_json::json!({
+                "code": "TOOL_NOT_AVAILABLE",
+                "tool": name,
+            })
+            .to_string(),
+        )])
+    }
+
+    let audited = Arc::new(AtomicUsize::new(0));
+    let audited_clone = Arc::clone(&audited);
+
+    let server = McpRouter::stateless()
+        .route("health.ping", tool!(ping))
+        .fallback(structured_not_found)
+        .layer(middleware::from_fn(move |ctx, next| {
+            let counter = Arc::clone(&audited_clone);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                next.run(ctx).await
+            }
+        }))
+        .into_server();
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let res = client
+        .call_tool(CallToolRequestParams::new("does.not.exist"))
+        .await
+        .expect("fallback should return structured tool error instead of protocol error");
+    assert_eq!(res.is_error, Some(true));
+    let text = format!("{res:?}");
+    assert!(text.contains("TOOL_NOT_AVAILABLE"));
+    assert!(text.contains("does.not.exist"));
+    assert_eq!(audited.load(Ordering::SeqCst), 1);
+
+    let _ = client.cancel().await;
+    server_task.abort();
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() {
+    use rmcp::{
+        ServiceExt,
+        handler::server::tool::ToolName,
+        model::{CallToolRequestParams, CallToolResult, ContentBlock},
+    };
+
+    #[tool_fn(exposure = "code_mode_only")]
+    async fn doc_get() -> String {
+        "get".into()
+    }
+
+    #[tool_fn(exposure = "code_mode_only")]
+    async fn doc_search() -> String {
+        "search".into()
+    }
+
+    #[tool_fn(exposure = "code_mode_only")]
+    async fn bill_list() -> String {
+        "list".into()
+    }
+
+    async fn tool_not_available(ToolName(name): ToolName) -> CallToolResult {
+        CallToolResult::error(vec![ContentBlock::text(format!("TOOL_NOT_AVAILABLE:{name}"))])
+    }
+
+    // Group 1: explicit `summary` + detailed `description`
+    let docs_group = McpRouter::new()
+        .summary("Document search and retrieval")
+        .description(
+            "Full routing rules for docs.\n\nPrerequisites: call doc_search before doc_get.",
+        )
+        .route("get", tool!(doc_get))
+        .route("search", tool!(doc_search));
+
+    // Group 2: only multi-sentence `description` (summary auto-derived from first sentence)
+    let billing_group = McpRouter::new()
+        .description(
+            "Billing queries and invoices. Never mutate closed periods.\n\nExtra boundaries.",
+        )
+        .route("list", tool!(bill_list));
+
+    let router = McpRouter::stateless()
+        .instructions("HDI base instructions")
+        .nest("docs", docs_group)
+        .nest("billing", billing_group)
+        .fallback(tool_not_available);
+
+    // 1. Default `into_codemode()` must NOT duplicate group summaries
+    let cm = router.clone().try_into_codemode_with(|b| b.browse_inline_limit(0)).expect("codemode");
+    let info = cm.get_info();
+    let instr = info.instructions.expect("instructions");
+    assert!(instr.contains("HDI base instructions"));
+    assert!(!instr.contains("Available tool groups:"), "router-side list must be suppressed");
+    assert_eq!(instr.matches("Document search and retrieval").count(), 1);
+    assert!(!instr.contains("Prerequisites: call doc_search"), "full description stays out of L0");
+    assert_eq!(instr.matches("Billing queries and invoices.").count(), 1);
+    assert!(!instr.contains("Never mutate closed periods"), "only first sentence derived for L0");
+
+    // 2. Respects `router.inject_instructions(false)`
+    let cm_no_inject = router.clone().inject_instructions(false).into_codemode();
+    let instr_no_inject = cm_no_inject.get_info().instructions.expect("instructions");
+    assert!(instr_no_inject.contains("HDI base instructions"));
+    assert!(!instr_no_inject.contains("Document search and retrieval"));
+
+    // 3. End-to-end browse: root shows summaries only; entering `docs` shows full description;
+    //    unknown tool triggers fallback.
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    let server_task = tokio::spawn(async move {
+        let running = cm.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    // Root browse
+    let root_res =
+        client.call_tool(CallToolRequestParams::new("search_tools")).await.expect("root browse");
+    let root_text = format!("{root_res:?}");
+    assert!(root_text.contains("Document search and retrieval"));
+    assert!(!root_text.contains("Prerequisites: call doc_search"));
+    assert!(root_text.contains("Billing queries and invoices."));
+    assert!(!root_text.contains("Never mutate closed periods"));
+
+    // Drill into `docs` -> full description rendered
+    let mut docs_req = CallToolRequestParams::new("search_tools");
+    docs_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
+    let docs_res = client.call_tool(docs_req).await.expect("docs browse");
+    let docs_text = format!("{docs_res:?}");
+    assert!(docs_text.contains("Full routing rules for docs."));
+    assert!(docs_text.contains("Prerequisites: call doc_search before doc_get."));
+
+    // Unknown tool in CodeMode delegates to inner fallback
+    let missing_res = client
+        .call_tool(CallToolRequestParams::new("unknown.tool"))
+        .await
+        .expect("codemode fallback");
+    assert_eq!(missing_res.is_error, Some(true));
+    assert!(format!("{missing_res:?}").contains("TOOL_NOT_AVAILABLE:unknown.tool"));
+
+    let _ = client.cancel().await;
+    server_task.abort();
+
+    // 4. Small-group inline browse also surfaces full group description
+    let cm_inline = router.into_codemode();
+    let (server_io2, client_io2) = tokio::io::duplex(8192);
+    let server_task2 = tokio::spawn(async move {
+        let running = cm_inline.serve(server_io2).await.expect("serve inline");
+        let _ = running.waiting().await;
+    });
+    let client2 = ().serve(client_io2).await.expect("client inline");
+
+    let mut inline_req = CallToolRequestParams::new("search_tools");
+    inline_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
+    let inline_res = client2.call_tool(inline_req).await.expect("docs inline browse");
+    let inline_text = format!("{inline_res:?}");
+    assert!(inline_text.contains("Prerequisites: call doc_search before doc_get."));
+    assert!(inline_text.contains("declare namespace tools"));
+
+    let _ = client2.cancel().await;
+    server_task2.abort();
+}

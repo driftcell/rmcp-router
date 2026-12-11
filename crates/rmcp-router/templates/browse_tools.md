@@ -3,6 +3,10 @@
 {%- else -%}
 ## Tool Groups ({{ total_tools }} tools)
 {%- endif %}
+{%- if let Some(desc) = description %}
+
+{{ desc }}
+{%- endif %}
 {% if total_tools == 0 %}
 {% if let Some(p) = prefix %}
 No visible tools exist under `{{ p }}`.
@@ -14,14 +18,14 @@ No visible tools are available.
 ### Subgroups
 {% for group in subgroups -%}
 - `{{ group.path }}` ({{ group.count }})
-{%- if let Some(description) = group.description %} — {{ description }}{% endif %}
+{%- if let Some(summary) = group.summary %} — {{ summary }}{% endif %}
 {%- if !group.children_preview.is_empty() || group.remaining_children > 0 -%}
-{%- if group.description.is_some() %} ({% else %}: {% endif -%}
+{%- if group.summary.is_some() %} ({% else %}: {% endif -%}
 {%- for (index, child) in group.children_preview.iter().enumerate() -%}
 {%- if index > 0 %}, {% endif %}`{{ child }}`
 {%- endfor -%}
 {%- if group.remaining_children > 0 %}{% if !group.children_preview.is_empty() %}, {% endif %}+{{ group.remaining_children }}{% endif -%}
-{%- if group.description.is_some() %}){% endif %}
+{%- if group.summary.is_some() %}){% endif %}
 {%- endif %}
 {% endfor -%}
 {%- endif %}
