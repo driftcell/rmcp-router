@@ -16,14 +16,14 @@ use crate::codemode::search::{IndexedTool, SearchHit, SearchOutcome, SearchQuery
 
 #[derive(Debug)]
 struct DocFields {
-    tf: [HashMap<String, usize>; 4],
-    len: [usize; 4],
+    tf: [HashMap<String, usize>; 5],
+    len: [usize; 5],
 }
 
 /// Pure-Rust fielded BM25F searcher with group filters and exact tool lookup.
 ///
-/// The index is immutable after construction. It weights four fields independently—names,
-/// descriptions, schema names, and schema descriptions—and uses [`SearchConfig::weights`] for
+/// The index is immutable after construction. It weights five fields independently—names,
+/// search-only keywords, descriptions, schema names, and schema descriptions—and uses [`SearchConfig::weights`] for
 /// field boosts, length normalization, and term saturation. Keyword matching is OR-based; equal
 /// scores are ordered by JavaScript path.
 ///
@@ -36,7 +36,7 @@ pub struct Bm25fSearcher {
     tokenizer: Tokenizer,
     entries: Vec<IndexedTool>,
     docs: Vec<DocFields>,
-    avgdl: [f64; 4],
+    avgdl: [f64; 5],
     df: HashMap<String, usize>,
     /// Fast lookup by raw MCP tool name or sanitized JS path (with or without root namespace).
     exact_lookup: HashMap<String, usize>,
@@ -58,10 +58,24 @@ impl Bm25fSearcher {
         root_namespace: impl Into<String>,
     ) -> Self {
         let root_namespace = root_namespace.into();
+        #[cfg(feature = "codemode-zh")]
+        let tokenizer = {
+            let mut effective = config.clone();
+            for entry in &entries {
+                for kw in &entry.search_keywords {
+                    let trimmed = kw.trim();
+                    if !trimmed.is_empty() {
+                        effective.zh_domain_words.push(trimmed.to_string());
+                    }
+                }
+            }
+            Tokenizer::from_config(&effective)
+        };
+        #[cfg(not(feature = "codemode-zh"))]
         let tokenizer = Tokenizer::from_config(&config);
 
         let mut docs = Vec::with_capacity(entries.len());
-        let mut total_len = [0usize; 4];
+        let mut total_len = [0usize; 5];
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut exact_lookup = HashMap::new();
 
@@ -72,9 +86,14 @@ impl Bm25fSearcher {
                 exact_lookup.insert(stripped.to_string(), idx);
             }
 
-            let fields = extract_doc_fields(&entry.tool, &entry.group_segments, &tokenizer);
+            let fields = extract_doc_fields(
+                &entry.tool,
+                &entry.group_segments,
+                &entry.search_keywords,
+                &tokenizer,
+            );
             let mut seen_in_doc: HashSet<&str> = HashSet::new();
-            for f in 0..4 {
+            for f in 0..5 {
                 total_len[f] += fields.len[f];
                 for term in fields.tf[f].keys() {
                     seen_in_doc.insert(term.as_str());
@@ -92,6 +111,7 @@ impl Bm25fSearcher {
             (total_len[1] as f64 / n).max(1.0),
             (total_len[2] as f64 / n).max(1.0),
             (total_len[3] as f64 / n).max(1.0),
+            (total_len[4] as f64 / n).max(1.0),
         ];
 
         Self { config, root_namespace, tokenizer, entries, docs, avgdl, df, exact_lookup }
@@ -122,8 +142,9 @@ impl Bm25fSearcher {
     fn score_doc(&self, doc_idx: usize, query_terms: &[String]) -> f64 {
         let doc = &self.docs[doc_idx];
         let w = &self.config.weights;
-        let weights = [w.name, w.description, w.schema_names, w.schema_descriptions];
-        let bs = [w.b_name, w.b_description, w.b_schema_names, w.b_schema_descriptions];
+        let weights = [w.name, w.keywords, w.description, w.schema_names, w.schema_descriptions];
+        let bs =
+            [w.b_name, w.b_keywords, w.b_description, w.b_schema_names, w.b_schema_descriptions];
         let n = self.entries.len() as f64;
 
         let mut total_score = 0.0;
@@ -139,7 +160,7 @@ impl Bm25fSearcher {
             let idf = ((n - doc_freq as f64 + 0.5) / (doc_freq as f64 + 0.5) + 1.0).ln();
 
             let mut weighted_tf = 0.0;
-            for f in 0..4 {
+            for f in 0..5 {
                 if let Some(&tf) = doc.tf[f].get(term) {
                     let norm = (1.0 - bs[f]) + bs[f] * (doc.len[f] as f64 / self.avgdl[f]);
                     weighted_tf += weights[f] * (tf as f64 / norm.max(1e-6));
@@ -279,7 +300,12 @@ impl ToolSearcher for Bm25fSearcher {
     }
 }
 
-fn extract_doc_fields(tool: &Tool, group_segments: &[String], tokenizer: &Tokenizer) -> DocFields {
+fn extract_doc_fields(
+    tool: &Tool,
+    group_segments: &[String],
+    search_keywords: &[String],
+    tokenizer: &Tokenizer,
+) -> DocFields {
     let mut name_text = String::from(tool.name.as_ref());
     for seg in group_segments {
         name_text.push(' ');
@@ -303,17 +329,20 @@ fn extract_doc_fields(tool: &Tool, group_segments: &[String], tokenizer: &Tokeni
         extract_schema_text(out_schema, &mut schema_names, &mut schema_descs);
     }
 
+    let keywords_text = search_keywords.join(" ");
+
     let raw_tokens = [
         tokenizer.tokenize_index(&name_text),
+        tokenizer.tokenize_index(&keywords_text),
         tokenizer.tokenize_index(desc_text),
         tokenizer.tokenize_index(&schema_names),
         tokenizer.tokenize_index(&schema_descs),
     ];
 
-    let mut tf = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
-    let mut len = [0usize; 4];
+    let mut tf = [HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new(), HashMap::new()];
+    let mut len = [0usize; 5];
 
-    for f in 0..4 {
+    for f in 0..5 {
         len[f] = raw_tokens[f].len();
         for tok in &raw_tokens[f] {
             *tf[f].entry(tok.clone()).or_insert(0) += 1;

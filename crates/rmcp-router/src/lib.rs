@@ -51,7 +51,8 @@ pub mod codemode;
 
 pub use error::RouterError;
 pub use exposure::{
-    Exposure, IntoRouterRoute, NormalizedRouteAdapter, RmcpRouteAdapter, ToolSpec, ToolSpecAdapter,
+    Exposure, IntoRouterRoute, NormalizedRouteAdapter, RmcpRouteAdapter, RouterRoute, ToolSpec,
+    ToolSpecAdapter,
 };
 pub use manifest::{GroupInfo, RouteInfo, RouterManifest};
 pub use middleware::{BoxFuture, Next};

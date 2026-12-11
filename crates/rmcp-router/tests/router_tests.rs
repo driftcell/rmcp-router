@@ -904,3 +904,123 @@ async fn cohesive_tool_and_batch_tools_macro_registration() {
     let _ = client.cancel().await;
     server_task.abort();
 }
+
+#[test]
+fn tool_fn_output_shorthand_generates_output_schema() {
+    use rmcp::model::CallToolResult;
+
+    #[derive(serde::Serialize, schemars::JsonSchema)]
+    struct UniversityMatch {
+        university_id: String,
+        official_name: String,
+    }
+
+    #[tool_fn(
+        title = "University lookup",
+        output = UniversityMatch
+    )]
+    async fn lookup_university() -> CallToolResult {
+        CallToolResult::success(vec![])
+    }
+
+    #[tool_fn(title = "University lookup (string type)", output = "UniversityMatch")]
+    async fn lookup_university_str() -> CallToolResult {
+        CallToolResult::success(vec![])
+    }
+
+    let server = McpRouter::stateless()
+        .tools(rmcp_router::tools![lookup_university, lookup_university_str])
+        .into_server();
+
+    for name in ["lookup_university", "lookup_university_str"] {
+        let route =
+            server.manifest().routes.iter().find(|r| r.path == name).expect("route present");
+        let schema = route.tool.output_schema.as_ref().expect("output_schema populated");
+        let json = serde_json::to_string(schema).expect("serialize schema");
+        assert!(json.contains("university_id"), "schema missing university_id: {json}");
+        assert!(json.contains("official_name"), "schema missing official_name: {json}");
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn search_keywords_boost_bm25f_without_polluting_wire_metadata() {
+    use rmcp::{ServiceExt, model::CallToolRequestParams};
+
+    /// Search institutional records in the catalog.
+    #[tool_fn(
+        title = "高校 ID 搜索",
+        search_keywords = ["高校编号", "校名查询", "university entity"]
+    )]
+    async fn university_search() -> String {
+        "u1".into()
+    }
+
+    /// Search institutional records and general catalog entities with broad university metadata.
+    #[tool_fn(title = "General catalog search")]
+    async fn generic_catalog_search() -> String {
+        "g1".into()
+    }
+
+    let router = McpRouter::stateless()
+        .tools(rmcp_router::tools![university_search, generic_catalog_search]);
+
+    // 1. Manifest carries search_keywords, while MCP wire Tool description & _meta remain clean.
+    let manifest = router.manifest();
+    let uni = manifest
+        .routes
+        .iter()
+        .find(|r| r.path == "university_search")
+        .expect("university_search route");
+    assert_eq!(
+        uni.search_keywords,
+        vec!["高校编号".to_string(), "校名查询".to_string(), "university entity".to_string()]
+    );
+    let wire_desc = uni.tool.description.as_deref().unwrap_or("");
+    assert!(!wire_desc.contains("高校编号"));
+    assert!(!wire_desc.contains("university entity"));
+    assert!(uni.tool.meta.is_none(), "search_keywords must not pollute Tool._meta");
+
+    // 2. BM25F ranks university_search #1 for English keyword alias.
+    let cm = router.into_codemode();
+    let (server_io, client_io) = tokio::io::duplex(8192);
+    let server_task = tokio::spawn(async move {
+        let running = cm.serve(server_io).await.expect("serve codemode");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let mut req = CallToolRequestParams::new("search_tools");
+    req.arguments =
+        serde_json::json!({ "query": "university entity", "limit": 2 }).as_object().cloned();
+    let res = client.call_tool(req).await.expect("search university entity");
+    let text = format!("{res:?}");
+    let uni_pos = text.find("university_search").expect("university_search in results");
+    if let Some(gen_pos) = text.find("generic_catalog_search") {
+        assert!(
+            uni_pos < gen_pos,
+            "expected university_search before generic_catalog_search: {text}"
+        );
+    }
+
+    // 3. Under codemode-zh, Chinese search_keywords are also auto-registered as domain words.
+    #[cfg(feature = "codemode-zh")]
+    {
+        let mut zh_req = CallToolRequestParams::new("search_tools");
+        zh_req.arguments =
+            serde_json::json!({ "query": "高校编号", "limit": 2 }).as_object().cloned();
+        let zh_res = client.call_tool(zh_req).await.expect("search 高校编号");
+        let zh_text = format!("{zh_res:?}");
+        let zh_uni_pos =
+            zh_text.find("university_search").expect("university_search in zh results");
+        if let Some(zh_gen_pos) = zh_text.find("generic_catalog_search") {
+            assert!(
+                zh_uni_pos < zh_gen_pos,
+                "expected university_search before generic_catalog_search for zh query: {zh_text}"
+            );
+        }
+    }
+
+    let _ = client.cancel().await;
+    server_task.abort();
+}

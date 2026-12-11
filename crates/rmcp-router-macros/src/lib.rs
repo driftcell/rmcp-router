@@ -22,11 +22,13 @@ struct ToolFnAttribute {
     title: Option<String>,
     description: Option<darling::util::PreservedStrExpr>,
     input_schema: Option<Expr>,
+    output: Option<Expr>,
     output_schema: Option<Expr>,
     annotations: Option<ToolAnnotationsAttribute>,
     icons: Option<Expr>,
     meta: Option<Expr>,
     exposure: Option<darling::util::PreservedStrExpr>,
+    search_keywords: Option<Expr>,
     #[allow(dead_code)]
     local: bool,
 }
@@ -87,10 +89,7 @@ pub fn tools(input: TokenStream) -> TokenStream {
     let paths = parse_macro_input!(input with Punctuated::<Path, Token![,]>::parse_terminated);
     if paths.is_empty() {
         return quote! {
-            ::std::vec::Vec::<(
-                ::rmcp::handler::server::router::tool::ToolRoute<_>,
-                ::core::option::Option<::rmcp_router::Exposure>,
-            )>::new()
+            ::std::vec::Vec::<::rmcp_router::RouterRoute<_>>::new()
         }
         .into();
     }
@@ -164,7 +163,24 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
         })?
     };
 
-    let output_schema_expr = attribute.output_schema.or_else(|| match &fn_item.sig.output {
+    if attribute.output.is_some() && attribute.output_schema.is_some() {
+        return Err(syn::Error::new_spanned(
+            &fn_item.sig.ident,
+            "cannot specify both `output` and `output_schema` in #[tool_fn]",
+        ));
+    }
+
+    let explicit_output_schema = match attribute.output {
+        Some(expr) => {
+            let output_ty = parse_output_type(expr)?;
+            Some(syn::parse2::<Expr>(quote! {
+                ::rmcp::handler::server::tool::schema_for_output::<#output_ty>()
+            })?)
+        }
+        None => attribute.output_schema,
+    };
+
+    let output_schema_expr = explicit_output_schema.or_else(|| match &fn_item.sig.output {
         ReturnType::Type(_, ret_ty) => extract_schema_from_return_type(ret_ty),
         ReturnType::Default => None,
     });
@@ -202,6 +218,11 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
         None => TokenStream2::new(),
     };
 
+    let search_keywords_call = attribute
+        .search_keywords
+        .map(|kw| quote! { .with_search_keywords(#kw) })
+        .unwrap_or_default();
+
     Ok(quote! {
         #[doc(hidden)]
         #vis fn #spec_fn_ident() -> ::rmcp_router::ToolSpec {
@@ -215,7 +236,7 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
             #annotations_call
             #icons_call
             #meta_call;
-            ::rmcp_router::ToolSpec::new(tool)#exposure_call
+            ::rmcp_router::ToolSpec::new(tool)#exposure_call #search_keywords_call
         }
 
         #handler_wrapper
@@ -423,4 +444,14 @@ fn extract_schema_from_return_type(ret_type: &Type) -> Option<Expr> {
         ::rmcp::handler::server::tool::schema_for_output::<#inner_type>()
     })
     .ok()
+}
+
+fn parse_output_type(expr: Expr) -> syn::Result<Type> {
+    if let Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit_str), .. }) = &expr {
+        return syn::parse_str::<Type>(&lit_str.value())
+            .map_err(|e| syn::Error::new_spanned(lit_str, format!("invalid output type: {e}")));
+    }
+    let tokens = expr.to_token_stream();
+    syn::parse2::<Type>(tokens)
+        .map_err(|e| syn::Error::new_spanned(expr, format!("invalid output type: {e}")))
 }
