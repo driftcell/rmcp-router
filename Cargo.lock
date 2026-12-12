@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "rmcp-router"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "askama",
  "jieba-rs",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "rmcp-router-macros"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "darling",
  "proc-macro2",
