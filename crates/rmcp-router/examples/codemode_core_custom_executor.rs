@@ -11,10 +11,9 @@ use std::sync::Arc;
 use rmcp::ServiceExt;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::CallToolRequestParams;
-use rmcp_router::codemode::runtime::ExecuteError;
 use rmcp_router::codemode::{
-    CodeExecutor, CodeMode, ExecuteOutput, ExecutionConfig, ExecutionErrorKind, ToolBinding,
-    ToolInvoker,
+    CodeExecutor, CodeMode, ExecuteError, ExecuteOutput, ExecutionConfig, ExecutionErrorKind,
+    ToolBinding, ToolInvoker,
 };
 use rmcp_router::{BoxFuture, McpRouter, tool_fn, tools};
 use schemars::JsonSchema;
@@ -123,7 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let math = McpRouter::new().summary("Math utilities").tools(tools![add]);
     let server = McpRouter::new().nest("math", math).into_server();
 
-    let codemode = CodeMode::builder(server).executor(Arc::new(JsonPlanExecutor)).try_build()?;
+    let codemode = CodeMode::builder(server).executor(JsonPlanExecutor).try_build()?;
 
     let (server_io, client_io) = tokio::io::duplex(65536);
 

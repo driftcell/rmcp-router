@@ -32,6 +32,7 @@ clippy:
 
 [group('dev')]
 test package="rmcp-router":
+    @RUST_BACKTRACE=1 cargo test --locked --package rmcp-router-macros --lib
     @RUST_BACKTRACE=1 cargo test --locked --package {{ package }}
     @RUST_BACKTRACE=1 cargo test --locked --package {{ package }} --no-default-features --features codemode-core --lib
     @RUST_BACKTRACE=1 cargo test --locked --package {{ package }} --features codemode-zh

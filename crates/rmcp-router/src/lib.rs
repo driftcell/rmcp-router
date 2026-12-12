@@ -63,3 +63,50 @@ pub use state::State;
 #[cfg(feature = "macros")]
 #[cfg_attr(docsrs, doc(cfg(feature = "macros")))]
 pub use rmcp_router_macros::{tool, tool_fn, tools};
+
+#[cfg(all(doctest, feature = "macros"))]
+mod macro_compile_fail_tests {
+    /// Rejects an invalid `exposure` value at compile time.
+    ///
+    /// ```compile_fail
+    /// use rmcp_router::tool_fn;
+    ///
+    /// #[tool_fn(exposure = "invalid_mode")]
+    /// async fn ping() -> String {
+    ///     "pong".into()
+    /// }
+    /// ```
+    pub struct InvalidExposure;
+
+    /// Rejects `self` receiver methods on `#[tool_fn]`.
+    ///
+    /// ```compile_fail
+    /// use rmcp_router::tool_fn;
+    ///
+    /// struct Svc;
+    /// impl Svc {
+    ///     #[tool_fn]
+    ///     async fn ping(&self) -> String {
+    ///         "pong".into()
+    ///     }
+    /// }
+    /// ```
+    pub struct RejectsSelfReceiver;
+
+    /// Rejects specifying both `output` and `output_schema`.
+    ///
+    /// ```compile_fail
+    /// use rmcp_router::tool_fn;
+    /// use schemars::JsonSchema;
+    /// use serde::Serialize;
+    ///
+    /// #[derive(Serialize, JsonSchema)]
+    /// struct Out { ok: bool }
+    ///
+    /// #[tool_fn(output = Out, output_schema = rmcp::handler::server::tool::schema_for_output::<Out>())]
+    /// async fn ping() -> String {
+    ///     "pong".into()
+    /// }
+    /// ```
+    pub struct RejectsOutputAndOutputSchema;
+}

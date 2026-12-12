@@ -765,3 +765,93 @@ fn parse_output_type(expr: Expr) -> syn::Result<Type> {
     syn::parse2::<Type>(tokens)
         .map_err(|e| syn::Error::new_spanned(expr, format!("invalid output type: {e}")))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::expand_tool_fn;
+    use quote::quote;
+
+    #[test]
+    fn rejects_invalid_exposure_value() {
+        let err = expand_tool_fn(
+            quote!(exposure = "invalid_mode"),
+            quote!(
+                async fn ping() {}
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("exposure"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_non_function_item() {
+        let err = expand_tool_fn(
+            quote!(),
+            quote!(
+                struct NotAFunction;
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("fn"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_unknown_attribute_field() {
+        let err = expand_tool_fn(
+            quote!(nonexistent_flag = true),
+            quote!(
+                async fn ping() {}
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Unknown field") || err.contains("nonexistent_flag"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_output_and_output_schema_together() {
+        let err = expand_tool_fn(
+            quote!(output = MyOut, output_schema = custom_schema()),
+            quote!(
+                async fn ping() {}
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("output") && err.contains("output_schema"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_self_receiver() {
+        let err = expand_tool_fn(
+            quote!(),
+            quote!(
+                async fn ping(&self) {}
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("self") || err.contains("method"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rejects_invalid_output_type_string() {
+        let err = expand_tool_fn(
+            quote!(output = "not a valid :: type <>"),
+            quote!(
+                async fn ping() {}
+            ),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("invalid output type") || err.contains("Unknown value"),
+            "unexpected error: {err}"
+        );
+    }
+}

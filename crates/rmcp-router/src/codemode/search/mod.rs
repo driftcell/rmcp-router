@@ -213,3 +213,9 @@ pub trait ToolSearcher: Send + Sync {
     /// or manage a custom backend's interior index lifecycle explicitly.
     fn search(&self, query: &SearchQuery) -> SearchOutcome;
 }
+
+impl<T: ToolSearcher + ?Sized> ToolSearcher for std::sync::Arc<T> {
+    fn search(&self, query: &SearchQuery) -> SearchOutcome {
+        (**self).search(query)
+    }
+}

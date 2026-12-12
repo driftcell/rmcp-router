@@ -8,6 +8,7 @@ const MAX_DERIVED_SUMMARY_CHARS: usize = 100;
 
 /// Read-only snapshot of an [`crate::McpRouter`]'s hierarchical groups and flattened routes.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RouterManifest {
     /// Separator configured for formatting `path` fields.
     pub separator: Separator,
@@ -19,6 +20,7 @@ pub struct RouterManifest {
 
 /// Metadata for a single namespace group in a [`RouterManifest`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GroupInfo {
     /// Group path formatted with [`RouterManifest::separator`] (e.g. `"github.pr"`).
     pub path: String,
@@ -118,6 +120,7 @@ pub(crate) fn summarize_description(raw: &str) -> Option<String> {
 
 /// Metadata for a single flattened tool route in a [`RouterManifest`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RouteInfo {
     /// Full tool name formatted with [`RouterManifest::separator`] (e.g. `"github.pr.create"`).
     pub path: String,

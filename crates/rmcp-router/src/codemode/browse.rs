@@ -680,4 +680,64 @@ mod tests {
             ["github", "gitlab.pr", "gitlab.project"]
         );
     }
+
+    #[test]
+    fn fuzz_browse_and_globs_never_panic_and_respect_limits() {
+        let mut seed: u64 = 0xBEEF_1234_ABCD_EF01;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let seg_pool = ["github", "ops", "deploy", "v1", "中文", "pr", "issue", "list", "get", "a"];
+        let glob_pool = [
+            "*",
+            "**",
+            "github.*",
+            "*.list",
+            "ops.deploy.*",
+            "*.*",
+            "中文.*",
+            "no_match*",
+            "",
+            ".*.",
+        ];
+        let empty = BTreeMap::new();
+
+        for case in 0..200 {
+            let tool_count = 1 + (next() as usize % 20);
+            let mut entries = Vec::with_capacity(tool_count);
+            for t in 0..tool_count {
+                let depth = 1 + (next() as usize % 4);
+                let mut segs = Vec::with_capacity(depth + 1);
+                for _ in 0..depth {
+                    segs.push(seg_pool[(next() as usize) % seg_pool.len()].to_string());
+                }
+                segs.push(format!("fn_{t}"));
+                entries.push(entry(&segs.join("."), &format!("Desc for tool {t} 中文描述")));
+            }
+
+            let config = CodeModeConfig::builder().browse_max_entries(1 + (case % 8)).build();
+            let query_group = if case % 3 == 0 {
+                None
+            } else {
+                Some(glob_pool[(next() as usize) % glob_pool.len()])
+            };
+            let limit = Some(1 + (case % 6));
+
+            let out1 = browse(entries.iter(), query_group, limit, &empty, &empty, &config);
+            let out2 = browse(entries.iter(), query_group, limit, &empty, &empty, &config);
+            assert_eq!(
+                std::mem::discriminant(&out1),
+                std::mem::discriminant(&out2),
+                "non-deterministic browse outcome on case {case}"
+            );
+            if let BrowseOutcome::Level(view) = out1 {
+                assert!(view.displayed_entries <= view.total_entries);
+                assert!(view.tools.len() <= view.total_tools);
+            }
+        }
+    }
 }
