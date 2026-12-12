@@ -1,10 +1,10 @@
 //! Built-in Code Mode runtime: BM25F tool search, grouped progressive-disclosure browsing,
 //! TypeScript `.d.ts` generation, Askama templates, and sandboxed `rquickjs` execution.
 //!
-//! Enabled via the `codemode` Cargo feature (plus optional `codemode-zh` for Jieba Chinese
-//! segmentation). Compiles its [`Catalog`] synchronously from [`crate::RouterManifest`] so
-//! [`crate::Exposure`], group summaries, and group descriptions flow directly from
-//! [`crate::McpRouter`] without polluting `Tool._meta`.
+//! Enabled via `codemode` (or `codemode-core` for custom executors without `rquickjs`, plus
+//! optional `search-zh` / `codemode-zh` for Jieba Chinese segmentation). Compiles its [`Catalog`]
+//! synchronously from [`crate::RouterManifest`] so [`crate::Exposure`], group summaries, and group
+//! descriptions flow directly from [`crate::McpRouter`] without polluting `Tool._meta`.
 
 pub mod browse;
 pub mod catalog;
@@ -18,8 +18,8 @@ pub mod search;
 
 pub use catalog::{Catalog, CatalogEntry, ValidationReport};
 pub use config::{
-    Bm25fWeights, CodeModeConfig, CodeModeConfigBuilder, DEFAULT_STOP_WORDS, ExecutionConfig,
-    ExecutionConfigBuilder, Exposure, MetaToolsConfig, RenderConfig, SearchConfig,
+    Bm25fWeights, Bm25fWeightsBuilder, CodeModeConfig, CodeModeConfigBuilder, DEFAULT_STOP_WORDS,
+    ExecutionConfig, ExecutionConfigBuilder, Exposure, MetaToolsConfig, RenderConfig, SearchConfig,
     SearchConfigBuilder,
 };
 pub use error::{CodeModeError, ExecutionErrorKind, ValidationError};
@@ -36,7 +36,7 @@ pub use runtime::{
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
 pub use search::{Bm25fSearcher, IndexedTool, SearchHit, SearchQuery, Tokenizer, ToolSearcher};
 
-use crate::{McpRouter, RouterError, Separator};
+use crate::McpRouter;
 
 impl McpRouter<()> {
     /// Compiles this stateless router into a built-in [`CodeMode`] server with default settings.
@@ -46,7 +46,7 @@ impl McpRouter<()> {
     ///
     /// ```rust,ignore
     /// let codemode = router
-    ///     .into_server_with_state(state)
+    ///     .try_into_server_with_state(state)?
     ///     .codemode()
     ///     .config(cfg)
     ///     .try_build()?;
@@ -60,16 +60,14 @@ impl McpRouter<()> {
     }
 
     /// Fallible variant of [`Self::into_codemode`].
-    pub fn try_into_codemode(self) -> Result<CodeMode, RouterError> {
-        if self.config.separator != Separator::Dot {
-            return Err(RouterError::IncompatibleSeparatorForCodeMode {
-                found: self.config.separator.as_str(),
-            });
+    pub fn try_into_codemode(self) -> Result<CodeMode, CodeModeError> {
+        if self.config.separator != crate::Separator::Dot {
+            return Err(CodeModeError::Router(
+                crate::RouterError::IncompatibleSeparatorForCodeMode {
+                    found: self.config.separator.as_str(),
+                },
+            ));
         }
-        let server = self.try_into_server()?;
-        server.try_into_codemode().map_err(|error| match error {
-            CodeModeError::Validation(errors) => RouterError::CodeModeValidation { errors },
-            other => RouterError::CodeModeBuild { message: other.to_string() },
-        })
+        self.try_into_server()?.try_into_codemode()
     }
 }

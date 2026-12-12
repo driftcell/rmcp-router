@@ -9,11 +9,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use rmcp::ServiceExt;
-use rmcp::handler::server::tool::ToolName;
+use rmcp::handler::server::tool::{ToolCallContext, ToolName};
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ToolAnnotations};
-use rmcp_router::{McpRouter, middleware, tool, tool_fn, tools};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ToolAnnotations,
+};
+use rmcp::{ErrorData as McpError, ServiceExt};
+use rmcp_router::{McpRouter, Next, middleware, tool, tool_fn, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -71,10 +73,18 @@ async fn not_found(ToolName(name): ToolName) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("TOOL_NOT_AVAILABLE: {name}"))])
 }
 
+async fn count_hits<S>(
+    hits: Arc<AtomicUsize>,
+    ctx: ToolCallContext<'_, S>,
+    next: Next<S>,
+) -> Result<CallToolResponse, McpError> {
+    hits.fetch_add(1, Ordering::Relaxed);
+    next.run(ctx).await
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let middleware_hits = Arc::new(AtomicUsize::new(0));
-    let hits_for_mw = Arc::clone(&middleware_hits);
 
     let state = AppState {
         env: "production".into(),
@@ -94,13 +104,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nest("github.prs", prs.map_state(|app: &AppState| &app.github))
         .fallback(not_found)
         .with_state(state)
-        .layer(middleware::from_fn(move |ctx, next| {
-            let hits = Arc::clone(&hits_for_mw);
-            async move {
-                hits.fetch_add(1, Ordering::Relaxed);
-                next.run(ctx).await
-            }
-        }));
+        .layer(middleware::from_fn_with_state(Arc::clone(&middleware_hits), count_hits));
 
     // 1. Inspect the router manifest before serving.
     let manifest = router.manifest();

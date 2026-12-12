@@ -4,6 +4,7 @@
 //!
 //! | Failure | Representation |
 //! | --- | --- |
+//! | Router compilation or separator failure | [`CodeModeError::Router`] wrapping [`crate::RouterError`] |
 //! | Invalid catalog structure | [`CodeModeError::Validation`] containing [`ValidationError`] values |
 //! | Schema conversion in a custom flow | [`CodeModeError::Schema`] |
 //! | Renderer failure | [`CodeModeError::Render`], mapped by the server to an internal MCP error |
@@ -26,6 +27,10 @@ use std::fmt;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CodeModeError {
+    /// Router validation, server compilation, or separator compatibility error.
+    #[error(transparent)]
+    Router(#[from] crate::RouterError),
+
     /// One or more structural errors returned by explicit catalog validation.
     #[error("catalog validation failed with {} error(s): {}", .0.len(), format_validation_errors(.0))]
     Validation(Vec<ValidationError>),

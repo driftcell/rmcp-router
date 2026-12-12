@@ -70,9 +70,9 @@
 //! # Chinese and Unicode text
 //!
 //! [`Tokenizer`] applies NFKD normalization, removes combining marks, lowercases text, splits
-//! identifiers, and conservatively normalizes English plurals. Without `codemode-zh`, Han, Kana,
+//! identifiers, and conservatively normalizes English plurals. Without `search-zh`, Han, Kana,
 //! and Hangul runs become overlapping bigrams (or one token for a single character). With
-//! `codemode-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana and
+//! `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana and
 //! Hangul retain bigram fallback.
 //!
 //! ```rust
@@ -86,7 +86,7 @@
 //! # let _ = tokenizer;
 //! ```
 //!
-//! The Chinese fields are inert without `codemode-zh`. Up to eight normalized custom domain-word
+//! The Chinese fields are inert without `search-zh`. Up to eight normalized custom domain-word
 //! sets are cached process-wide, so rebuilding request catalogs does not repeatedly construct
 //! the same dictionary.
 //!
@@ -101,7 +101,7 @@
 
 pub mod bm25f;
 pub mod tokenizer;
-#[cfg(feature = "codemode-zh")]
+#[cfg(feature = "search-zh")]
 mod zh;
 
 use rmcp::model::Tool;

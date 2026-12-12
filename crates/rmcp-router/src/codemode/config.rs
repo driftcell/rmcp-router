@@ -113,6 +113,105 @@ impl Default for Bm25fWeights {
     }
 }
 
+impl Bm25fWeights {
+    /// Creates a new [`Bm25fWeightsBuilder`] initialized with [`Bm25fWeights::default`].
+    #[must_use]
+    pub fn builder() -> Bm25fWeightsBuilder {
+        Bm25fWeightsBuilder::default()
+    }
+}
+
+/// Builder for [`Bm25fWeights`].
+#[derive(Debug, Clone, Default)]
+pub struct Bm25fWeightsBuilder {
+    inner: Bm25fWeights,
+}
+
+impl Bm25fWeightsBuilder {
+    /// Sets the weight for tool name, namespace segments, `Tool::title`, and `annotations.title`.
+    #[must_use]
+    pub fn name(mut self, value: f64) -> Self {
+        self.inner.name = value;
+        self
+    }
+
+    /// Sets the weight for search-only `search_keywords`.
+    #[must_use]
+    pub fn keywords(mut self, value: f64) -> Self {
+        self.inner.keywords = value;
+        self
+    }
+
+    /// Sets the weight for tool-level `description`.
+    #[must_use]
+    pub fn description(mut self, value: f64) -> Self {
+        self.inner.description = value;
+        self
+    }
+
+    /// Sets the weight for input/output JSON Schema property names.
+    #[must_use]
+    pub fn schema_names(mut self, value: f64) -> Self {
+        self.inner.schema_names = value;
+        self
+    }
+
+    /// Sets the weight for input/output JSON Schema field descriptions and enum literals.
+    #[must_use]
+    pub fn schema_descriptions(mut self, value: f64) -> Self {
+        self.inner.schema_descriptions = value;
+        self
+    }
+
+    /// Sets the length normalization parameter `b` for the `name` field.
+    #[must_use]
+    pub fn b_name(mut self, value: f64) -> Self {
+        self.inner.b_name = value;
+        self
+    }
+
+    /// Sets the length normalization parameter `b` for the `keywords` field.
+    #[must_use]
+    pub fn b_keywords(mut self, value: f64) -> Self {
+        self.inner.b_keywords = value;
+        self
+    }
+
+    /// Sets the length normalization parameter `b` for the `description` field.
+    #[must_use]
+    pub fn b_description(mut self, value: f64) -> Self {
+        self.inner.b_description = value;
+        self
+    }
+
+    /// Sets the length normalization parameter `b` for the `schema_names` field.
+    #[must_use]
+    pub fn b_schema_names(mut self, value: f64) -> Self {
+        self.inner.b_schema_names = value;
+        self
+    }
+
+    /// Sets the length normalization parameter `b` for the `schema_descriptions` field.
+    #[must_use]
+    pub fn b_schema_descriptions(mut self, value: f64) -> Self {
+        self.inner.b_schema_descriptions = value;
+        self
+    }
+
+    /// Sets the term-frequency saturation parameter `k1`.
+    #[must_use]
+    pub fn k1(mut self, value: f64) -> Self {
+        self.inner.k1 = value;
+        self
+    }
+
+    /// Builds the configured [`Bm25fWeights`].
+    #[must_use]
+    pub fn build(self) -> Bm25fWeights {
+        self.inner
+    }
+}
+
 /// Configuration for `search_tools` and the built-in BM25F index.
 ///
 /// Defaults are concise output, a limit of 10, a maximum limit of 30,
@@ -122,7 +221,7 @@ impl Default for Bm25fWeights {
 /// The builder clamps both limits to at least one and then clamps `default_limit` to
 /// `max_limit`. Direct field mutation of `max_limit` to zero is also treated as one by the
 /// built-in backend. `stop_words` is independent of `zh_stop_words`; replacing one does not
-/// replace the other. Chinese fields remain present without `codemode-zh` but have no effect.
+/// replace the other. Chinese fields remain present without `search-zh` but have no effect.
 ///
 /// A built [`CodeMode`](crate::codemode::CodeMode) has immutable configuration. To apply a different search
 /// configuration, construct a new wrapper or call [`Catalog::from_manifest`](crate::codemode::Catalog::from_manifest) with
@@ -147,11 +246,11 @@ pub struct SearchConfig {
     pub weights: Bm25fWeights,
     /// General stop words removed during tokenization. Defaults to [`DEFAULT_STOP_WORDS`].
     pub stop_words: Vec<String>,
-    /// Chinese function words removed from Jieba tokens with `codemode-zh`.
+    /// Chinese function words removed from Jieba tokens with `search-zh`.
     ///
     /// Defaults to [`DEFAULT_ZH_STOP_WORDS`]; inert without that feature.
     pub zh_stop_words: Vec<String>,
-    /// Han-only domain terms added to Jieba with `codemode-zh`; empty by default and otherwise inert.
+    /// Han-only domain terms added to Jieba with `search-zh`; empty by default and otherwise inert.
     ///
     /// Terms are trimmed, normalized as a set, and cached process-wide with at most eight custom
     /// dictionaries. Non-Han terms are ignored when the segmenter is materialized.
@@ -164,7 +263,7 @@ pub const DEFAULT_STOP_WORDS: &[&str] = &[
     "it", "of", "on", "or", "that", "the", "this", "to", "was", "were", "will", "with",
 ];
 
-/// Default Chinese function words used when `codemode-zh` is enabled. Action verbs are preserved.
+/// Default Chinese function words used when `search-zh` is enabled. Action verbs are preserved.
 pub const DEFAULT_ZH_STOP_WORDS: &[&str] = &[
     "的", "了", "和", "与", "或", "在", "中", "为", "对", "将", "把", "等", "及", "用于", "通过",
     "以及", "并且", "而", "也", "都", "就", "被", "从", "到",
@@ -249,7 +348,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces Chinese stop words used with `codemode-zh`.
+    /// Replaces Chinese stop words used with `search-zh`.
     ///
     /// Entries are trimmed and empty entries removed. Replacing this list removes the Chinese
     /// defaults; it does not change general [`SearchConfig::stop_words`].
@@ -268,7 +367,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces Han domain terms added to Jieba with `codemode-zh`.
+    /// Replaces Han domain terms added to Jieba with `search-zh`.
     ///
     /// Entries are trimmed and empty entries removed. Dictionary materialization additionally
     /// rejects non-Han terms and deduplicates the complete set.

@@ -10,12 +10,14 @@
 //! # Core capabilities (always enabled, zero heavy dependencies)
 //!
 //! - **Hierarchical routing ([`McpRouter`])**: organize tools with `.nest()`, `.merge()`,
-//!   `.route()`, `.nest_tool_router()`, and `.fallback()` instead of hardcoding flat `a.b.c` names.
+//!   `.route()`, `.nest_tool_router()`, and `.fallback()` (with longest-prefix namespace fallback
+//!   matching) instead of hardcoding flat `a.b.c` names.
 //! - **Zero-clone borrowed state & scoped [`State`]**: bind per-domain state via
 //!   [`McpRouter::with_state`] or borrow slices via [`McpRouter::map_state`], and take `state: &S`
 //!   directly in `#[tool_fn]` handlers without requiring `S: Clone`.
-//! - **Typed middleware ([`middleware`])**: wrap routes with Axum-style [`middleware::from_fn`],
-//!   [`middleware::from_fn_with_state`], or [`middleware::from_fn_borrowed`] and [`middleware::Next`].
+//! - **Typed middleware ([`middleware`])**: wrap routes with Axum-style [`middleware::from_fn`] or
+//!   [`middleware::from_fn_with_state`] and [`middleware::Next`] for both stateful and stateless
+//!   routers without manual `Box::pin`.
 //! - **Standalone handler macros (`macros` feature, default)**: write plain `fn` / `async fn`
 //!   handlers with `#[tool_fn]` and register them with `tool!(my_fn)`.
 //! - **First-class [`Exposure`]**: declare visibility policies on `#[tool_fn(exposure = ...)]`
@@ -24,12 +26,13 @@
 //!   [`McpRouter::summary`] (for `instructions` and parent browse lists) from detailed
 //!   [`McpRouter::description`] (shown when entering a group).
 //!
-//! # Optional Code Mode (`codemode` / `codemode-zh` features)
+//! # Optional Code Mode (`codemode` / `codemode-core` / `search-zh` / `codemode-zh` features)
 //!
-//! Enable `codemode` to compile an [`McpRouter<()>`] into a self-contained progressive-disclosure
+//! Enable `codemode` to compile an [`McpServer`] into a self-contained progressive-disclosure
 //! server (`search_tools` with BM25F + grouped browsing, TypeScript `.d.ts` generation, Askama
 //! templates, and sandboxed `rquickjs` `execute_code`) with zero external Code Mode crate
-//! dependencies. Enable `codemode-zh` to add Jieba Chinese segmentation.
+//! dependencies. Enable `search-zh` (or the `codemode-zh` bundle) to add Jieba Chinese
+//! segmentation, including on `codemode-core` with custom executors and no `rquickjs` dependency.
 
 /// Router validation and compilation error types.
 pub mod error;
@@ -55,7 +58,7 @@ pub use exposure::{
     ToolSpecAdapter,
 };
 pub use manifest::{GroupInfo, RouteInfo, RouterManifest};
-pub use middleware::{BoxFuture, Next};
+pub use middleware::{BoxFuture, MiddlewareFn, MiddlewareFnWithState, Next};
 pub use router::{ConflictPolicy, McpRouter, Separator};
 pub use server::McpServer;
 pub use state::State;

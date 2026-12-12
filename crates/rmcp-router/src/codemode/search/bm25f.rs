@@ -67,7 +67,7 @@ impl Bm25fSearcher {
         root_namespace: impl Into<String>,
     ) -> Self {
         let root_namespace = root_namespace.into();
-        #[cfg(feature = "codemode-zh")]
+        #[cfg(feature = "search-zh")]
         let tokenizer = {
             let mut effective = config.clone();
             for entry in &entries {
@@ -80,7 +80,7 @@ impl Bm25fSearcher {
             }
             Tokenizer::from_config(&effective)
         };
-        #[cfg(not(feature = "codemode-zh"))]
+        #[cfg(not(feature = "search-zh"))]
         let tokenizer = Tokenizer::from_config(&config);
 
         let mut docs = Vec::with_capacity(entries.len());

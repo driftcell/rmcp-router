@@ -25,9 +25,10 @@ codemode-core = [
     "dep:tokio-util",
     "dep:unicode-normalization",
 ]
+search-zh = ["codemode-core", "dep:jieba-rs"]
 quickjs = ["codemode-core", "dep:rquickjs"]
 codemode = ["codemode-core", "quickjs"]
-codemode-zh = ["codemode", "dep:jieba-rs"]
+codemode-zh = ["codemode", "search-zh"]
 tracing = ["dep:tracing"]
 
 [dependencies]
