@@ -1,6 +1,6 @@
 //! Tool discovery with exact lookup, namespace filters, and fielded BM25F ranking.
 //!
-//! This module is available with `search`. [`CodeMode`](crate::codemode::CodeMode) automatically builds a
+//! This module is available with `codemode-core`. [`CodeMode`](crate::codemode::CodeMode) automatically builds a
 //! [`Bm25fSearcher`] for tools whose [`Exposure::search`](crate::Exposure::search) flag is true;
 //! the types here are also useful for standalone indexes and custom backends.
 //!
@@ -70,9 +70,9 @@
 //! # Chinese and Unicode text
 //!
 //! [`Tokenizer`] applies NFKD normalization, removes combining marks, lowercases text, splits
-//! identifiers, and conservatively normalizes English plurals. Without `search-zh`, Han, Kana,
+//! identifiers, and conservatively normalizes English plurals. Without `codemode-zh`, Han, Kana,
 //! and Hangul runs become overlapping bigrams (or one token for a single character). With
-//! `search-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana and
+//! `codemode-zh`, Han runs use Jieba search-mode indexing and precise query segmentation; Kana and
 //! Hangul retain bigram fallback.
 //!
 //! ```rust
@@ -86,7 +86,7 @@
 //! # let _ = tokenizer;
 //! ```
 //!
-//! The Chinese fields are inert without `search-zh`. Up to eight normalized custom domain-word
+//! The Chinese fields are inert without `codemode-zh`. Up to eight normalized custom domain-word
 //! sets are cached process-wide, so rebuilding request catalogs does not repeatedly construct
 //! the same dictionary.
 //!

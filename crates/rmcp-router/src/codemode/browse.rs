@@ -54,9 +54,21 @@ where
     I: IntoIterator<Item = &'a CatalogEntry>,
 {
     let root = sanitize_identifier(&config.namespace);
+    let root_dot = format!("{root}.");
     let without_root = raw_group
         .map(str::trim)
-        .and_then(|group| group.strip_prefix(&format!("{root}.")))
+        .and_then(|group| {
+            if group.eq_ignore_ascii_case(&root) {
+                Some("")
+            } else if group.len() > root_dot.len()
+                && group.is_char_boundary(root_dot.len())
+                && group[..root_dot.len()].eq_ignore_ascii_case(&root_dot)
+            {
+                Some(&group[root_dot.len()..])
+            } else {
+                None
+            }
+        })
         .unwrap_or_else(|| raw_group.unwrap_or_default().trim());
     let normalized = normalize_group_key(without_root);
     let pattern: Vec<String> =
@@ -97,11 +109,8 @@ where
         let (prefix, group_description) = if !is_glob && !pattern.is_empty() && !is_exact_tool {
             let collapsed = collapse_prefix(&pattern, &matched);
             let collapsed_key = collapsed.join(".");
-            let pattern_key = pattern.join(".");
-            let desc = group_descriptions
-                .get(&collapsed_key)
-                .or_else(|| group_descriptions.get(&pattern_key))
-                .cloned();
+            let desc =
+                lookup_collapsed_metadata(&collapsed, pattern.len().max(1), group_descriptions);
             (Some(collapsed_key), desc)
         } else {
             (None, None)
@@ -115,6 +124,7 @@ where
     let collapsed = collapse_prefix(&pattern, &matched);
     BrowseOutcome::Level(build_level(
         collapsed,
+        &pattern,
         &matched,
         limit,
         group_summaries,
@@ -131,7 +141,7 @@ fn tool_segments(entry: &CatalogEntry) -> &[String] {
     entry.path_segments.get(1..).unwrap_or_default()
 }
 
-fn matches_glob(tool: &[String], pattern: &[String]) -> bool {
+pub(crate) fn matches_glob(tool: &[String], pattern: &[String]) -> bool {
     pattern.len() <= tool.len()
         && pattern
             .iter()
@@ -139,7 +149,14 @@ fn matches_glob(tool: &[String], pattern: &[String]) -> bool {
             .all(|(pattern, segment)| segment_matches(pattern, segment))
 }
 
-fn segment_matches(pattern: &str, segment: &str) -> bool {
+pub(crate) fn matches_glob_ci(tool: &[String], pattern: &[String]) -> bool {
+    pattern.len() <= tool.len()
+        && pattern.iter().zip(&tool[..pattern.len()]).all(|(pattern, segment)| {
+            segment_matches(&pattern.to_ascii_lowercase(), &segment.to_ascii_lowercase())
+        })
+}
+
+pub(crate) fn segment_matches(pattern: &str, segment: &str) -> bool {
     let text: Vec<char> = segment.chars().collect();
     let mut previous = vec![false; text.len() + 1];
     previous[0] = true;
@@ -187,6 +204,7 @@ fn collapse_prefix(prefix: &[String], matched: &[&CatalogEntry]) -> Vec<String> 
 
 fn build_level(
     prefix: Vec<String>,
+    raw_prefix: &[String],
     matched: &[&CatalogEntry],
     limit: Option<usize>,
     group_summaries: &BTreeMap<String, String>,
@@ -229,8 +247,9 @@ fn build_level(
         let children_preview: Vec<String> =
             child_names.iter().take(5).map(|name| (*name).to_string()).collect();
         let path = collapsed.join(".");
+        let summary = lookup_collapsed_metadata(&collapsed, child_prefix.len(), group_summaries);
         subgroups.push(BrowseSubgroupView {
-            summary: group_summaries.get(&path).cloned(),
+            summary,
             path,
             count,
             remaining_children: child_names.len().saturating_sub(children_preview.len()),
@@ -253,12 +272,14 @@ fn build_level(
         .collect();
 
     let total_entries = subgroups.len() + tools.len();
-    let limit = limit.unwrap_or(config.browse_max_entries);
+    let max_entries = config.browse_max_entries.max(config.search.max_limit).max(1);
+    let limit = limit.unwrap_or(config.browse_max_entries).clamp(1, max_entries);
     let subgroup_count = subgroups.len().min(limit);
     let tool_count = tools.len().min(limit.saturating_sub(subgroup_count));
     let displayed_entries = subgroup_count + tool_count;
+    let description =
+        lookup_collapsed_metadata(&prefix, raw_prefix.len().max(1), group_descriptions);
     let prefix = (!prefix.is_empty()).then(|| prefix.join("."));
-    let description = prefix.as_deref().and_then(|p| group_descriptions.get(p).cloned());
 
     BrowseToolsView {
         prefix,
@@ -272,6 +293,24 @@ fn build_level(
     }
 }
 
+fn lookup_collapsed_metadata(
+    collapsed: &[String],
+    min_len: usize,
+    map: &BTreeMap<String, String>,
+) -> Option<String> {
+    if collapsed.is_empty() {
+        return None;
+    }
+    let floor = min_len.max(1).min(collapsed.len());
+    for len in (floor..=collapsed.len()).rev() {
+        let key = collapsed[..len].join(".");
+        if let Some(val) = map.get(&key) {
+            return Some(val.clone());
+        }
+    }
+    None
+}
+
 fn first_sentence(entry: &CatalogEntry) -> String {
     let description = entry
         .tool
@@ -280,13 +319,7 @@ fn first_sentence(entry: &CatalogEntry) -> String {
         .map(|value| value.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "(no description)".to_string());
-    let sentence_end = description
-        .char_indices()
-        .find_map(|(index, token)| {
-            matches!(token, '.' | '!' | '?' | '。' | '！' | '？')
-                .then_some(index + token.len_utf8())
-        })
-        .unwrap_or(description.len());
+    let sentence_end = crate::manifest::find_sentence_end(&description);
     let sentence = &description[..sentence_end];
     if sentence.chars().count() <= 100 {
         sentence.to_string()

@@ -1,15 +1,18 @@
 //! Unicode-aware tokenization for tool names, descriptions, and JSON Schema text.
 //!
-//! [`Tokenizer`] is available with `search`. It normalizes Latin and other alphabetic text
+//! [`Tokenizer`] is available with `codemode-core`. It normalizes Latin and other alphabetic text
 //! separately from Han/Kana/Hangul runs, allowing optional Jieba support without changing the
 //! general identifier pipeline.
 
 use std::collections::HashSet;
+use std::sync::{Arc, OnceLock};
 
 use unicode_normalization::UnicodeNormalization;
 use unicode_normalization::char::is_combining_mark;
 
-use crate::codemode::config::SearchConfig;
+#[cfg(feature = "codemode-zh")]
+use crate::codemode::config::DEFAULT_ZH_STOP_WORDS;
+use crate::codemode::config::{DEFAULT_STOP_WORDS, SearchConfig};
 
 /// Technical singular words ending in `s` that must not be plural-stripped.
 const SINGULAR_EXCEPTIONS: &[&str] = &[
@@ -32,6 +35,29 @@ const SINGULAR_EXCEPTIONS: &[&str] = &[
     "windows",
 ];
 
+static DEFAULT_STOP_WORD_SET: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+#[cfg(feature = "codemode-zh")]
+static DEFAULT_ZH_STOP_WORD_SET: OnceLock<Arc<HashSet<String>>> = OnceLock::new();
+
+fn default_stop_word_set() -> Arc<HashSet<String>> {
+    Arc::clone(DEFAULT_STOP_WORD_SET.get_or_init(|| {
+        Arc::new(DEFAULT_STOP_WORDS.iter().map(|w| normalize_word(w).to_lowercase()).collect())
+    }))
+}
+
+#[cfg(feature = "codemode-zh")]
+fn default_zh_stop_word_set() -> Arc<HashSet<String>> {
+    Arc::clone(DEFAULT_ZH_STOP_WORD_SET.get_or_init(|| {
+        Arc::new(
+            DEFAULT_ZH_STOP_WORDS
+                .iter()
+                .map(|w| w.trim().to_string())
+                .filter(|w| !w.is_empty())
+                .collect(),
+        )
+    }))
+}
+
 /// Tokenizer tailored for MCP tool names, descriptions, and JSON Schema fields.
 ///
 /// Alphabetic/numeric runs receive NFKD normalization, combining-mark removal, lowercasing,
@@ -39,7 +65,7 @@ const SINGULAR_EXCEPTIONS: &[&str] = &[
 /// normalization. Technical terms such as `status`, `postgres`, `redis`, and `kubernetes` are not
 /// blindly singularized.
 ///
-/// Without `search-zh`, Han, Kana, and Hangul runs use overlapping bigrams. With `search-zh`, Han
+/// Without `codemode-zh`, Han, Kana, and Hangul runs use overlapping bigrams. With `codemode-zh`, Han
 /// uses Jieba while Kana/Hangul retain bigrams. Indexing uses Jieba search mode and querying uses
 /// precise mode, so [`tokenize_index`](Self::tokenize_index) and
 /// [`tokenize_query`](Self::tokenize_query) are intentionally different.
@@ -55,11 +81,11 @@ const SINGULAR_EXCEPTIONS: &[&str] = &[
 /// ```
 #[derive(Debug, Clone)]
 pub struct Tokenizer {
-    stop_words: HashSet<String>,
+    stop_words: Arc<HashSet<String>>,
     #[cfg(feature = "codemode-zh")]
     zh: super::zh::Segmenter,
     #[cfg(feature = "codemode-zh")]
-    zh_stop_words: HashSet<String>,
+    zh_stop_words: Arc<HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -81,42 +107,71 @@ impl Tokenizer {
         S: Into<String>,
     {
         Self {
-            stop_words: stop_words
-                .into_iter()
-                .map(|s| {
-                    let word = s.into();
-                    normalize_word(&word).to_lowercase()
-                })
-                .collect(),
+            stop_words: Arc::new(
+                stop_words
+                    .into_iter()
+                    .map(|s| {
+                        let word = s.into();
+                        normalize_word(&word).to_lowercase()
+                    })
+                    .collect(),
+            ),
             #[cfg(feature = "codemode-zh")]
             zh: super::zh::Segmenter::default(),
             #[cfg(feature = "codemode-zh")]
-            zh_stop_words: HashSet::new(),
+            zh_stop_words: Arc::new(HashSet::new()),
         }
     }
 
     /// Builds a tokenizer from the complete search configuration.
     ///
     /// General stop words always apply. Chinese stop words and domain terms are used only with
-    /// `search-zh`; without that feature those configuration fields are inert. Custom Jieba
-    /// dictionaries are shared through the bounded process-wide cache described in the
-    /// [`search` module](crate::codemode::search#chinese-and-unicode-text).
+    /// `codemode-zh`; without that feature those configuration fields are inert. A single process-wide Jieba dictionary is initialized lazily via `OnceLock`, and
+    /// custom `zh_domain_words` are applied via a lightweight longest-match overlay without
+    /// duplicating the base dictionary.
     #[must_use]
     pub fn from_config(config: &SearchConfig) -> Self {
-        let tokenizer = Self::new(config.stop_words.iter().cloned());
-        #[cfg(feature = "codemode-zh")]
-        let tokenizer = {
-            let mut tokenizer = tokenizer;
-            tokenizer.zh_stop_words = config
-                .zh_stop_words
+        let is_default_en = config.stop_words.len() == DEFAULT_STOP_WORDS.len()
+            && config
+                .stop_words
                 .iter()
-                .map(|word| word.trim().to_string())
-                .filter(|word| !word.is_empty())
-                .collect();
-            tokenizer.zh = super::zh::Segmenter::new(&config.zh_domain_words);
-            tokenizer
+                .zip(DEFAULT_STOP_WORDS.iter())
+                .all(|(a, b)| a.as_str() == *b);
+        let stop_words = if is_default_en {
+            default_stop_word_set()
+        } else {
+            Arc::new(config.stop_words.iter().map(|w| normalize_word(w).to_lowercase()).collect())
         };
-        tokenizer
+
+        #[cfg(feature = "codemode-zh")]
+        let zh_stop_words = {
+            let is_default_zh = config.zh_stop_words.len() == DEFAULT_ZH_STOP_WORDS.len()
+                && config
+                    .zh_stop_words
+                    .iter()
+                    .zip(DEFAULT_ZH_STOP_WORDS.iter())
+                    .all(|(a, b)| a.as_str() == *b);
+            if is_default_zh {
+                default_zh_stop_word_set()
+            } else {
+                Arc::new(
+                    config
+                        .zh_stop_words
+                        .iter()
+                        .map(|word| word.trim().to_string())
+                        .filter(|word| !word.is_empty())
+                        .collect(),
+                )
+            }
+        };
+
+        Self {
+            stop_words,
+            #[cfg(feature = "codemode-zh")]
+            zh: super::zh::Segmenter::new(&config.zh_domain_words),
+            #[cfg(feature = "codemode-zh")]
+            zh_stop_words,
+        }
     }
 
     /// Tokenizes query text. This is an alias for [`Tokenizer::tokenize_query`].
@@ -125,7 +180,7 @@ impl Tokenizer {
         self.tokenize_query(text)
     }
 
-    /// Tokenizes document text, using Jieba search mode with `search-zh`.
+    /// Tokenizes document text, using Jieba search mode with `codemode-zh`.
     ///
     /// Search mode may emit additional sub-words to improve recall; use query mode for user input.
     #[must_use]
@@ -133,9 +188,9 @@ impl Tokenizer {
         self.tokenize_for(text, TokenizeTarget::Index)
     }
 
-    /// Tokenizes query text, using precise Jieba segmentation with `search-zh`.
+    /// Tokenizes query text, using precise Jieba segmentation with `codemode-zh`.
     ///
-    /// Unicode input uses lowercase plus NFKD diacritic removal. Without `search-zh`, Han,
+    /// Unicode input uses lowercase plus NFKD diacritic removal. Without `codemode-zh`, Han,
     /// Kana, and Hangul text uses the bigram fallback.
     #[must_use]
     pub fn tokenize_query(&self, text: &str) -> Vec<String> {

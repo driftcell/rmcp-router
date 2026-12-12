@@ -23,7 +23,9 @@
 //! [crate security guide](crate#security).
 
 use std::collections::HashMap;
+#[cfg(feature = "local")]
 use std::future::Future;
+#[cfg(feature = "local")]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,17 +42,83 @@ use rquickjs::{
     Promise, Value as JsValue,
 };
 use serde_json::{Map, Value};
+#[cfg(not(feature = "local"))]
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::codemode::config::ExecutionConfig;
 use crate::codemode::error::ExecutionErrorKind;
+#[cfg(feature = "local")]
+use crate::codemode::runtime::ToolInvokeError;
 use crate::codemode::runtime::console::ConsoleCollector;
 use crate::codemode::runtime::preprocess::preprocess_code;
 use crate::codemode::runtime::{
     CodeExecutor, ConsoleLevel, ExecuteError, ExecuteOutput, ToolBinding, ToolInvoker,
     explicitly_non_destructive, read_only_allowed,
 };
+
+#[cfg(feature = "local")]
+struct LocalInvokeReq {
+    mcp_name: String,
+    arguments: Option<Map<String, Value>>,
+    reply: tokio::sync::oneshot::Sender<Result<Value, ToolInvokeError>>,
+}
+
+#[cfg(feature = "local")]
+#[derive(Clone)]
+struct ToolBridge {
+    tx: tokio::sync::mpsc::UnboundedSender<LocalInvokeReq>,
+}
+
+#[cfg(not(feature = "local"))]
+#[derive(Clone)]
+struct ToolBridge {
+    invoker: Arc<dyn ToolInvoker>,
+    outer_handle: Handle,
+}
+
+#[cfg(feature = "local")]
+async fn drive_local_invocations(
+    mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalInvokeReq>,
+    invoker: Arc<dyn ToolInvoker>,
+) {
+    let mut in_flight: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+    let mut rx_closed = false;
+    std::future::poll_fn(|cx| {
+        if !rx_closed {
+            loop {
+                match rx.poll_recv(cx) {
+                    std::task::Poll::Ready(Some(req)) => {
+                        let invoker = Arc::clone(&invoker);
+                        in_flight.push(Box::pin(async move {
+                            let res = invoker.invoke(&req.mcp_name, req.arguments).await;
+                            let _ = req.reply.send(res);
+                        }));
+                    }
+                    std::task::Poll::Ready(None) => {
+                        rx_closed = true;
+                        break;
+                    }
+                    std::task::Poll::Pending => break,
+                }
+            }
+        }
+
+        let mut i = 0;
+        while i < in_flight.len() {
+            if in_flight[i].as_mut().poll(cx).is_ready() {
+                drop(in_flight.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+
+        // Stay pending so `tokio::select!` always finishes via `blocking_fut`, timeout, or cancel,
+        // dropping all remaining in-flight `!Send` tool futures on exit.
+        std::task::Poll::<()>::Pending
+    })
+    .await;
+}
 
 type SafeIntrinsics =
     (Date, Eval, RegExpCompiler, RegExp, Json, Proxy, MapSet, TypedArrays, PromiseIntrinsic);
@@ -121,7 +189,7 @@ impl CodeExecutor for QuickJsExecutor {
         invoker: Arc<dyn ToolInvoker>,
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = ExecuteOutput> + Send + 'a>> {
+    ) -> crate::BoxFuture<'a, ExecuteOutput> {
         let processed_code = preprocess_code(code, config.strip_typescript);
         let bindings = bindings.to_vec();
         let config = config.clone();
@@ -146,7 +214,14 @@ impl CodeExecutor for QuickJsExecutor {
                 };
             }
 
-            let outer_handle = Handle::current();
+            #[cfg(not(feature = "local"))]
+            let bridge = ToolBridge { invoker, outer_handle: Handle::current() };
+            #[cfg(feature = "local")]
+            let (bridge, local_rx) = {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                (ToolBridge { tx }, rx)
+            };
+
             let console =
                 ConsoleCollector::new(config.max_console_entries, config.max_console_bytes);
             let tool_calls = Arc::new(AtomicUsize::new(0));
@@ -159,6 +234,9 @@ impl CodeExecutor for QuickJsExecutor {
             // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
             // leaking `spawn_blocking` threads.
             let run_cancel = cancel.child_token();
+            // Guarantee cancellation propagates to the blocking QuickJS thread and in-flight tool
+            // calls even if the caller drops this future without cancelling `cancel`.
+            let _run_cancel_guard = run_cancel.clone().drop_guard();
 
             let console_clone = console.clone();
             let tool_calls_clone = Arc::clone(&tool_calls);
@@ -183,8 +261,7 @@ impl CodeExecutor for QuickJsExecutor {
                 local_rt.block_on(run_in_quickjs(
                     processed_code,
                     bindings,
-                    invoker,
-                    outer_handle,
+                    bridge,
                     config_clone,
                     deadline,
                     run_cancel_clone,
@@ -196,7 +273,43 @@ impl CodeExecutor for QuickJsExecutor {
             });
 
             // Race blocking execution against wall-clock timeout and caller cancellation.
+            // Under `local`, concurrently drive `!Send` tool invocations on the caller's task.
+            #[cfg(not(feature = "local"))]
             let outcome = tokio::select! {
+                res = tokio::time::timeout(config.timeout, blocking_fut) => {
+                    match res {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(join_err)) => Err(ExecuteError {
+                            kind: ExecutionErrorKind::Internal,
+                            message: format!("sandbox task panicked or was cancelled: {join_err}"),
+                            stack: None,
+                        }),
+                        Err(_) => {
+                            run_cancel.cancel();
+                            Err(ExecuteError {
+                                kind: ExecutionErrorKind::Timeout,
+                                message: format!(
+                                    "execution timed out after {}ms",
+                                    config.timeout.as_millis()
+                                ),
+                                stack: None,
+                            })
+                        }
+                    }
+                }
+                () = cancel.cancelled() => {
+                    run_cancel.cancel();
+                    Err(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled by client".to_string(),
+                        stack: None,
+                    })
+                }
+            };
+
+            #[cfg(feature = "local")]
+            let outcome = tokio::select! {
+                () = drive_local_invocations(local_rx, invoker) => unreachable!("driver stays pending"),
                 res = tokio::time::timeout(config.timeout, blocking_fut) => {
                     match res {
                         Ok(Ok(inner)) => inner,
@@ -263,8 +376,7 @@ impl CodeExecutor for QuickJsExecutor {
 async fn run_in_quickjs(
     code: String,
     bindings: Vec<ToolBinding>,
-    invoker: Arc<dyn ToolInvoker>,
-    outer_handle: Handle,
+    bridge: ToolBridge,
     config: ExecutionConfig,
     deadline: Instant,
     cancel: CancellationToken,
@@ -349,8 +461,7 @@ async fn run_in_quickjs(
             .map_err(|e| internal_err("failed to bind console emitter", e))?;
 
             // 2. Build hidden async MCP tool invoker function.
-            let invoker_for_fn = Arc::clone(&invoker);
-            let handle_for_fn = outer_handle.clone();
+            let bridge_for_fn = bridge.clone();
             let map_for_fn = Arc::clone(&binding_map);
             let calls_for_fn = Arc::clone(&tool_calls);
             let tool_errors_for_fn = Arc::clone(&tool_errors);
@@ -361,8 +472,7 @@ async fn run_in_quickjs(
             let invoke_fn = Function::new(
                 ctx.clone(),
                 Async(move |mcp_name: String, args_json: String| {
-                    let invoker = Arc::clone(&invoker_for_fn);
-                    let handle = handle_for_fn.clone();
+                    let bridge = bridge_for_fn.clone();
                     let bindings = Arc::clone(&map_for_fn);
                     let calls = Arc::clone(&calls_for_fn);
                     let tool_errors = Arc::clone(&tool_errors_for_fn);
@@ -375,8 +485,7 @@ async fn run_in_quickjs(
                             &mcp_name,
                             &args_json,
                             &bindings,
-                            &invoker,
-                            &handle,
+                            &bridge,
                             &calls,
                             &cfg,
                             deadline,
@@ -447,7 +556,9 @@ async fn run_in_quickjs(
         })
         .await;
 
-    // Drain any remaining runtime microtasks cleanly before drop.
+    // Abort any fire-and-forget (unawaited) tool calls spawned by the script so
+    // `runtime.idle()` drains promptly instead of blocking until `deadline`.
+    cancel.cancel();
     let _ = runtime.idle().await;
     match result {
         Ok(inner) => inner,
@@ -467,8 +578,7 @@ async fn invoke_tool_checked(
     mcp_name: &str,
     args_json: &str,
     bindings: &HashMap<String, ToolBinding>,
-    invoker: &Arc<dyn ToolInvoker>,
-    outer_handle: &Handle,
+    bridge: &ToolBridge,
     tool_calls: &AtomicUsize,
     config: &ExecutionConfig,
     deadline: Instant,
@@ -503,20 +613,9 @@ async fn invoke_tool_checked(
         ));
     }
 
-    let prev = tool_calls.fetch_add(1, Ordering::Relaxed);
-    if prev >= config.max_tool_calls {
-        tool_calls.fetch_sub(1, Ordering::Relaxed);
-        return Err((
-            ExecutionErrorKind::ToolCallLimit,
-            format!(
-                "exceeded maximum tool calls limit ({}) in a single execution",
-                config.max_tool_calls
-            ),
-        ));
-    }
-
     // Normalize empty/null arguments to an empty JSON object `{}` so MCP handlers expecting
-    // object parameters for zero-arg tools never reject `None`.
+    // object parameters for zero-arg tools never reject `None`. Validate before charging the
+    // `max_tool_calls` budget so malformed arguments do not consume a call slot.
     let arguments: Option<Map<String, Value>> = if args_json.trim().is_empty() {
         Some(Map::new())
     } else {
@@ -541,6 +640,18 @@ async fn invoke_tool_checked(
         }
     };
 
+    let prev = tool_calls.fetch_add(1, Ordering::Relaxed);
+    if prev >= config.max_tool_calls {
+        tool_calls.fetch_sub(1, Ordering::Relaxed);
+        return Err((
+            ExecutionErrorKind::ToolCallLimit,
+            format!(
+                "exceeded maximum tool calls limit ({}) in a single execution",
+                config.max_tool_calls
+            ),
+        ));
+    }
+
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err((
@@ -549,35 +660,79 @@ async fn invoke_tool_checked(
         ));
     }
 
-    let invoker_owned = Arc::clone(invoker);
-    let name_owned = mcp_name.to_string();
+    #[cfg(not(feature = "local"))]
+    let call_result = {
+        let invoker_owned = Arc::clone(&bridge.invoker);
+        let name_owned = mcp_name.to_string();
 
-    let join_handle =
-        outer_handle.spawn(async move { invoker_owned.invoke(&name_owned, arguments).await });
-    let abort_handle = join_handle.abort_handle();
-
-    let call_result = tokio::select! {
-        res = tokio::time::timeout(remaining, join_handle) => {
-            match res {
-                Ok(Ok(inner)) => inner,
-                Ok(Err(e)) => {
-                    return Err((
-                        ExecutionErrorKind::Internal,
-                        format!("tool invocation task failed: {e}"),
-                    ));
-                }
-                Err(_) => {
-                    abort_handle.abort();
-                    return Err((
-                        ExecutionErrorKind::Timeout,
-                        format!("execution timed out after {}ms", config.timeout.as_millis()),
-                    ));
-                }
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
             }
         }
-        () = cancel.cancelled() => {
-            abort_handle.abort();
+
+        let join_handle = bridge
+            .outer_handle
+            .spawn(async move { invoker_owned.invoke(&name_owned, arguments).await });
+        let _abort_guard = AbortOnDrop(join_handle.abort_handle());
+
+        tokio::select! {
+            res = tokio::time::timeout(remaining, join_handle) => {
+                match res {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(e)) => {
+                        return Err((
+                            ExecutionErrorKind::Internal,
+                            format!("tool invocation task failed: {e}"),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            ExecutionErrorKind::Timeout,
+                            format!("execution timed out after {}ms", config.timeout.as_millis()),
+                        ));
+                    }
+                }
+            }
+            () = cancel.cancelled() => {
+                return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+            }
+        }
+    };
+
+    #[cfg(feature = "local")]
+    let call_result = {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if bridge
+            .tx
+            .send(LocalInvokeReq { mcp_name: mcp_name.to_string(), arguments, reply: reply_tx })
+            .is_err()
+        {
             return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+        }
+
+        tokio::select! {
+            res = tokio::time::timeout(remaining, reply_rx) => {
+                match res {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(_)) => {
+                        return Err((
+                            ExecutionErrorKind::Cancelled,
+                            "tool invocation cancelled".to_string(),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err((
+                            ExecutionErrorKind::Timeout,
+                            format!("execution timed out after {}ms", config.timeout.as_millis()),
+                        ));
+                    }
+                }
+            }
+            () = cancel.cancelled() => {
+                return Err((ExecutionErrorKind::Cancelled, "execution cancelled".to_string()));
+            }
         }
     };
 
@@ -711,56 +866,105 @@ const BOOTSTRAP_JS: &str = r#"
   try { delete globalThis.SharedArrayBuffer; } catch (_e) {}
   try { delete globalThis.Atomics; } catch (_e) {}
 
-  function normalizeForJson(val, seen) {
+  // Capture intrinsic references before user code runs so mutating globals
+  // (e.g. `globalThis.JSON = null`) cannot break tool calls, console logging,
+  // or return-value serialization.
+  const _JSON_parse = JSON.parse;
+  const _JSON_stringify = JSON.stringify;
+  const _Error = Error;
+  const _WeakSet = WeakSet;
+  const _WeakSet_has = WeakSet.prototype.has;
+  const _WeakSet_add = WeakSet.prototype.add;
+  const _WeakSet_delete = WeakSet.prototype.delete;
+  const _Object_keys = Object.keys;
+  const _Object_create = Object.create;
+  const _Object_freeze = Object.freeze;
+  const _Array_isArray = Array.isArray;
+  const _Array_push = Array.prototype.push;
+  const _Array_join = Array.prototype.join;
+  const _BigInt_toString = BigInt.prototype.toString;
+  const _Number_isNaN = Number.isNaN;
+  const _Set = Set;
+  const _Set_values = Set.prototype.values;
+  const _Set_iter_next = Object.getPrototypeOf(new Set().values()).next;
+  const _Map = Map;
+  const _Map_entries = Map.prototype.entries;
+  const _Map_iter_next = Object.getPrototypeOf(new Map().entries()).next;
+  const _Date = Date;
+  const _Date_getTime = Date.prototype.getTime;
+  const _Date_toISOString = Date.prototype.toISOString;
+  const _RegExp = RegExp;
+  const _RegExp_toString = RegExp.prototype.toString;
+  const _String = String;
+  const MAX_SERIALIZE_DEPTH = 64;
+
+  function normalizeForJson(val, seen, depth) {
     if (val === undefined) return null;
     if (val === null) return null;
     const t = typeof val;
-    if (t === "bigint") return val.toString() + "n";
+    if (t === "bigint") return _BigInt_toString.call(val) + "n";
     if (t !== "object") return val;
-    if (val instanceof Error) {
-      return {
-        name: val.name,
-        message: val.message,
-        stack: val.stack || undefined,
-      };
+    if (val instanceof _Error) {
+      const errObj = _Object_create(null);
+      errObj.name = val.name;
+      errObj.message = val.message;
+      if (val.stack) errObj.stack = val.stack;
+      return errObj;
     }
-    if (val instanceof Date) return val.toISOString();
-    if (val instanceof RegExp) return val.toString();
-    if (seen.has(val)) return "[Circular]";
-    seen.add(val);
-    if (val instanceof Set) {
-      const arr = [];
-      for (const item of val) arr.push(normalizeForJson(item, seen));
-      return arr;
+    if (val instanceof _Date) {
+      return _Number_isNaN(_Date_getTime.call(val)) ? null : _Date_toISOString.call(val);
     }
-    if (val instanceof Map) {
-      const obj = {};
-      for (const [k, v] of val.entries()) {
-        obj[String(k)] = normalizeForJson(v, seen);
+    if (val instanceof _RegExp) return _RegExp_toString.call(val);
+    if (_WeakSet_has.call(seen, val)) return "[Circular]";
+    if (depth >= MAX_SERIALIZE_DEPTH) return "[MaxDepth]";
+    _WeakSet_add.call(seen, val);
+    try {
+      const nextDepth = depth + 1;
+      if (val instanceof _Set) {
+        const arr = [];
+        const it = _Set_values.call(val);
+        for (let step = _Set_iter_next.call(it); !step.done; step = _Set_iter_next.call(it)) {
+          _Array_push.call(arr, normalizeForJson(step.value, seen, nextDepth));
+        }
+        return arr;
       }
-      return obj;
-    }
-    if (Array.isArray(val)) {
-      return val.map((item) => normalizeForJson(item, seen));
-    }
-    const out = {};
-    for (const k of Object.keys(val)) {
-      const v = val[k];
-      if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
-        out[k] = normalizeForJson(v, seen);
+      if (val instanceof _Map) {
+        const obj = _Object_create(null);
+        const it = _Map_entries.call(val);
+        for (let step = _Map_iter_next.call(it); !step.done; step = _Map_iter_next.call(it)) {
+          const entry = step.value;
+          obj[_String(entry[0])] = normalizeForJson(entry[1], seen, nextDepth);
+        }
+        return obj;
       }
+      if (_Array_isArray(val)) {
+        const arr = [];
+        for (let i = 0; i < val.length; i++) {
+          _Array_push.call(arr, normalizeForJson(val[i], seen, nextDepth));
+        }
+        return arr;
+      }
+      const out = _Object_create(null);
+      for (const k of _Object_keys(val)) {
+        const v = val[k];
+        if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
+          out[k] = normalizeForJson(v, seen, nextDepth);
+        }
+      }
+      return out;
+    } finally {
+      _WeakSet_delete.call(seen, val);
     }
-    return out;
   }
 
   function serializeReturnValue(val) {
     if (val === undefined) return "null";
     try {
-      const normalized = normalizeForJson(val, new WeakSet());
-      const s = JSON.stringify(normalized);
+      const normalized = normalizeForJson(val, new _WeakSet(), 0);
+      const s = _JSON_stringify(normalized);
       return s === undefined ? "null" : s;
     } catch (_e) {
-      return JSON.stringify(String(val));
+      return _JSON_stringify(_String(val));
     }
   }
 
@@ -768,24 +972,24 @@ const BOOTSTRAP_JS: &str = r#"
     if (typeof val === "string") return val;
     if (val === undefined) return "undefined";
     if (val === null) return "null";
-    if (typeof val === "bigint") return val.toString() + "n";
-    if (val instanceof Error) return val.stack || (val.name + ": " + val.message);
+    if (typeof val === "bigint") return _BigInt_toString.call(val) + "n";
+    if (val instanceof _Error) return val.stack || (val.name + ": " + val.message);
     try {
-      return JSON.stringify(normalizeForJson(val, new WeakSet()));
+      return _JSON_stringify(normalizeForJson(val, new _WeakSet(), 0));
     } catch (_e) {
-      return String(val);
+      return _String(val);
     }
   }
 
   function formatArgs(args) {
     const parts = [];
     for (let i = 0; i < args.length; i++) {
-      parts.push(safeStringify(args[i]));
+      _Array_push.call(parts, safeStringify(args[i]));
     }
-    return parts.join(" ");
+    return _Array_join.call(parts, " ");
   }
 
-  globalThis.console = Object.freeze({
+  globalThis.console = _Object_freeze({
     log: (...args) => __emitLog("log", formatArgs(args)),
     info: (...args) => __emitLog("info", formatArgs(args)),
     warn: (...args) => __emitLog("warn", formatArgs(args)),
@@ -795,38 +999,53 @@ const BOOTSTRAP_JS: &str = r#"
 
   function deepFreeze(obj) {
     if (typeof obj !== "object" || obj === null) return obj;
-    for (const k of Object.keys(obj)) {
+    for (const k of _Object_keys(obj)) {
       deepFreeze(obj[k]);
     }
-    return Object.freeze(obj);
+    return _Object_freeze(obj);
   }
 
-  const rootNames = new Set();
-  const specs = JSON.parse(specsJson);
+  const rootNames = new _Set();
+  const specs = _JSON_parse(specsJson);
   for (const [mcpName, segments] of specs) {
-    if (!Array.isArray(segments) || segments.length === 0) continue;
+    if (!_Array_isArray(segments) || segments.length === 0) continue;
     rootNames.add(segments[0]);
     let cursor = globalThis;
     for (let i = 0; i < segments.length - 1; i++) {
       const seg = segments[i];
       if (typeof cursor[seg] !== "object" || cursor[seg] === null) {
-        cursor[seg] = Object.create(null);
+        cursor[seg] = _Object_create(null);
       }
       cursor = cursor[seg];
     }
     const fnName = segments[segments.length - 1];
-    cursor[fnName] = Object.freeze(async function (input) {
-      const payload = input === undefined ? "{}" : JSON.stringify(input);
+    cursor[fnName] = _Object_freeze(async function (input) {
+      let payload;
+      if (input === undefined || input === null) {
+        payload = "{}";
+      } else if (typeof input !== "object" || _Array_isArray(input)) {
+        const got = _Array_isArray(input) ? "array" : typeof input;
+        throw new _Error("tool '" + mcpName + "' expects an object argument, got " + got);
+      } else {
+        payload = _JSON_stringify(input);
+        if (payload === undefined) {
+          throw new _Error("tool '" + mcpName + "' expects a JSON-serializable object argument");
+        }
+      }
       const raw = await __invokeTool(mcpName, payload);
-      const parsed = JSON.parse(raw);
+      const parsed = _JSON_parse(raw);
       if (!parsed.ok) {
-        const err = new Error(parsed.message || "Tool call failed");
+        const err = new _Error(parsed.message || "Tool call failed");
         err.kind = parsed.kind || "tool_error";
         err.__codemode_tool_error_id = parsed.tool_error_id;
         throw err;
       }
       return parsed.value;
     });
+  }
+
+  if (rootNames.size === 0 && globalThis.tools === undefined) {
+    globalThis.tools = _Object_freeze(_Object_create(null));
   }
 
   for (const root of rootNames) {

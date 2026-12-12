@@ -40,16 +40,42 @@ impl Default for TsGenOptions {
 /// when invalid declarations should be diagnosed explicitly.
 #[must_use]
 pub fn generate_dts(tools: &[&Tool], options: &TsGenOptions) -> String {
-    let mut root = NamespaceNode::default();
-
-    for tool in tools {
-        let raw_segments: Vec<&str> = {
+    let owned_segments: Vec<Vec<String>> = tools
+        .iter()
+        .map(|tool| {
             let parts: Vec<&str> =
                 tool.name.as_ref().split('.').filter(|s| !s.is_empty()).collect();
-            if parts.is_empty() { vec![tool.name.as_ref()] } else { parts }
+            let raw = if parts.is_empty() { vec![tool.name.as_ref()] } else { parts };
+            raw.into_iter().map(sanitize_identifier).collect()
+        })
+        .collect();
+    let paired: Vec<(&Tool, &[String])> = tools
+        .iter()
+        .zip(owned_segments.iter())
+        .map(|(tool, segs)| (*tool, segs.as_slice()))
+        .collect();
+    generate_dts_with_paths(&paired, options)
+}
+
+/// Generates declarations using explicit sanitized path segments (excluding the root namespace),
+/// ensuring `.d.ts` declarations match runtime JS bindings even when a non-dot [`crate::Separator`]
+/// is used.
+#[must_use]
+pub(crate) fn generate_dts_with_paths(
+    tools: &[(&Tool, &[String])],
+    options: &TsGenOptions,
+) -> String {
+    let mut root = NamespaceNode::default();
+
+    for (tool, segments) in tools {
+        let fallback_seg;
+        let effective: &[String] = if segments.is_empty() {
+            fallback_seg = [sanitize_identifier(tool.name.as_ref())];
+            &fallback_seg
+        } else {
+            segments
         };
-        let sanitized: Vec<String> = raw_segments.iter().map(|s| sanitize_identifier(s)).collect();
-        let (groups, fn_name) = match sanitized.split_last() {
+        let (groups, fn_name) = match effective.split_last() {
             Some((last, prefix)) => (prefix, last.clone()),
             None => continue,
         };
@@ -199,6 +225,7 @@ fn render_namespace_body(node: &NamespaceNode<'_>, indent: usize, out: &mut Stri
                         scope: &mut scope,
                         defs: &output_defs,
                         tool_prefix: fn_name,
+                        root_type_name: None,
                         in_progress: HashMap::new(),
                     };
                     schema_to_ts_type(&output_val, &mut ctx)
@@ -261,7 +288,13 @@ fn hoist_top_level_type(
 ) -> String {
     let type_name = scope.allocate_name(preferred_name, tool_prefix);
     let doc = extract_schema_doc(schema);
-    let mut ctx = ResolveCtx { scope, defs, tool_prefix, in_progress: HashMap::new() };
+    let mut ctx = ResolveCtx {
+        scope,
+        defs,
+        tool_prefix,
+        root_type_name: Some(type_name.clone()),
+        in_progress: HashMap::new(),
+    };
     let body = build_type_decl_body(schema, &mut ctx);
     ctx.scope.types.push(HoistedType { name: type_name.clone(), doc, body });
     type_name
@@ -271,6 +304,8 @@ struct ResolveCtx<'a> {
     scope: &'a mut NamespaceScope,
     defs: &'a BTreeMap<String, Value>,
     tool_prefix: &'a str,
+    /// Allocated name of the enclosing root schema type (used to resolve self-root `"#"` refs).
+    root_type_name: Option<String>,
     /// Tracks `$ref` keys currently being expanded to prevent infinite recursion on cyclic schemas.
     in_progress: HashMap<String, String>,
 }
@@ -332,22 +367,22 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
         return "unknown".to_string();
     };
 
+    let nullable = obj.get("nullable").and_then(Value::as_bool) == Some(true);
+
     // $ref
     if let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) {
-        return resolve_ref(ref_str, ctx);
+        return apply_nullable(resolve_ref(ref_str, ctx), nullable);
     }
 
     // const
     if let Some(const_val) = obj.get("const") {
-        return json_literal_to_ts(const_val);
+        return apply_nullable(json_literal_to_ts(const_val), nullable);
     }
 
     // enum
     if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array) {
         let mut parts: Vec<String> = enum_vals.iter().map(json_literal_to_ts).collect();
-        if obj.get("nullable").and_then(Value::as_bool) == Some(true)
-            && !parts.iter().any(|p| p == "null")
-        {
+        if nullable && !parts.iter().any(|p| p == "null") {
             parts.push("null".to_string());
         }
         return if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
@@ -366,13 +401,15 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
                 }
             }
             let union_ty = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
-            if has_sibling_obj {
+            let base = if has_sibling_obj {
                 let obj_ty = inline_object_type(schema, ctx);
                 let wrapped =
                     if union_ty.contains(" | ") { format!("({union_ty})") } else { union_ty };
-                return format!("{obj_ty} & {wrapped}");
-            }
-            return union_ty;
+                format!("{obj_ty} & {wrapped}")
+            } else {
+                union_ty
+            };
+            return apply_nullable(base, nullable);
         }
     }
 
@@ -386,10 +423,9 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
             let t = schema_to_ts_type(m, ctx);
             parts.push(if t.contains(" | ") { format!("({t})") } else { t });
         }
-        return if parts.is_empty() { "unknown".to_string() } else { parts.join(" & ") };
+        let base = if parts.is_empty() { "unknown".to_string() } else { parts.join(" & ") };
+        return apply_nullable(base, nullable);
     }
-
-    let nullable = obj.get("nullable").and_then(Value::as_bool) == Some(true);
 
     // type: string | [string, ...]
     if let Some(ty_val) = obj.get("type") {
@@ -423,6 +459,14 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
     }
 
     "unknown".to_string()
+}
+
+fn apply_nullable(base: String, nullable: bool) -> String {
+    if nullable && !base.split(" | ").any(|p| p == "null") {
+        format!("{base} | null")
+    } else {
+        base
+    }
 }
 
 fn primitive_or_compound_type(ty: &str, schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
@@ -489,31 +533,40 @@ fn inline_object_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
 }
 
 fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
-    let def_key = ref_str
-        .strip_prefix("#/$defs/")
-        .or_else(|| ref_str.strip_prefix("#/definitions/"))
-        .unwrap_or(ref_str);
-
-    if let Some(existing) = ctx.in_progress.get(def_key) {
-        return existing.clone();
+    if ref_str == "#" {
+        return ctx.root_type_name.clone().unwrap_or_else(|| "unknown".to_string());
     }
 
-    let Some(def_schema) = ctx.defs.get(def_key).cloned() else {
+    let Some(def_key) = extract_local_def_key(ref_str) else {
         return "unknown".to_string();
     };
 
-    let canonical = canonical_json(&def_schema);
+    if let Some(existing) = ctx.in_progress.get(&def_key) {
+        return existing.clone();
+    }
+
+    let Some(def_schema) = ctx.defs.get(&def_key).cloned() else {
+        return "unknown".to_string();
+    };
+
+    let mut visiting = vec![def_key.clone()];
+    let canonical = resolved_canonical_json(
+        &def_schema,
+        ctx.defs,
+        ctx.root_type_name.as_deref(),
+        &mut visiting,
+    );
     if let Some(existing_name) = ctx.scope.canonical_to_name.get(&canonical) {
         return existing_name.clone();
     }
 
-    let allocated = ctx.scope.allocate_name(def_key, ctx.tool_prefix);
+    let allocated = ctx.scope.allocate_name(&def_key, ctx.tool_prefix);
     ctx.scope.canonical_to_name.insert(canonical, allocated.clone());
-    ctx.in_progress.insert(def_key.to_string(), allocated.clone());
+    ctx.in_progress.insert(def_key.clone(), allocated.clone());
 
     let doc = extract_schema_doc(&def_schema);
     let body = build_type_decl_body(&def_schema, ctx);
-    ctx.in_progress.remove(def_key);
+    ctx.in_progress.remove(&def_key);
 
     ctx.scope.types.push(HoistedType { name: allocated.clone(), doc, body });
     allocated
@@ -680,13 +733,24 @@ fn collect_defs(schema: &JsonObject) -> BTreeMap<String, Value> {
     out
 }
 
+fn unescape_json_pointer_token(token: &str) -> String {
+    token.replace("~1", "/").replace("~0", "~")
+}
+
+fn extract_local_def_key(ref_str: &str) -> Option<String> {
+    let raw =
+        ref_str.strip_prefix("#/$defs/").or_else(|| ref_str.strip_prefix("#/definitions/"))?;
+    Some(unescape_json_pointer_token(raw))
+}
+
 fn collect_dangling_refs_inner(val: &Value, defs: &BTreeMap<String, Value>, out: &mut Vec<String>) {
     match val {
         Value::Object(map) => {
-            if let Some(Value::String(r)) = map.get("$ref") {
-                let key = r.strip_prefix("#/$defs/").or_else(|| r.strip_prefix("#/definitions/"));
-                match key {
-                    Some(k) if defs.contains_key(k) => {}
+            if let Some(Value::String(r)) = map.get("$ref")
+                && r != "#"
+            {
+                match extract_local_def_key(r) {
+                    Some(k) if defs.contains_key(&k) => {}
                     _ => out.push(r.clone()),
                 }
             }
@@ -729,10 +793,38 @@ fn json_literal_to_ts(val: &Value) -> String {
     }
 }
 
-/// Produces a deterministic canonical JSON string (keys sorted recursively) for structural deduplication.
-fn canonical_json(val: &Value) -> String {
+/// Produces a deterministic canonical JSON string with local `$ref` targets recursively
+/// expanded (with cycle protection) so structurally distinct `$defs` across different tools
+/// that happen to share inner `$ref` names are never falsely deduplicated.
+fn resolved_canonical_json(
+    val: &Value,
+    defs: &BTreeMap<String, Value>,
+    root_type_name: Option<&str>,
+    visiting: &mut Vec<String>,
+) -> String {
     match val {
         Value::Object(map) => {
+            if let Some(Value::String(ref_str)) = map.get("$ref") {
+                if ref_str == "#" {
+                    return format!(
+                        "{{\"$root\":{}}}",
+                        serde_json::to_string(root_type_name.unwrap_or("")).unwrap_or_default()
+                    );
+                }
+                if let Some(def_key) = extract_local_def_key(ref_str) {
+                    if let Some(pos) = visiting.iter().rposition(|k| k == &def_key) {
+                        let depth = visiting.len() - pos;
+                        return format!("{{\"$cycle\":{depth}}}");
+                    }
+                    if let Some(target) = defs.get(&def_key) {
+                        visiting.push(def_key);
+                        let expanded =
+                            resolved_canonical_json(target, defs, root_type_name, visiting);
+                        visiting.pop();
+                        return expanded;
+                    }
+                }
+            }
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
             let mut buf = String::from("{");
@@ -744,7 +836,7 @@ fn canonical_json(val: &Value) -> String {
                     buf,
                     "{}:{}",
                     serde_json::to_string(k).unwrap_or_default(),
-                    canonical_json(&map[k])
+                    resolved_canonical_json(&map[k], defs, root_type_name, visiting)
                 );
             }
             buf.push('}');
@@ -756,7 +848,7 @@ fn canonical_json(val: &Value) -> String {
                 if idx > 0 {
                     buf.push(',');
                 }
-                buf.push_str(&canonical_json(item));
+                buf.push_str(&resolved_canonical_json(item, defs, root_type_name, visiting));
             }
             buf.push(']');
             buf

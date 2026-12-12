@@ -179,33 +179,9 @@ fn tokenize(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Template literal (consume balanced `${ ... }` conservatively)
+        // Template literal (properly handles strings, comments, and nested templates inside `${ ... }`)
         if b == b'`' {
-            i += 1;
-            let mut brace_depth = 0usize;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if brace_depth == 0 && bytes[i] == b'`' {
-                    i += 1;
-                    break;
-                }
-                if brace_depth == 0 && bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-                    brace_depth = 1;
-                    i += 2;
-                    continue;
-                }
-                if brace_depth > 0 {
-                    if bytes[i] == b'{' {
-                        brace_depth += 1;
-                    } else if bytes[i] == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                i += 1;
-            }
+            i = scan_template_literal(bytes, i);
             tokens.push(Token { kind: TokKind::Template, start, end: i });
             prev_sig = Some((TokKind::Template, &src[start..i]));
             continue;
@@ -302,6 +278,118 @@ fn tokenize(src: &str) -> Vec<Token> {
     tokens
 }
 
+/// Scans a template literal starting at `bytes[start] == b'`'` and returns the byte offset
+/// immediately after the closing backtick (or `bytes.len()` if unterminated).
+fn scan_template_literal(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return i + 1;
+        }
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            i = scan_template_interpolation(bytes, i + 2);
+            continue;
+        }
+        i += 1;
+    }
+    len
+}
+
+/// Scans a `${ ... }` template interpolation starting right after `${` and returns the byte
+/// offset immediately after its matching `}` (or `bytes.len()` if unterminated).
+fn scan_template_interpolation(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut i = start;
+    let mut brace_depth = 1usize;
+    while i < len && brace_depth > 0 {
+        let b = bytes[i];
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Quoted string literal
+        if b == b'\'' || b == b'"' {
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Nested template literal
+        if b == b'`' {
+            i = scan_template_literal(bytes, i);
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+        } else if b == b'}' {
+            brace_depth -= 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Collects the inner byte spans `(expr_start, expr_end)` of every top-level `${ ... }`
+/// interpolation inside a template literal token `bytes[tpl_start..tpl_end]`.
+fn template_interpolation_spans(
+    bytes: &[u8],
+    tpl_start: usize,
+    tpl_end: usize,
+) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    let mut i = tpl_start + 1;
+    while i < tpl_end {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(tpl_end);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            break;
+        }
+        if bytes[i] == b'$' && i + 1 < tpl_end && bytes[i + 1] == b'{' {
+            let expr_start = i + 2;
+            let after = scan_template_interpolation(&bytes[..tpl_end], expr_start);
+            let expr_end =
+                if after > expr_start && bytes[after - 1] == b'}' { after - 1 } else { after };
+            if expr_end > expr_start {
+                spans.push((expr_start, expr_end));
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
 fn can_start_regex(prev: &Option<(TokKind, &str)>) -> bool {
     match prev {
         None => true,
@@ -370,6 +458,20 @@ fn strip_typescript_syntax(src: &str) -> String {
 
     while i < n {
         if is_trivia(&tokens[i]) {
+            i += 1;
+            continue;
+        }
+
+        // Recursively strip TypeScript syntax inside template literal `${ ... }` expressions.
+        if tokens[i].kind == TokKind::Template {
+            for (expr_start, expr_end) in
+                template_interpolation_spans(src.as_bytes(), tokens[i].start, tokens[i].end)
+            {
+                let stripped = strip_typescript_syntax(&src[expr_start..expr_end]);
+                if stripped.len() == expr_end - expr_start {
+                    out[expr_start..expr_end].copy_from_slice(stripped.as_bytes());
+                }
+            }
             i += 1;
             continue;
         }

@@ -24,6 +24,7 @@ use std::fmt;
 /// Most server request handling uses MCP errors or structured execution output instead. Match on
 /// the variant to decide whether to fix tool declarations, rendering code, or transport setup.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum CodeModeError {
     /// One or more structural errors returned by explicit catalog validation.
     #[error("catalog validation failed with {} error(s): {}", .0.len(), format_validation_errors(.0))]
@@ -69,6 +70,7 @@ fn format_validation_errors(errors: &[ValidationError]) -> String {
 /// to fix the declaration. Collisions are never silently repaired because doing so would make
 /// the JavaScript API ambiguous.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum ValidationError {
     /// Two distinct MCP tools normalized to the exact same sanitized JavaScript/TypeScript path.
     #[error(
@@ -126,6 +128,16 @@ pub enum ValidationError {
         /// The invalid root namespace string.
         namespace: String,
     },
+
+    /// A configured meta-tool name is empty, duplicates the other meta-tool, or collides with a
+    /// registered tool name.
+    #[error("invalid meta-tool name '{name}': {reason}")]
+    InvalidMetaToolName {
+        /// The offending meta-tool name.
+        name: String,
+        /// Human-readable reason explaining the conflict.
+        reason: String,
+    },
 }
 
 /// Stable, machine-readable category for an execution failure.
@@ -142,6 +154,7 @@ pub enum ValidationError {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ExecutionErrorKind {
     /// Execution exceeded the configured wall-clock timeout.
     Timeout,

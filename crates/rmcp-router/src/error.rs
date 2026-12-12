@@ -2,6 +2,7 @@ use thiserror::Error;
 
 /// Errors produced when building or validating an [`crate::McpRouter`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RouterError {
     /// A route name or namespace prefix was empty or contained an empty segment.
     #[error("route segment cannot be empty (input: `{input}`)")]
@@ -37,6 +38,13 @@ pub enum RouterError {
         len: usize,
     },
 
+    /// A custom separator was empty or contained whitespace.
+    #[error("invalid separator `{separator}`: separator cannot be empty or contain whitespace")]
+    InvalidSeparator {
+        /// The invalid separator string.
+        separator: &'static str,
+    },
+
     /// Built-in Code Mode requires [`crate::Separator::Dot`].
     #[error("codemode requires `Separator::Dot`, found `{found}`")]
     IncompatibleSeparatorForCodeMode {
@@ -45,8 +53,8 @@ pub enum RouterError {
     },
 
     /// Code Mode catalog validation failed when compiling the router manifest.
-    #[cfg(feature = "codemode")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "codemode")))]
+    #[cfg(feature = "codemode-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     #[error("codemode catalog validation failed ({} error(s)): {}", errors.len(), format_validation_errors(errors))]
     CodeModeValidation {
         /// Structural validation errors detected in the compiled catalog.
@@ -54,7 +62,7 @@ pub enum RouterError {
     },
 }
 
-#[cfg(feature = "codemode")]
+#[cfg(feature = "codemode-core")]
 fn format_validation_errors(errors: &[crate::codemode::ValidationError]) -> String {
     errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }

@@ -18,9 +18,11 @@ Axum-style hierarchical tool routing, zero-clone borrowed state, typed middlewar
 | Feature | Default | Description |
 | --- | :---: | --- |
 | `macros` | yes | Re-exports `#[tool_fn]` and `tool!` from `rmcp-router-macros`. |
-| `codemode` | no | Built-in Code Mode runtime: BM25F search, grouped progressive-disclosure browsing, TypeScript `.d.ts` generation, Askama templates, and sandboxed `rquickjs` execution (`execute_code`). |
+| `codemode-core` | no | Pure-Rust Code Mode core: BM25F search, grouped progressive-disclosure browsing, TypeScript `.d.ts` generation, Askama templates, and pluggable `CodeExecutor` (no C toolchain / `rquickjs`). |
+| `quickjs` | no | Enables `codemode-core` plus the default sandboxed `QuickJsExecutor` (`rquickjs`). |
+| `codemode` | no | Convenience bundle enabling `codemode-core` + `quickjs`. |
 | `codemode-zh` | no | Enables `codemode` plus Jieba Chinese word segmentation (`jieba-rs`) for Han text in BM25F search (Kana and Hangul continue using overlapping bigrams). |
-| `local` | no | Enables `!Send` handlers via `rmcp/local` (mutually exclusive with `codemode`, whose runtime requires `Send + Sync`). |
+| `local` | no | Enables `!Send` handlers and state via `rmcp/local` (fully composable with `codemode` and `codemode-zh`). |
 
 ## Quick Start
 
@@ -32,7 +34,7 @@ use std::sync::Arc;
 use rmcp::handler::server::tool::ToolName;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ToolAnnotations};
-use rmcp_router::{Exposure, McpRouter, middleware, tool, tool_fn, tools};
+use rmcp_router::{McpRouter, middleware, tool, tool_fn, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -87,7 +89,7 @@ fn build_router(gh: GithubState) -> McpRouter<()> {
         .tools(tools![create_pr])
         .with_state(gh);
 
-    McpRouter::stateless()
+    McpRouter::new()
         .tool(tool!(ping))
         .nest("github.prs", prs)
         .fallback(not_found)
@@ -121,7 +123,28 @@ let server = router.into_server();
 // `RouterManifest` without polluting `Tool._meta`, and coordinates `instructions`
 // so group overviews are injected once.
 #[cfg(feature = "codemode")]
-let codemode_server = router.into_codemode();
+let codemode_server = router.try_into_codemode()?;
+```
+
+## Runnable Examples
+
+All examples run an end-to-end in-memory MCP client/server session over `tokio::io::duplex`:
+
+```bash
+# Nested routing, zero-clone borrowed state, map_state, middleware, fallback, manifest
+cargo run --package rmcp-router --example basic_router
+
+# Stateful CodeMode<S>, progressive disclosure, BM25F search, Promise.all JS orchestration, policy enforcement
+cargo run --package rmcp-router --features codemode --example codemode_workspace
+
+# Chinese BM25F + Jieba domain-phrase search
+cargo run --package rmcp-router --features codemode-zh --example codemode_zh_search
+
+# !Send Rc<RefCell<_>> state under `local` coexisting with QuickJS Code Mode
+cargo run --package rmcp-router --features local,codemode --example local_with_codemode
+
+# Pure-Rust `codemode-core` with a custom `CodeExecutor` (no `rquickjs` / C toolchain)
+cargo run --package rmcp-router --no-default-features --features macros,codemode-core --example codemode_core_custom_executor
 ```
 
 ## Development Checks

@@ -40,11 +40,11 @@
 
 pub mod console;
 pub mod preprocess;
+#[cfg(feature = "quickjs")]
+#[cfg_attr(docsrs, doc(cfg(feature = "quickjs")))]
 pub mod quickjs;
 
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use rmcp::model::ToolAnnotations;
@@ -56,6 +56,8 @@ use tokio_util::sync::CancellationToken;
 use crate::codemode::config::ExecutionConfig;
 use crate::codemode::error::ExecutionErrorKind;
 
+#[cfg(feature = "quickjs")]
+#[cfg_attr(docsrs, doc(cfg(feature = "quickjs")))]
 pub use quickjs::QuickJsExecutor;
 
 pub(crate) fn read_only_allowed(annotations: Option<&ToolAnnotations>) -> bool {
@@ -209,6 +211,7 @@ pub struct ToolInvokeError {
 /// with the most specific category and a message suitable for an agent. The invoker does not
 /// decide which names are allowed; the [`CodeExecutor`] must enforce its [`ToolBinding`]
 /// allowlist and annotation policies before calling this trait.
+#[cfg(not(feature = "local"))]
 pub trait ToolInvoker: Send + Sync {
     /// Invokes an MCP tool by its original name and returns its unpacked JSON value.
     ///
@@ -218,14 +221,25 @@ pub trait ToolInvoker: Send + Sync {
         &'a self,
         mcp_tool_name: &'a str,
         arguments: Option<Map<String, Value>>,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ToolInvokeError>> + Send + 'a>>;
+    ) -> crate::BoxFuture<'a, Result<Value, ToolInvokeError>>;
+}
+
+#[cfg(feature = "local")]
+#[allow(missing_docs)]
+pub trait ToolInvoker {
+    /// Invokes an MCP tool by its original name and returns its unpacked JSON value.
+    fn invoke<'a>(
+        &'a self,
+        mcp_tool_name: &'a str,
+        arguments: Option<Map<String, Value>>,
+    ) -> crate::BoxFuture<'a, Result<Value, ToolInvokeError>>;
 }
 
 /// Pluggable execution backend for the `execute_code` meta-tool.
 ///
-/// `QuickJsExecutor` is used automatically with `quickjs`. A custom implementation can target
-/// another JavaScript engine or an external isolation mechanism and is installed with
-/// [`CodeModeBuilder::executor`](crate::codemode::CodeModeBuilder::executor).
+/// `QuickJsExecutor` is used automatically with the `quickjs` feature (included in `codemode`).
+/// A custom implementation can target another JavaScript engine or an external isolation mechanism
+/// and is installed with [`CodeModeBuilder::executor`](crate::codemode::CodeModeBuilder::executor).
 ///
 /// # Implementation contract
 ///
@@ -241,11 +255,12 @@ pub trait ToolInvoker: Send + Sync {
 ///
 /// The source string is passed **before** preprocessing. Use [`preprocess_code`](crate::codemode::runtime::preprocess::preprocess_code) when Markdown
 /// fences and lightweight TypeScript erasure should match the default executor.
+#[cfg(not(feature = "local"))]
 pub trait CodeExecutor: Send + Sync {
     /// Executes one script with an explicit tool allowlist and cancellation scope.
     ///
-    /// The returned future must be `Send`. Dropping it is not a substitute for honouring the
-    /// cancellation token; implementations should define and document their cleanup behavior.
+    /// Dropping the returned future is not a substitute for honouring the cancellation token;
+    /// implementations should define and document their cleanup behavior.
     fn execute<'a>(
         &'a self,
         code: &'a str,
@@ -253,5 +268,48 @@ pub trait CodeExecutor: Send + Sync {
         invoker: Arc<dyn ToolInvoker>,
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
-    ) -> Pin<Box<dyn Future<Output = ExecuteOutput> + Send + 'a>>;
+    ) -> crate::BoxFuture<'a, ExecuteOutput>;
+}
+
+#[cfg(feature = "local")]
+#[allow(missing_docs)]
+pub trait CodeExecutor {
+    /// Executes one script with an explicit tool allowlist and cancellation scope.
+    fn execute<'a>(
+        &'a self,
+        code: &'a str,
+        bindings: &'a [ToolBinding],
+        invoker: Arc<dyn ToolInvoker>,
+        config: &'a ExecutionConfig,
+        cancel: CancellationToken,
+    ) -> crate::BoxFuture<'a, ExecuteOutput>;
+}
+
+#[cfg(not(feature = "quickjs"))]
+pub(crate) struct UnavailableExecutor;
+
+#[cfg(not(feature = "quickjs"))]
+impl CodeExecutor for UnavailableExecutor {
+    fn execute<'a>(
+        &'a self,
+        _code: &'a str,
+        _bindings: &'a [ToolBinding],
+        _invoker: Arc<dyn ToolInvoker>,
+        _config: &'a ExecutionConfig,
+        _cancel: CancellationToken,
+    ) -> crate::BoxFuture<'a, ExecuteOutput> {
+        Box::pin(std::future::ready(ExecuteOutput {
+            ok: false,
+            result: Value::Null,
+            error: Some(ExecuteError {
+                kind: ExecutionErrorKind::Internal,
+                message: "no CodeExecutor is configured: enable the `quickjs` feature or install a custom executor via `CodeModeBuilder::executor(...)`".to_string(),
+                stack: None,
+            }),
+            logs: Vec::new(),
+            logs_truncated: false,
+            duration_ms: 0,
+            tool_calls: 0,
+        }))
+    }
 }

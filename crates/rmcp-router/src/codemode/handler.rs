@@ -12,8 +12,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
@@ -21,7 +20,7 @@ use rmcp::model::{
     ErrorData as McpError, InitializeRequestParams, InitializeResult, ListToolsResult,
     PaginatedRequestParams, ProtocolVersion, ServerConfig, Tool,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{MaybeSend, MaybeSendFuture, RequestContext, RoleServer};
 use serde_json::{Map, Value};
 
 use crate::codemode::browse::{
@@ -37,44 +36,64 @@ use crate::codemode::render::{
     AskamaRenderer, BrowseToolsView, ConciseToolView, OutputRenderer, SearchConciseView,
     SearchDetailedView,
 };
-use crate::codemode::runtime::{
-    CodeExecutor, ExecuteCodeParams, QuickJsExecutor, ToolInvokeError, ToolInvoker,
-};
+#[cfg(feature = "quickjs")]
+use crate::codemode::runtime::QuickJsExecutor;
+#[cfg(not(feature = "quickjs"))]
+use crate::codemode::runtime::UnavailableExecutor;
+use crate::codemode::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvoker};
 use crate::codemode::search::{
     SearchHit, SearchOutcome, SearchQuery, SearchToolsParams, ToolSearcher,
 };
 use crate::{McpServer, RouterManifest};
 
-/// Ready-to-serve Code Mode [`ServerHandler`] built from an [`McpServer<()>`].
+/// Ready-to-serve Code Mode [`ServerHandler`] built from an [`McpServer`].
 ///
 /// Cloning is O(1) via internal [`Arc`] handles, making it cheap for `StreamableHttpService`
 /// session factories.
-#[derive(Clone)]
-pub struct CodeMode {
-    inner: Arc<McpServer<()>>,
+pub struct CodeMode<S = ()> {
+    inner: Arc<McpServer<S>>,
     config: Arc<CodeModeConfig>,
     catalog: Arc<Catalog>,
     executor: Arc<dyn CodeExecutor>,
     renderer: Arc<dyn OutputRenderer>,
+    exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    cached_instructions_suffix: Arc<OnceLock<String>>,
 }
 
-impl CodeMode {
-    /// Wraps `server` with [`CodeModeConfig::default`] and the default [`QuickJsExecutor`].
+impl<S> Clone for CodeMode<S> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            config: Arc::clone(&self.config),
+            catalog: Arc::clone(&self.catalog),
+            executor: Arc::clone(&self.executor),
+            renderer: Arc::clone(&self.renderer),
+            exec_semaphore: self.exec_semaphore.as_ref().map(Arc::clone),
+            cached_instructions_suffix: Arc::clone(&self.cached_instructions_suffix),
+        }
+    }
+}
+
+impl<S> CodeMode<S> {
+    /// Wraps `server` with [`CodeModeConfig::default`] and the default executor.
+    ///
+    /// Does not fail on catalog validation issues; call [`Self::validate`] or use
+    /// [`CodeModeBuilder::try_build`] for eager validation.
     #[must_use]
-    pub fn new(server: McpServer<()>) -> Self {
+    pub fn new(server: McpServer<S>) -> Self {
         Self::builder(server).build()
     }
 
     /// Starts a [`CodeModeBuilder`] for customizing search, execution limits, policy guards,
     /// meta-tool names, or output rendering.
     #[must_use]
-    pub fn builder(server: McpServer<()>) -> CodeModeBuilder {
+    pub fn builder(server: McpServer<S>) -> CodeModeBuilder<S> {
         CodeModeBuilder::new(server)
     }
 
-    /// Returns a reference to the wrapped [`McpServer<()>`].
+    /// Returns a reference to the wrapped [`McpServer<S>`].
     #[must_use]
-    pub fn inner(&self) -> &McpServer<()> {
+    pub fn inner(&self) -> &McpServer<S> {
         &self.inner
     }
 
@@ -188,7 +207,10 @@ impl CodeMode {
                 Ok(resp)
             }
             BrowseOutcome::Flat(tools) => {
-                let limit = Some(limit.unwrap_or(self.config.browse_max_entries));
+                let max_entries =
+                    self.config.browse_max_entries.max(self.config.search.max_limit).max(1);
+                let limit =
+                    Some(limit.unwrap_or(self.config.browse_max_entries).clamp(1, max_entries));
                 let outcome = Self::browse_search_outcome(tools, limit);
                 self.render_search_outcome(outcome, SearchFormat::Concise)
             }
@@ -227,7 +249,7 @@ impl CodeMode {
         outcome: SearchOutcome,
         format: SearchFormat,
     ) -> Result<CallToolResponse, McpError> {
-        let available_groups: Vec<String> = self.catalog.top_level_groups.keys().cloned().collect();
+        let available_groups = self.catalog.available_groups.clone();
         let rendered_text = match format {
             SearchFormat::Concise => {
                 let matched: Vec<ConciseToolView> = outcome
@@ -302,7 +324,10 @@ impl CodeMode {
         &self,
         arguments: Option<Map<String, Value>>,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResponse, McpError> {
+    ) -> Result<CallToolResponse, McpError>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         let params: ExecuteCodeParams = match arguments {
             Some(map) => serde_json::from_value(Value::Object(map)).map_err(|e| {
                 McpError::invalid_params(format!("invalid execute_code parameters: {e}"), None)
@@ -315,9 +340,59 @@ impl CodeMode {
             }
         };
 
-        let cancel = context.ct.clone();
-        let invoker: Arc<dyn ToolInvoker> =
-            Arc::new(ServerHandlerInvoker { inner: Arc::clone(&self.inner), context });
+        let exec_ct = context.ct.child_token();
+        // Cancel the child token even if this future is dropped before completion (e.g. client disconnect).
+        let exec_cancel_guard = exec_ct.clone().drop_guard();
+
+        let _permit = if let Some(sem) = &self.exec_semaphore {
+            let acquired = tokio::select! {
+                res = Arc::clone(sem).acquire_owned() => res.ok(),
+                () = exec_ct.cancelled() => None,
+            };
+            match acquired {
+                Some(permit) => Some(permit),
+                None => {
+                    let output = crate::codemode::runtime::ExecuteOutput {
+                        ok: false,
+                        result: Value::Null,
+                        error: Some(crate::codemode::runtime::ExecuteError {
+                            kind: ExecutionErrorKind::Cancelled,
+                            message: "execution cancelled while waiting for concurrency slot"
+                                .to_string(),
+                            stack: None,
+                        }),
+                        logs: Vec::new(),
+                        logs_truncated: false,
+                        duration_ms: 0,
+                        tool_calls: 0,
+                    };
+                    let rendered = self
+                        .renderer
+                        .render_execute(
+                            &output,
+                            &self.config.meta_tools.execute_tool_name,
+                            &self.config.render,
+                        )
+                        .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+                    let mut result = CallToolResult::error(vec![ContentBlock::text(rendered)]);
+                    if self.config.render.include_structured_execute_result
+                        && let Ok(val) = serde_json::to_value(&output)
+                    {
+                        result.structured_content = Some(val);
+                    }
+                    return Ok(result.into());
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut invoker_context = context;
+        invoker_context.ct = exec_ct.clone();
+        let invoker: Arc<dyn ToolInvoker> = Arc::new(ServerHandlerInvoker {
+            inner: Arc::clone(&self.inner),
+            context: invoker_context,
+        });
 
         let output = self
             .executor
@@ -326,9 +401,10 @@ impl CodeMode {
                 &self.catalog.code_mode_bindings,
                 invoker,
                 &self.config.execution,
-                cancel,
+                exec_ct.clone(),
             )
             .await;
+        drop(exec_cancel_guard);
 
         let rendered = self
             .renderer
@@ -361,7 +437,23 @@ impl CodeMode {
 
     fn group_overview_note(&self) -> String {
         let search = &self.config.meta_tools.search_tool_name;
-        let roots = root_most_group_descriptions(&self.catalog.group_summaries);
+        let browsable_groups: Vec<&[String]> = self
+            .catalog
+            .entries
+            .values()
+            .filter(|entry| entry_is_browsable(entry, &self.config))
+            .map(|entry| entry.group_segments.as_slice())
+            .collect();
+        let roots: Vec<(&str, &str)> = root_most_group_descriptions(&self.catalog.group_summaries)
+            .into_iter()
+            .filter(|(prefix, _)| {
+                let prefix_segs: Vec<&str> = prefix.split('.').filter(|s| !s.is_empty()).collect();
+                browsable_groups.iter().any(|group_segs| {
+                    group_segs.len() >= prefix_segs.len()
+                        && group_segs.iter().zip(prefix_segs.iter()).all(|(a, b)| a.as_str() == *b)
+                })
+            })
+            .collect();
         let mut lines = Vec::new();
 
         if !roots.is_empty() {
@@ -414,15 +506,17 @@ impl CodeMode {
         if !self.config.meta_tools.append_server_instructions {
             return instructions;
         }
-        let note = self.code_mode_note();
-        let note = if self.config.inject_instructions {
-            format!("{note}\n\n{}", self.group_overview_note())
-        } else {
-            note
-        };
+        let note = self.cached_instructions_suffix.get_or_init(|| {
+            let base = self.code_mode_note();
+            if self.config.inject_instructions && !self.inner.l0_instructions_injected {
+                format!("{base}\n\n{}", self.group_overview_note())
+            } else {
+                base
+            }
+        });
         Some(match instructions {
             Some(existing) => format!("{existing}\n\n{note}"),
-            None => note,
+            None => note.clone(),
         })
     }
 
@@ -443,17 +537,20 @@ impl CodeMode {
     }
 }
 
-struct ServerHandlerInvoker {
-    inner: Arc<McpServer<()>>,
+struct ServerHandlerInvoker<S> {
+    inner: Arc<McpServer<S>>,
     context: RequestContext<RoleServer>,
 }
 
-impl ToolInvoker for ServerHandlerInvoker {
+impl<S> ToolInvoker for ServerHandlerInvoker<S>
+where
+    S: MaybeSend + Sync + 'static,
+{
     fn invoke<'a>(
         &'a self,
         mcp_tool_name: &'a str,
         arguments: Option<Map<String, Value>>,
-    ) -> Pin<Box<dyn Future<Output = Result<Value, ToolInvokeError>> + Send + 'a>> {
+    ) -> crate::BoxFuture<'a, Result<Value, ToolInvokeError>> {
         let name = mcp_tool_name.to_string();
         Box::pin(async move {
             let mut req = CallToolRequestParams::new(name.clone());
@@ -547,18 +644,18 @@ fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
 /// Group summaries, descriptions, and per-route [`Exposure`] policies are read directly from
 /// the wrapped [`McpServer`]'s [`RouterManifest`]. Use this builder to customize the JS root
 /// namespace, fallback exposure, search/execution/render configs, or plug in custom backends.
-pub struct CodeModeBuilder {
-    inner: McpServer<()>,
+pub struct CodeModeBuilder<S = ()> {
+    inner: McpServer<S>,
     config: CodeModeConfigBuilder,
     custom_searcher: Option<Arc<dyn ToolSearcher>>,
     executor: Option<Arc<dyn CodeExecutor>>,
     renderer: Option<Arc<dyn OutputRenderer>>,
 }
 
-impl CodeModeBuilder {
+impl<S> CodeModeBuilder<S> {
     /// Creates a new [`CodeModeBuilder`] wrapping `server`.
     #[must_use]
-    pub fn new(server: McpServer<()>) -> Self {
+    pub fn new(server: McpServer<S>) -> Self {
         Self {
             inner: server,
             config: CodeModeConfig::builder(),
@@ -656,7 +753,7 @@ impl CodeModeBuilder {
         self
     }
 
-    /// Installs a custom execution backend instead of [`QuickJsExecutor`].
+    /// Installs a custom execution backend instead of the default QuickJS executor.
     #[must_use]
     pub fn executor(mut self, executor: Arc<dyn CodeExecutor>) -> Self {
         self.executor = Some(executor);
@@ -671,17 +768,50 @@ impl CodeModeBuilder {
     }
 
     /// Compiles the [`Catalog`] synchronously from [`McpServer::manifest`] and returns [`CodeMode`].
+    ///
+    /// Validation errors are recorded in [`Catalog::validation_errors`] rather than returned;
+    /// prefer [`Self::try_build`] to fail fast on structural catalog problems.
     #[must_use]
-    pub fn build(self) -> CodeMode {
+    pub fn build(self) -> CodeMode<S> {
         let config = Arc::new(self.config.build());
         let catalog =
             Arc::new(Catalog::from_manifest(self.inner.manifest(), &config, self.custom_searcher));
-        let executor: Arc<dyn CodeExecutor> =
-            self.executor.unwrap_or_else(|| Arc::new(QuickJsExecutor::new()));
+        let executor: Arc<dyn CodeExecutor> = self.executor.unwrap_or_else(|| {
+            #[cfg(feature = "quickjs")]
+            {
+                Arc::new(QuickJsExecutor::new())
+            }
+            #[cfg(not(feature = "quickjs"))]
+            {
+                Arc::new(UnavailableExecutor)
+            }
+        });
         let renderer: Arc<dyn OutputRenderer> =
             self.renderer.unwrap_or_else(|| Arc::new(AskamaRenderer));
 
-        CodeMode { inner: Arc::new(self.inner), config, catalog, executor, renderer }
+        let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
+            Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
+        });
+
+        CodeMode {
+            inner: Arc::new(self.inner),
+            config,
+            catalog,
+            executor,
+            renderer,
+            exec_semaphore,
+            cached_instructions_suffix: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Compiles the [`Catalog`] synchronously and validates it immediately.
+    ///
+    /// # Errors
+    /// Returns [`CodeModeError::Validation`] if the compiled catalog contains any structural errors.
+    pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
+        let code_mode = self.build();
+        code_mode.validate()?;
+        Ok(code_mode)
     }
 }
 
@@ -727,7 +857,10 @@ fn non_direct_tool_message(config: &CodeModeConfig, entry: &CatalogEntry) -> Str
     }
 }
 
-impl ServerHandler for CodeMode {
+impl<S> ServerHandler for CodeMode<S>
+where
+    S: MaybeSend + Sync + 'static,
+{
     fn get_info(&self) -> ServerConfig {
         self.apply_code_mode_info(self.inner.get_info())
     }
@@ -737,10 +870,7 @@ impl ServerHandler for CodeMode {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let mut tools = self.catalog.direct_tools.clone();
-        tools.push(self.catalog.search_meta_tool.clone());
-        tools.push(self.catalog.execute_meta_tool.clone());
-        Ok(ListToolsResult::with_all_items(tools))
+        Ok(ListToolsResult::with_all_items(self.catalog.listed_tools().to_vec()))
     }
 
     async fn call_tool(
@@ -776,13 +906,13 @@ impl ServerHandler for CodeMode {
         if name == self.config.meta_tools.execute_tool_name {
             return Some(self.catalog.execute_meta_tool.clone());
         }
-        self.catalog.direct_tools.iter().find(|t| t.name.as_ref() == name).cloned()
+        self.catalog.entries.get(name).filter(|e| e.exposure.direct).map(|e| e.tool.clone())
     }
 
     fn ping(
         &self,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<(), McpError>> + Send + '_ {
+    ) -> impl Future<Output = Result<(), McpError>> + MaybeSendFuture + '_ {
         self.inner.ping(context)
     }
 

@@ -16,17 +16,17 @@
 //!    in [`Catalog::validation_errors`].
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use rmcp::model::{Tool, ToolAnnotations};
+use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 
 use crate::RouterManifest;
 use crate::codemode::config::{CodeModeConfig, Exposure, normalize_group_key};
 use crate::codemode::error::ValidationError;
-use crate::codemode::runtime::ToolBinding;
+use crate::codemode::runtime::{ToolBinding, execution_policy_allows};
 use crate::codemode::schema::{
-    TsGenOptions, find_dangling_refs, format_annotation_badges, generate_dts,
-    is_valid_js_identifier, sanitize_identifier,
+    TsGenOptions, find_dangling_refs, format_annotation_badges, is_valid_js_identifier,
+    sanitize_identifier,
 };
 use crate::codemode::search::{Bm25fSearcher, IndexedTool, ToolSearcher};
 
@@ -88,6 +88,16 @@ pub struct Catalog {
     pub searcher: Arc<dyn ToolSearcher>,
     /// Validation errors found during compilation (empty when valid).
     pub validation_errors: Vec<ValidationError>,
+    /// Number of tools indexed for search (exposed to search and allowed by execution policy).
+    searchable_tools_count: usize,
+    /// Root namespace this catalog was compiled for.
+    root_namespace: String,
+    /// Precomputed sorted list of top-level searchable group names.
+    pub(crate) available_groups: Vec<String>,
+    /// Lazily cached full `.d.ts` output for `render_all_dts` when using `root_namespace`.
+    all_dts: OnceLock<String>,
+    /// Lazily cached `tools/list` payload (`direct_tools` + meta-tools).
+    listed_tools: OnceLock<Vec<Tool>>,
 }
 
 impl Catalog {
@@ -105,9 +115,32 @@ impl Catalog {
         custom_searcher: Option<Arc<dyn ToolSearcher>>,
     ) -> Self {
         let mut validation_errors = Vec::new();
-        if !is_valid_js_identifier(&config.namespace) {
+        if !is_valid_js_identifier(&config.namespace)
+            || crate::codemode::schema::sanitize::is_shadowed_global(&config.namespace)
+        {
             validation_errors.push(ValidationError::InvalidRootNamespace {
                 namespace: config.namespace.clone(),
+            });
+        }
+
+        let search_name = &config.meta_tools.search_tool_name;
+        let execute_name = &config.meta_tools.execute_tool_name;
+        if search_name.trim().is_empty() {
+            validation_errors.push(ValidationError::InvalidMetaToolName {
+                name: search_name.clone(),
+                reason: "search_tool_name must not be empty".to_string(),
+            });
+        }
+        if execute_name.trim().is_empty() {
+            validation_errors.push(ValidationError::InvalidMetaToolName {
+                name: execute_name.clone(),
+                reason: "execute_tool_name must not be empty".to_string(),
+            });
+        }
+        if !search_name.trim().is_empty() && search_name == execute_name {
+            validation_errors.push(ValidationError::InvalidMetaToolName {
+                name: search_name.clone(),
+                reason: "search_tool_name and execute_tool_name must be distinct".to_string(),
             });
         }
 
@@ -123,10 +156,10 @@ impl Catalog {
                 continue;
             }
             if let Some(summary) = group.effective_summary() {
-                group_summaries.insert(key.clone(), summary);
+                group_summaries.entry(key.clone()).or_insert(summary);
             }
             if let Some(desc) = &group.description {
-                group_descriptions.insert(key, desc.clone());
+                group_descriptions.entry(key).or_insert_with(|| desc.clone());
             }
         }
 
@@ -141,6 +174,14 @@ impl Catalog {
 
         for route in &manifest.routes {
             let tool = route.tool.clone();
+            if tool.name.as_ref() == search_name.as_str()
+                || tool.name.as_ref() == execute_name.as_str()
+            {
+                validation_errors.push(ValidationError::InvalidMetaToolName {
+                    name: tool.name.to_string(),
+                    reason: format!("collides with registered tool '{}'", tool.name),
+                });
+            }
             let exposure = route.resolved_exposure(config.default_exposure);
             if !exposure.is_valid() {
                 validation_errors.push(ValidationError::UnreachableSearchableTool {
@@ -210,7 +251,9 @@ impl Catalog {
                 });
             }
 
-            if exposure.search {
+            if exposure.search
+                && execution_policy_allows(tool.annotations.as_ref(), &config.execution)
+            {
                 if let Some(top_group) = group_segments.first() {
                     *top_level_groups.entry(top_group.clone()).or_insert(0) += 1;
                 }
@@ -252,6 +295,8 @@ impl Catalog {
         let search_meta_tool = build_search_meta_tool(config);
         let execute_meta_tool = build_execute_meta_tool(config, &code_mode_bindings);
 
+        let searchable_tools_count = indexed_tools.len();
+        let available_groups: Vec<String> = top_level_groups.keys().cloned().collect();
         let searcher: Arc<dyn ToolSearcher> = custom_searcher.unwrap_or_else(|| {
             Arc::new(Bm25fSearcher::build(indexed_tools, config.search.clone(), root_ident))
         });
@@ -267,21 +312,45 @@ impl Catalog {
             execute_meta_tool,
             searcher,
             validation_errors,
+            searchable_tools_count,
+            root_namespace: config.namespace.clone(),
+            available_groups,
+            all_dts: OnceLock::new(),
+            listed_tools: OnceLock::new(),
         }
     }
 
     /// Generates declarations for original MCP `mcp_names` present in this snapshot.
     #[must_use]
     pub fn render_dts_for(&self, mcp_names: &[String], config: &CodeModeConfig) -> String {
-        let tools: Vec<&Tool> =
-            mcp_names.iter().filter_map(|name| self.entries.get(name).map(|e| &e.tool)).collect();
+        let tools: Vec<(&Tool, &[String])> = mcp_names
+            .iter()
+            .filter_map(|name| {
+                self.entries.get(name).map(|e| (&e.tool, e.path_segments.get(1..).unwrap_or(&[])))
+            })
+            .collect();
         let opts = TsGenOptions { root_namespace: config.namespace.clone() };
-        generate_dts(&tools, &opts)
+        crate::codemode::schema::ts_gen::generate_dts_with_paths(&tools, &opts)
     }
 
     /// Generates declarations for every `code_mode = true` tool, sorted by original MCP name.
     #[must_use]
     pub fn render_all_dts(&self, config: &CodeModeConfig) -> String {
+        if config.namespace == self.root_namespace {
+            return self
+                .all_dts
+                .get_or_init(|| {
+                    let mut names: Vec<String> = self
+                        .entries
+                        .values()
+                        .filter(|e| e.exposure.code_mode)
+                        .map(|e| e.tool.name.to_string())
+                        .collect();
+                    names.sort();
+                    self.render_dts_for(&names, config)
+                })
+                .clone();
+        }
         let mut names: Vec<String> = self
             .entries
             .values()
@@ -292,13 +361,23 @@ impl Catalog {
         self.render_dts_for(&names, config)
     }
 
+    pub(crate) fn listed_tools(&self) -> &[Tool] {
+        self.listed_tools.get_or_init(|| {
+            let mut tools = Vec::with_capacity(self.direct_tools.len() + 2);
+            tools.extend(self.direct_tools.iter().cloned());
+            tools.push(self.search_meta_tool.clone());
+            tools.push(self.execute_meta_tool.clone());
+            tools
+        })
+    }
+
     /// Summarizes direct, searchable, and code-mode exposure in this snapshot.
     #[must_use]
     pub fn report(&self) -> ValidationReport {
         ValidationReport {
             total_tools: self.entries.len(),
             direct_tools: self.direct_tools.len(),
-            searchable_tools: self.entries.values().filter(|e| e.exposure.search).count(),
+            searchable_tools: self.searchable_tools_count,
             code_mode_tools: self.code_mode_bindings.len(),
             top_level_groups: self.top_level_groups.clone(),
         }
@@ -322,9 +401,15 @@ pub(crate) fn build_search_meta_tool(config: &CodeModeConfig) -> Tool {
     annotations.idempotent_hint = Some(true);
     annotations.open_world_hint = Some(false);
 
-    let schema = rmcp::handler::server::tool::schema_for_type::<
-        crate::codemode::search::SearchToolsParams,
-    >();
+    static SEARCH_PARAMS_SCHEMA: OnceLock<Arc<JsonObject>> = OnceLock::new();
+    let schema =
+        Arc::clone(
+            SEARCH_PARAMS_SCHEMA.get_or_init(|| {
+                rmcp::handler::server::tool::schema_for_type::<
+                    crate::codemode::search::SearchToolsParams,
+                >()
+            }),
+        );
 
     Tool::new(config.meta_tools.search_tool_name.clone(), description, schema).annotate(annotations)
 }
@@ -343,9 +428,14 @@ pub(crate) fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolB
             )
         });
 
+    let allowed_bindings: Vec<&ToolBinding> = bindings
+        .iter()
+        .filter(|b| execution_policy_allows(b.annotations.as_ref(), &config.execution))
+        .collect();
+
     let all_read_only = config.execution.read_only_only
-        || (!bindings.is_empty()
-            && bindings
+        || (!allowed_bindings.is_empty()
+            && allowed_bindings
                 .iter()
                 .all(|b| b.annotations.as_ref().and_then(|a| a.read_only_hint) == Some(true)));
 
@@ -353,13 +443,13 @@ pub(crate) fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolB
     // `read_only_hint == Some(true)` or `destructive_hint == Some(false)`.
     let any_destructive = !config.execution.deny_destructive
         && !all_read_only
-        && bindings.iter().any(|b| {
+        && allowed_bindings.iter().any(|b| {
             !b.annotations.as_ref().is_some_and(|a| {
                 a.read_only_hint == Some(true) || a.destructive_hint == Some(false)
             })
         });
 
-    let any_open_world = bindings
+    let any_open_world = allowed_bindings
         .iter()
         .any(|b| b.annotations.as_ref().and_then(|a| a.open_world_hint) != Some(false));
 
@@ -370,9 +460,11 @@ pub(crate) fn build_execute_meta_tool(config: &CodeModeConfig, bindings: &[ToolB
     annotations.idempotent_hint = Some(false);
     annotations.open_world_hint = Some(any_open_world);
 
-    let schema = rmcp::handler::server::tool::schema_for_type::<
-        crate::codemode::runtime::ExecuteCodeParams,
-    >();
+    static EXECUTE_PARAMS_SCHEMA: OnceLock<Arc<JsonObject>> = OnceLock::new();
+    let schema = Arc::clone(EXECUTE_PARAMS_SCHEMA.get_or_init(|| {
+        rmcp::handler::server::tool::schema_for_type::<crate::codemode::runtime::ExecuteCodeParams>(
+        )
+    }));
 
     Tool::new(config.meta_tools.execute_tool_name.clone(), description, schema)
         .annotate(annotations)
