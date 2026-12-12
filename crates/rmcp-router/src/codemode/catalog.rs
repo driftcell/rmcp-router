@@ -90,12 +90,8 @@ pub struct Catalog {
     pub validation_errors: Vec<ValidationError>,
     /// Number of tools indexed for search (exposed to search and allowed by execution policy).
     searchable_tools_count: usize,
-    /// Root namespace this catalog was compiled for.
-    root_namespace: String,
     /// Precomputed sorted list of top-level searchable group names.
     pub(crate) available_groups: Vec<String>,
-    /// Lazily cached full `.d.ts` output for `render_all_dts` when using `root_namespace`.
-    all_dts: OnceLock<String>,
     /// Lazily cached `tools/list` payload (`direct_tools` + meta-tools).
     listed_tools: OnceLock<Vec<Tool>>,
 }
@@ -313,9 +309,7 @@ impl Catalog {
             searcher,
             validation_errors,
             searchable_tools_count,
-            root_namespace: config.namespace.clone(),
             available_groups,
-            all_dts: OnceLock::new(),
             listed_tools: OnceLock::new(),
         }
     }
@@ -336,21 +330,6 @@ impl Catalog {
     /// Generates declarations for every `code_mode = true` tool, sorted by original MCP name.
     #[must_use]
     pub fn render_all_dts(&self, config: &CodeModeConfig) -> String {
-        if config.namespace == self.root_namespace {
-            return self
-                .all_dts
-                .get_or_init(|| {
-                    let mut names: Vec<String> = self
-                        .entries
-                        .values()
-                        .filter(|e| e.exposure.code_mode)
-                        .map(|e| e.tool.name.to_string())
-                        .collect();
-                    names.sort();
-                    self.render_dts_for(&names, config)
-                })
-                .clone();
-        }
         let mut names: Vec<String> = self
             .entries
             .values()

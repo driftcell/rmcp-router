@@ -167,8 +167,7 @@ impl fmt::Display for RouterManifest {
 }
 
 fn is_abbreviation_dot(before_dot: &str) -> bool {
-    let lower = before_dot.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
+    let bytes = before_dot.as_bytes();
     // Dotted abbreviations like `e.g.`, `i.e.`, `u.s.` (ends with `.<single ascii letter>`).
     if bytes.len() >= 2
         && bytes[bytes.len() - 1].is_ascii_alphabetic()
@@ -177,8 +176,10 @@ fn is_abbreviation_dot(before_dot: &str) -> bool {
         return true;
     }
     for abbr in ["etc", "vs", "eg", "ie", "mr", "mrs", "ms", "dr", "prof", "sr", "jr"] {
-        if let Some(prefix) = lower.strip_suffix(abbr)
-            && prefix.chars().last().is_none_or(|c| !c.is_ascii_alphanumeric())
+        if let Some(start) = before_dot.len().checked_sub(abbr.len())
+            && let Some(suffix) = before_dot.get(start..)
+            && suffix.eq_ignore_ascii_case(abbr)
+            && before_dot[..start].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric())
         {
             return true;
         }

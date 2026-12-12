@@ -1122,8 +1122,8 @@ use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
 #[cfg(feature = "codemode")]
 use rmcp_router::codemode::{
-    CodeExecutor, CodeMode, CodeModeConfig, ExecutionConfig, ExecutionErrorKind, MetaToolsConfig,
-    QuickJsExecutor, ToolBinding, ToolInvokeError, ToolInvoker, ValidationError,
+    Catalog, CodeExecutor, CodeMode, CodeModeConfig, ExecutionConfig, ExecutionErrorKind,
+    MetaToolsConfig, QuickJsExecutor, ToolBinding, ToolInvokeError, ToolInvoker, ValidationError,
     runtime::preprocess::preprocess_code,
     schema::{TsGenOptions, find_dangling_refs, generate_dts},
 };
@@ -1545,6 +1545,114 @@ fn ts_gen_cross_tool_defs_self_root_and_json_pointer_escape() {
         dts.contains("flag: boolean;"),
         "escaped JSON pointer `$defs/a/b~c` should resolve:\n{dts}"
     );
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_handles_aliases_shared_dags_and_reference_siblings() {
+    let alias_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/A" } },
+        "$defs": {
+            "A": { "$ref": "#/$defs/B" },
+            "B": { "type": "string" }
+        }
+    }))
+    .unwrap();
+    let alias_tool = Tool::new("ns.alias", "Alias", Arc::new(alias_schema));
+    let alias_dts = generate_dts(&[&alias_tool], &TsGenOptions::default());
+    assert!(alias_dts.contains("export type B = string;"), "missing B alias:\n{alias_dts}");
+    assert!(alias_dts.contains("export type A = B;"), "alias should reference B:\n{alias_dts}");
+    assert!(!alias_dts.contains("export type A = A;"), "self alias generated:\n{alias_dts}");
+
+    let sibling_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "$defs": {
+            "Leaf": { "type": "string" },
+            "A": {
+                "type": "object",
+                "properties": { "v": { "$ref": "#/$defs/Leaf", "nullable": true } },
+                "required": ["v"]
+            },
+            "B": {
+                "type": "object",
+                "properties": { "v": { "$ref": "#/$defs/Leaf" } },
+                "required": ["v"]
+            }
+        }
+    }))
+    .unwrap();
+    let sibling_tool = Tool::new("ns.siblings", "Siblings", Arc::new(sibling_schema));
+    let sibling_dts = generate_dts(&[&sibling_tool], &TsGenOptions::default());
+    assert!(sibling_dts.contains("export interface A"), "missing nullable A:\n{sibling_dts}");
+    assert!(sibling_dts.contains("export interface B"), "B incorrectly reused A:\n{sibling_dts}");
+    assert!(sibling_dts.contains("v: Leaf | null;"), "lost reference nullability:\n{sibling_dts}");
+    assert!(
+        sibling_dts.contains("v: Leaf;"),
+        "incorrectly transferred nullability:\n{sibling_dts}"
+    );
+
+    let nested_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "oneOf": [{
+            "type": "object",
+            "properties": { "x": { "type": ["string", "null", "number"] } }
+        }],
+        "nullable": true
+    }))
+    .unwrap();
+    let nested_tool = Tool::new("ns.nested", "Nested", Arc::new(nested_schema));
+    let nested_dts = generate_dts(&[&nested_tool], &TsGenOptions::default());
+    assert!(
+        nested_dts.contains("export type NestedInput = { x?: string | null | number } | null;"),
+        "nested null suppressed outer nullability:\n{nested_dts}"
+    );
+
+    let recursive_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "node": { "$ref": "#/$defs/Node" } },
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": { "next": { "$ref": "#/$defs/Node", "nullable": true } }
+            }
+        }
+    }))
+    .unwrap();
+    let recursive_tool = Tool::new("ns.recursive", "Recursive", Arc::new(recursive_schema));
+    let recursive_dts = generate_dts(&[&recursive_tool], &TsGenOptions::default());
+    assert!(
+        recursive_dts.contains("next?: Node | null;"),
+        "recursive object definition regressed:\n{recursive_dts}"
+    );
+
+    let mut definitions = serde_json::Map::new();
+    definitions.insert("D0".to_string(), json!({ "type": "string" }));
+    for depth in 1..=24 {
+        definitions.insert(
+            format!("D{depth}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": { "$ref": format!("#/$defs/D{}", depth - 1) },
+                    "right": { "$ref": format!("#/$defs/D{}", depth - 1) }
+                }
+            }),
+        );
+    }
+    let dag_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/D24" } },
+        "$defs": Value::Object(definitions)
+    }))
+    .unwrap();
+    let dag_tool = Tool::new("ns.dag", "DAG", Arc::new(dag_schema));
+    let dag_dts = generate_dts(&[&dag_tool], &TsGenOptions::default());
+    assert!(dag_dts.contains("export interface D24"), "missing shared DAG root:\n{dag_dts}");
+    assert!(dag_dts.contains("export type D0 = string;"), "missing shared DAG leaf:\n{dag_dts}");
 }
 
 #[cfg(feature = "codemode")]
@@ -2044,6 +2152,34 @@ async fn quickjs_unawaited_tool_call_does_not_stall_until_deadline() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
+#[cfg(all(feature = "codemode", feature = "local"))]
+#[tokio::test]
+async fn quickjs_local_invocation_panic_returns_structured_internal_error() {
+    struct PanicInvoker;
+
+    impl ToolInvoker for PanicInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _mcp_tool_name: &'a str,
+            _arguments: Option<Map<String, Value>>,
+        ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+            Box::pin(async move { panic!("local invoker panic") })
+        }
+    }
+
+    let out = QuickJsExecutor::new()
+        .execute(
+            "return await tools.math.add({ a: 20, b: 22 });",
+            &[add_binding()],
+            Arc::new(PanicInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.ok);
+    assert_eq!(out.error.expect("panic error").kind, ExecutionErrorKind::Internal);
+}
+
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn codemode_max_concurrent_executions_bounds_concurrency() {
@@ -2111,11 +2247,21 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
             })
         };
 
-        // Wait for execution #1 to hold the sole permit.
-        entered.notified().await;
+        let mut call1 = call1;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call1 => {
+                    let result = result.expect("join 1 before gate");
+                    panic!("call 1 finished before entering the gate: {result:?}");
+                }
+                () = entered.notified() => {}
+            }
+        })
+        .await
+        .expect("call 1 did not enter the gate before the deadline");
 
         // Launch execution #2; it must wait for #1 rather than running concurrently.
-        let call2 = {
+        let mut call2 = {
             let client = Arc::clone(&client);
             spawn_task(async move {
                 client
@@ -2137,7 +2283,17 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
 
         // Release #1, then wait for #2 to enter and release #2.
         release.notify_one();
-        entered.notified().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call2 => {
+                    let result = result.expect("join 2 before gate");
+                    panic!("call 2 finished before entering the gate: {result:?}");
+                }
+                () = entered.notified() => {}
+            }
+        })
+        .await
+        .expect("call 2 did not enter the gate before the deadline");
         assert_eq!(peak.load(Ordering::SeqCst), 1, "peak concurrency must remain 1");
         release.notify_one();
 
@@ -2279,6 +2435,50 @@ async fn quickjs_malformed_tool_args_do_not_consume_tool_call_quota() {
 
 #[cfg(feature = "codemode")]
 #[tokio::test]
+async fn quickjs_preprocesses_interpolation_edges_and_enforces_budget() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+    let out = executor
+        .execute(
+            r#"
+            const s = `${/'/.test(String.fromCharCode(39))}`;
+            const n: number = 1;
+            const x: number = 2;
+            const a = 1, b = 2, c = 0;
+            function f(value) { return value; }
+            return {
+                regex: s,
+                n,
+                nonNull: `${x!}`,
+                comparison: `${a < b > (c)}`,
+                generic: `${f<number>(c)}`,
+            };
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(out.ok, "interpolation preprocessing failed: {:?}", out.error);
+    assert_eq!(
+        out.result,
+        json!({ "regex": "true", "n": 1, "nonNull": "2", "comparison": "true", "generic": "0" })
+    );
+
+    let mut deeply_nested = "return 1;".to_string();
+    for _ in 0..40 {
+        deeply_nested = format!("return `outer ${{{deeply_nested}}}`;");
+    }
+    let limited = executor
+        .execute(&deeply_nested, &[], Arc::new(AddInvoker), &cfg, CancellationToken::new())
+        .await;
+    assert!(!limited.ok);
+    assert_eq!(limited.error.expect("budget error").kind, ExecutionErrorKind::StepLimit);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
 async fn codemode_rejects_shadowed_global_root_namespace_and_classifies_oom() {
     for bad_ns in ["console", "Promise", "globalThis", "JSON"] {
         let cfg = CodeModeConfig::builder().namespace(bad_ns).build();
@@ -2363,7 +2563,7 @@ async fn codemode_search_and_browse_group_normalization_collapse_and_limit_clamp
         let client = ().serve(client_io).await.expect("client");
 
         // 1. BM25F group normalization accepts trailing `/`, `.**`, and case-insensitive root prefix.
-        for group in ["github/", "github.**", "TOOLS.github"] {
+        for group in ["github/", "github.**", "TOOLS.github", "tools."] {
             let res = client
                 .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
                     serde_json::from_value(json!({ "group": group, "query": "pull" })).unwrap(),
@@ -2412,7 +2612,6 @@ async fn codemode_search_and_browse_group_normalization_collapse_and_limit_clamp
 }
 
 #[test]
-#[allow(clippy::needless_lifetimes, clippy::multiple_bound_locations)]
 fn macro_doc_concat_has_no_extra_indentation_and_lifetime_bounded_generic_compiles() {
     /// Summary line.
     #[doc = concat!("Details: ", "v2")]
@@ -2428,39 +2627,57 @@ fn macro_doc_concat_has_no_extra_indentation_and_lifetime_bounded_generic_compil
         fn tag(&self) -> &str;
     }
 
+    trait LifetimeMarker<'a> {
+        fn lifetime_tag(&self) -> &str;
+    }
+
     struct Svc;
     impl Marker for Svc {
         fn tag(&self) -> &str {
             "svc"
         }
     }
+    impl<'a> LifetimeMarker<'a> for Svc {
+        fn lifetime_tag(&self) -> &str {
+            "lifetime svc"
+        }
+    }
 
     #[tool_fn]
-    async fn lifetime_generic<'a, S: Marker>(state: &'a S) -> String
+    #[expect(clippy::needless_lifetimes, reason = "exercise borrowed-state generic lifetimes")]
+    async fn lifetime_generic<'a, S: Marker + 'static>(state: &'a S) -> String {
+        state.tag().to_string()
+    }
+
+    #[tool_fn]
+    async fn early_bound_spec<'a, S: Marker + 'static>(state: &'a S) -> String
     where
-        S: 'static,
+        (): 'a,
     {
         state.tag().to_string()
     }
 
-    // Early-bound lifetime in generic bound & where-clause must also compile cleanly
-    // in the generated `_tool_attr` / `_tool_spec` helpers without undeclared `'a`.
     #[tool_fn]
-    async fn early_bound_spec<'a, S: Marker + 'a>(state: &'a S) -> String
-    where
-        S: 'a + 'static,
-    {
-        state.tag().to_string()
+    async fn inline_lifetime_bound<'a, S: LifetimeMarker<'a> + Send + Sync + 'static>(
+        state: &'a S,
+    ) -> String {
+        state.lifetime_tag().to_string()
     }
 
     let spec_early = early_bound_spec_tool_spec::<Svc>();
     assert_eq!(spec_early.tool.name.as_ref(), "early_bound_spec");
-    drop(early_bound_spec(&Svc));
+    let spec_inline = inline_lifetime_bound_tool_spec::<Svc>();
+    assert_eq!(spec_inline.tool.name.as_ref(), "inline_lifetime_bound");
 
-    let router: McpRouter<()> =
-        McpRouter::<Svc>::new().tool(tool!(lifetime_generic::<Svc>)).with_state(Svc);
-    assert_eq!(router.manifest().routes.len(), 1);
-    assert_eq!(router.manifest().routes[0].tool.name.as_ref(), "lifetime_generic");
+    let router: McpRouter<()> = McpRouter::<Svc>::new()
+        .tool(tool!(lifetime_generic::<Svc>))
+        .tool(tool!(early_bound_spec::<Svc>))
+        .tool(tool!(inline_lifetime_bound::<Svc>))
+        .with_state(Svc);
+    assert_eq!(router.manifest().routes.len(), 3);
+    assert_eq!(router.manifest().routes[0].tool.name.as_ref(), "early_bound_spec");
+    assert_eq!(router.manifest().routes[1].tool.name.as_ref(), "inline_lifetime_bound");
+    assert_eq!(router.manifest().routes[2].tool.name.as_ref(), "lifetime_generic");
 }
 
 #[cfg(feature = "codemode")]
@@ -2694,6 +2911,67 @@ fn oncelock_caches_tool_fn_and_meta_tool_schemas_by_arc_identity() {
             ),
             "execute_code meta-tool schema should share one OnceLock Arc across CodeMode instances"
         );
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn catalog_render_all_dts_reflects_public_entry_mutations() {
+    let router = McpRouter::<()>::new()
+        .route("alpha", (bare_tool("alpha", "Unique alpha declaration"), ok_handler))
+        .route("beta", (bare_tool("beta", "Unique beta declaration"), ok_handler));
+    let config = CodeModeConfig::default();
+    let mut catalog = Catalog::from_manifest(&router.manifest(), &config, None);
+
+    let initial = catalog.render_all_dts(&config);
+    assert!(initial.contains("Unique alpha declaration"));
+    assert!(initial.contains("Unique beta declaration"));
+
+    catalog.entries.remove("alpha");
+    let updated = catalog.render_all_dts(&config);
+    assert!(!updated.contains("Unique alpha declaration"));
+    assert!(updated.contains("Unique beta declaration"));
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn codemode_fallible_builders_reject_excess_concurrency() {
+    let config = CodeModeConfig::builder()
+        .execution(
+            ExecutionConfig::builder()
+                .max_concurrent_executions(tokio::sync::Semaphore::MAX_PERMITS + 1)
+                .build(),
+        )
+        .build();
+
+    let router_error = McpRouter::<()>::new()
+        .try_into_codemode_with(|builder| builder.config(config.clone()))
+        .err()
+        .expect("router conversion must reject an invalid concurrency limit");
+    match router_error {
+        RouterError::CodeModeValidation { errors } => assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, ValidationError::InvalidConcurrencyLimit { .. })),
+            "unexpected validation errors: {errors:?}"
+        ),
+        other => panic!("unexpected router error: {other}"),
+    }
+
+    let server = McpRouter::<()>::new().into_server();
+    let builder_error = CodeMode::builder(server)
+        .config(config)
+        .try_build()
+        .err()
+        .expect("builder must reject an invalid concurrency limit");
+    match builder_error {
+        rmcp_router::codemode::CodeModeError::Validation(errors) => assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, ValidationError::InvalidConcurrencyLimit { .. })),
+            "unexpected validation errors: {errors:?}"
+        ),
+        other => panic!("unexpected builder error: {other}"),
     }
 }
 

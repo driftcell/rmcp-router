@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::Hasher as _;
 
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::Value;
@@ -144,8 +145,8 @@ struct InterfaceField {
 struct NamespaceScope {
     /// Hoisted type declarations in deterministic insertion order.
     types: Vec<HoistedType>,
-    /// Map from canonical JSON string -> allocated TS type name (structural deduplication).
-    canonical_to_name: HashMap<String, String>,
+    /// Map from structural fingerprint -> allocated TS type name (structural deduplication).
+    canonical_to_name: HashMap<u64, String>,
     /// Set of already-allocated type names in this namespace (for collision disambiguation).
     used_names: HashSet<String>,
 }
@@ -429,6 +430,11 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
 
     // type: string | [string, ...]
     if let Some(ty_val) = obj.get("type") {
+        let has_null_type = match ty_val {
+            Value::String(ty) => ty == "null",
+            Value::Array(types) => types.iter().any(|ty| ty.as_str() == Some("null")),
+            _ => false,
+        };
         let base = match ty_val {
             Value::String(s) => primitive_or_compound_type(s, schema, ctx),
             Value::Array(arr) => {
@@ -445,11 +451,7 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
             }
             _ => "unknown".to_string(),
         };
-        return if nullable && !base.split(" | ").any(|p| p == "null") {
-            format!("{base} | null")
-        } else {
-            base
-        };
+        return apply_nullable(base, nullable && !has_null_type);
     }
 
     // Implicit object if properties or additionalProperties present without explicit "type"
@@ -462,11 +464,7 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
 }
 
 fn apply_nullable(base: String, nullable: bool) -> String {
-    if nullable && !base.split(" | ").any(|p| p == "null") {
-        format!("{base} | null")
-    } else {
-        base
-    }
+    if nullable { format!("{base} | null") } else { base }
 }
 
 fn primitive_or_compound_type(ty: &str, schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
@@ -550,13 +548,15 @@ fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
     };
 
     let mut visiting = vec![def_key.clone()];
-    let canonical = resolved_canonical_json(
+    let canonical = resolved_canonical_fingerprint(
         &def_schema,
         ctx.defs,
         ctx.root_type_name.as_deref(),
         &mut visiting,
     );
-    if let Some(existing_name) = ctx.scope.canonical_to_name.get(&canonical) {
+    if let Some(existing_name) = ctx.scope.canonical_to_name.get(&canonical)
+        && !ctx.in_progress.values().any(|name| name == existing_name)
+    {
         return existing_name.clone();
     }
 
@@ -793,66 +793,121 @@ fn json_literal_to_ts(val: &Value) -> String {
     }
 }
 
-/// Produces a deterministic canonical JSON string with local `$ref` targets recursively
-/// expanded (with cycle protection) so structurally distinct `$defs` across different tools
-/// that happen to share inner `$ref` names are never falsely deduplicated.
-fn resolved_canonical_json(
+/// Produces a bounded structural fingerprint with local `$ref` targets expanded. Shared acyclic
+/// definitions are hashed once, while cycle markers retain their traversal-relative depth.
+fn resolved_canonical_fingerprint(
     val: &Value,
     defs: &BTreeMap<String, Value>,
     root_type_name: Option<&str>,
     visiting: &mut Vec<String>,
-) -> String {
+) -> u64 {
+    let mut memo = HashMap::new();
+    fingerprint_value(val, defs, root_type_name, visiting, &mut memo).hash
+}
+
+#[derive(Clone, Copy)]
+struct StructuralFingerprint {
+    hash: u64,
+    acyclic: bool,
+}
+
+fn write_fingerprint_str(hasher: &mut std::collections::hash_map::DefaultHasher, value: &str) {
+    hasher.write_usize(value.len());
+    hasher.write(value.as_bytes());
+}
+
+fn fingerprint_value(
+    val: &Value,
+    defs: &BTreeMap<String, Value>,
+    root_type_name: Option<&str>,
+    visiting: &mut Vec<String>,
+    memo: &mut HashMap<String, StructuralFingerprint>,
+) -> StructuralFingerprint {
+    use std::collections::hash_map::DefaultHasher;
+
+    if let Value::Object(map) = val
+        && let Some(Value::String(ref_str)) = map.get("$ref")
+    {
+        let referenced = if ref_str == "#" {
+            let mut hasher = DefaultHasher::new();
+            write_fingerprint_str(&mut hasher, "root");
+            write_fingerprint_str(&mut hasher, root_type_name.unwrap_or(""));
+            Some(StructuralFingerprint { hash: hasher.finish(), acyclic: true })
+        } else if let Some(def_key) = extract_local_def_key(ref_str) {
+            if let Some(position) = visiting.iter().rposition(|key| key == &def_key) {
+                let mut hasher = DefaultHasher::new();
+                write_fingerprint_str(&mut hasher, "cycle");
+                hasher.write_usize(visiting.len() - position);
+                Some(StructuralFingerprint { hash: hasher.finish(), acyclic: false })
+            } else if let Some(target) = defs.get(&def_key) {
+                let fingerprint = if let Some(cached) = memo.get(&def_key) {
+                    *cached
+                } else {
+                    visiting.push(def_key.clone());
+                    let fingerprint =
+                        fingerprint_value(target, defs, root_type_name, visiting, memo);
+                    visiting.pop();
+                    // Cycle depth depends on the active traversal, so only acyclic graphs are reusable.
+                    if fingerprint.acyclic {
+                        memo.insert(def_key, fingerprint);
+                    }
+                    fingerprint
+                };
+                Some(fingerprint)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(referenced) = referenced {
+            if map.len() == 1 {
+                return referenced;
+            }
+            let mut hasher = DefaultHasher::new();
+            write_fingerprint_str(&mut hasher, "reference-siblings");
+            hasher.write_u64(referenced.hash);
+            let mut acyclic = referenced.acyclic;
+            let mut keys: Vec<&String> = map.keys().filter(|key| *key != "$ref").collect();
+            keys.sort();
+            for key in keys {
+                write_fingerprint_str(&mut hasher, key);
+                let child = fingerprint_value(&map[key], defs, root_type_name, visiting, memo);
+                hasher.write_u64(child.hash);
+                acyclic &= child.acyclic;
+            }
+            return StructuralFingerprint { hash: hasher.finish(), acyclic };
+        }
+    }
+
+    let mut hasher = DefaultHasher::new();
+    let mut acyclic = true;
     match val {
         Value::Object(map) => {
-            if let Some(Value::String(ref_str)) = map.get("$ref") {
-                if ref_str == "#" {
-                    return format!(
-                        "{{\"$root\":{}}}",
-                        serde_json::to_string(root_type_name.unwrap_or("")).unwrap_or_default()
-                    );
-                }
-                if let Some(def_key) = extract_local_def_key(ref_str) {
-                    if let Some(pos) = visiting.iter().rposition(|k| k == &def_key) {
-                        let depth = visiting.len() - pos;
-                        return format!("{{\"$cycle\":{depth}}}");
-                    }
-                    if let Some(target) = defs.get(&def_key) {
-                        visiting.push(def_key);
-                        let expanded =
-                            resolved_canonical_json(target, defs, root_type_name, visiting);
-                        visiting.pop();
-                        return expanded;
-                    }
-                }
-            }
+            write_fingerprint_str(&mut hasher, "object");
             let mut keys: Vec<&String> = map.keys().collect();
             keys.sort();
-            let mut buf = String::from("{");
-            for (idx, k) in keys.into_iter().enumerate() {
-                if idx > 0 {
-                    buf.push(',');
-                }
-                let _ = write!(
-                    buf,
-                    "{}:{}",
-                    serde_json::to_string(k).unwrap_or_default(),
-                    resolved_canonical_json(&map[k], defs, root_type_name, visiting)
-                );
+            for key in keys {
+                write_fingerprint_str(&mut hasher, key);
+                let child = fingerprint_value(&map[key], defs, root_type_name, visiting, memo);
+                hasher.write_u64(child.hash);
+                acyclic &= child.acyclic;
             }
-            buf.push('}');
-            buf
         }
-        Value::Array(arr) => {
-            let mut buf = String::from("[");
-            for (idx, item) in arr.iter().enumerate() {
-                if idx > 0 {
-                    buf.push(',');
-                }
-                buf.push_str(&resolved_canonical_json(item, defs, root_type_name, visiting));
+        Value::Array(items) => {
+            write_fingerprint_str(&mut hasher, "array");
+            hasher.write_usize(items.len());
+            for item in items {
+                let child = fingerprint_value(item, defs, root_type_name, visiting, memo);
+                hasher.write_u64(child.hash);
+                acyclic &= child.acyclic;
             }
-            buf.push(']');
-            buf
         }
-        other => other.to_string(),
+        other => {
+            write_fingerprint_str(&mut hasher, "value");
+            write_fingerprint_str(&mut hasher, &other.to_string());
+        }
     }
+    StructuralFingerprint { hash: hasher.finish(), acyclic }
 }

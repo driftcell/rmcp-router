@@ -31,15 +31,15 @@ use crate::codemode::config::{
     CodeModeConfig, CodeModeConfigBuilder, ExecutionConfig, Exposure, MetaToolsConfig,
     RenderConfig, SearchConfig, SearchFormat,
 };
-use crate::codemode::error::{CodeModeError, ExecutionErrorKind};
+use crate::codemode::error::{CodeModeError, ExecutionErrorKind, ValidationError};
 use crate::codemode::render::{
     AskamaRenderer, BrowseToolsView, ConciseToolView, OutputRenderer, SearchConciseView,
     SearchDetailedView,
 };
-#[cfg(feature = "quickjs")]
-use crate::codemode::runtime::QuickJsExecutor;
 #[cfg(not(feature = "quickjs"))]
 use crate::codemode::runtime::UnavailableExecutor;
+#[cfg(feature = "quickjs")]
+use crate::codemode::runtime::quickjs::ConcurrencyLimitedQuickJs;
 use crate::codemode::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvoker};
 use crate::codemode::search::{
     SearchHit, SearchOutcome, SearchQuery, SearchToolsParams, ToolSearcher,
@@ -776,10 +776,14 @@ impl<S> CodeModeBuilder<S> {
         let config = Arc::new(self.config.build());
         let catalog =
             Arc::new(Catalog::from_manifest(self.inner.manifest(), &config, self.custom_searcher));
+        let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
+            Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
+        });
+        let executor_owns_permits = self.executor.is_none() && cfg!(feature = "quickjs");
         let executor: Arc<dyn CodeExecutor> = self.executor.unwrap_or_else(|| {
             #[cfg(feature = "quickjs")]
             {
-                Arc::new(QuickJsExecutor::new())
+                Arc::new(ConcurrencyLimitedQuickJs::with_semaphore(exec_semaphore.clone()))
             }
             #[cfg(not(feature = "quickjs"))]
             {
@@ -789,17 +793,13 @@ impl<S> CodeModeBuilder<S> {
         let renderer: Arc<dyn OutputRenderer> =
             self.renderer.unwrap_or_else(|| Arc::new(AskamaRenderer));
 
-        let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
-            Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
-        });
-
         CodeMode {
             inner: Arc::new(self.inner),
             config,
             catalog,
             executor,
             renderer,
-            exec_semaphore,
+            exec_semaphore: if executor_owns_permits { None } else { exec_semaphore },
             cached_instructions_suffix: Arc::new(OnceLock::new()),
         }
     }
@@ -809,6 +809,16 @@ impl<S> CodeModeBuilder<S> {
     /// # Errors
     /// Returns [`CodeModeError::Validation`] if the compiled catalog contains any structural errors.
     pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
+        let config = self.config.clone().build();
+        let limit = config.execution.max_concurrent_executions;
+        if limit > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(CodeModeError::Validation(vec![
+                ValidationError::InvalidConcurrencyLimit {
+                    limit,
+                    maximum: tokio::sync::Semaphore::MAX_PERMITS,
+                },
+            ]));
+        }
         let code_mode = self.build();
         code_mode.validate()?;
         Ok(code_mode)

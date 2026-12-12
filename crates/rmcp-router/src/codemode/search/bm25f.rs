@@ -140,7 +140,7 @@ impl Bm25fSearcher {
             return Vec::new();
         }
         let root_dot = format!("{}.", self.root_namespace);
-        let without_root = if trimmed.len() > root_dot.len()
+        let without_root = if trimmed.len() >= root_dot.len()
             && trimmed.is_char_boundary(root_dot.len())
             && trimmed[..root_dot.len()].eq_ignore_ascii_case(&root_dot)
         {

@@ -60,6 +60,15 @@ pub enum RouterError {
         /// Structural validation errors detected in the compiled catalog.
         errors: Vec<crate::codemode::ValidationError>,
     },
+
+    /// Code Mode construction failed for a reason outside catalog validation.
+    #[cfg(feature = "codemode-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
+    #[error("failed to build Code Mode: {message}")]
+    CodeModeBuild {
+        /// Human-readable construction failure.
+        message: String,
+    },
 }
 
 #[cfg(feature = "codemode-core")]

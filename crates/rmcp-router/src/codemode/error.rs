@@ -138,6 +138,15 @@ pub enum ValidationError {
         /// Human-readable reason explaining the conflict.
         reason: String,
     },
+
+    /// The configured execution concurrency exceeds the underlying semaphore's capacity.
+    #[error("invalid max_concurrent_executions {limit}: exceeds the maximum of {maximum} permits")]
+    InvalidConcurrencyLimit {
+        /// Requested maximum number of concurrent executions.
+        limit: usize,
+        /// Largest supported concurrency limit.
+        maximum: usize,
+    },
 }
 
 /// Stable, machine-readable category for an execution failure.

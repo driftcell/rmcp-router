@@ -60,7 +60,7 @@ where
         .and_then(|group| {
             if group.eq_ignore_ascii_case(&root) {
                 Some("")
-            } else if group.len() > root_dot.len()
+            } else if group.len() >= root_dot.len()
                 && group.is_char_boundary(root_dot.len())
                 && group[..root_dot.len()].eq_ignore_ascii_case(&root_dot)
             {
@@ -421,6 +421,9 @@ mod tests {
         let root = level(browse(entries.iter(), None, None, &empty, &empty, &config));
         assert_eq!(root.prefix, None);
         assert_eq!(root.total_tools, 7);
+        let explicit_root =
+            level(browse(entries.iter(), Some("tools."), None, &empty, &empty, &config));
+        assert_eq!(explicit_root.total_tools, 7);
         let github = root.subgroups.iter().find(|group| group.path == "github").unwrap();
         assert_eq!(github.count, 6);
         assert_eq!(github.children_preview, ["pr", "project", "repo"]);

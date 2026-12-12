@@ -326,26 +326,18 @@ fn build_handler_wrapper(
 
     if is_async && let Some(state_ref) = borrowed_state_ref {
         let state_ty = &*state_ref.elem;
-        let state_param = if let Some(lt) = &state_ref.lifetime {
-            quote! { __rmcp_state: &#lt #state_ty }
-        } else {
-            quote! { __rmcp_state: &#state_ty }
-        };
-        let fut_lt = if let Some(lt) = &state_ref.lifetime {
-            quote! { #lt }
-        } else {
-            quote! { '_ }
-        };
         let rest_idents: Vec<syn::Ident> =
             (1..typed_inputs.len()).map(|idx| format_ident!("__rmcp_arg_{idx}")).collect();
         let rest_tys: Vec<&Type> = typed_inputs[1..].iter().map(|pt| &*pt.ty).collect();
+        let handler_generics = late_bound_handler_generics(&fn_item.sig.generics);
+        let (handler_impl_generics, _, handler_where_clause) = handler_generics.split_for_impl();
 
         return Ok(quote! {
             #[doc(hidden)]
-            #vis fn #handler_fn_ident #impl_generics (
-                #state_param,
+            #vis fn #handler_fn_ident #handler_impl_generics (
+                __rmcp_state: &#state_ty,
                 #(#rest_idents: #rest_tys,)*
-            ) -> ::rmcp_router::BoxFuture<#fut_lt, #ret_ty> #where_clause {
+            ) -> ::rmcp_router::BoxFuture<'_, #ret_ty> #handler_where_clause {
                 ::std::boxed::Box::pin(#fn_ident(__rmcp_state, #(#rest_idents,)*))
             }
         });
@@ -428,7 +420,10 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
                             syn::TypeParamBound::Lifetime(lt) => {
                                 !stripped_lifetimes.contains(&lt.ident.to_string())
                             }
-                            _ => true,
+                            other => {
+                                let s = other.to_token_stream().to_string();
+                                !stripped_lifetimes.iter().any(|lt| s.contains(&format!("'{lt}")))
+                            }
                         })
                         .collect();
                 }
@@ -477,6 +472,120 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
         }
         if !new_wc.predicates.is_empty() {
             out.where_clause = Some(new_wc);
+        }
+    }
+    out
+}
+
+fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
+    let lifetime_params: Vec<syn::LifetimeParam> = generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Lifetime(param) => Some(param.clone()),
+            _ => None,
+        })
+        .collect();
+    if lifetime_params.is_empty() {
+        return generics.clone();
+    }
+    let stripped_lifetimes: std::collections::HashSet<String> =
+        lifetime_params.iter().map(|param| param.lifetime.ident.to_string()).collect();
+
+    fn higher_ranked_lifetimes(params: &[syn::LifetimeParam]) -> syn::BoundLifetimes {
+        syn::BoundLifetimes {
+            for_token: Default::default(),
+            lt_token: Default::default(),
+            lifetimes: params.iter().cloned().map(syn::GenericParam::Lifetime).collect(),
+            gt_token: Default::default(),
+        }
+    }
+
+    fn mentions_lifetime(
+        tokens: &dyn ToTokens,
+        lifetimes: &std::collections::HashSet<String>,
+    ) -> bool {
+        let text = tokens.to_token_stream().to_string();
+        lifetimes.iter().any(|lifetime| text.contains(&format!("'{lifetime}")))
+    }
+
+    fn late_bound_param_bound(
+        bound: syn::TypeParamBound,
+        lifetime_params: &[syn::LifetimeParam],
+        stripped_lifetimes: &std::collections::HashSet<String>,
+    ) -> Option<syn::TypeParamBound> {
+        match bound {
+            syn::TypeParamBound::Lifetime(lifetime)
+                if stripped_lifetimes.contains(&lifetime.ident.to_string()) =>
+            {
+                None
+            }
+            syn::TypeParamBound::Trait(mut trait_bound)
+                if mentions_lifetime(&trait_bound, stripped_lifetimes) =>
+            {
+                if trait_bound.lifetimes.is_none() {
+                    trait_bound.lifetimes = Some(higher_ranked_lifetimes(lifetime_params));
+                }
+                Some(syn::TypeParamBound::Trait(trait_bound))
+            }
+            other => Some(other),
+        }
+    }
+
+    let mut out = syn::Generics::default();
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Type(param) => {
+                let mut cloned = param.clone();
+                cloned.bounds = cloned
+                    .bounds
+                    .into_iter()
+                    .filter_map(|bound| {
+                        late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                    })
+                    .collect();
+                out.params.push(syn::GenericParam::Type(cloned));
+            }
+            syn::GenericParam::Const(param) => {
+                out.params.push(syn::GenericParam::Const(param.clone()));
+            }
+        }
+    }
+
+    if let Some(where_clause) = &generics.where_clause {
+        let mut rewritten = syn::WhereClause {
+            where_token: where_clause.where_token,
+            predicates: Punctuated::new(),
+        };
+        for predicate in &where_clause.predicates {
+            match predicate {
+                syn::WherePredicate::Lifetime(_) => {}
+                syn::WherePredicate::Type(predicate) => {
+                    let mut cloned = predicate.clone();
+                    if mentions_lifetime(&cloned.bounded_ty, &stripped_lifetimes) {
+                        if cloned.lifetimes.is_none() {
+                            cloned.lifetimes = Some(higher_ranked_lifetimes(&lifetime_params));
+                        }
+                        rewritten.predicates.push(syn::WherePredicate::Type(cloned));
+                        continue;
+                    }
+                    cloned.bounds = cloned
+                        .bounds
+                        .into_iter()
+                        .filter_map(|bound| {
+                            late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                        })
+                        .collect();
+                    if !cloned.bounds.is_empty() {
+                        rewritten.predicates.push(syn::WherePredicate::Type(cloned));
+                    }
+                }
+                other => rewritten.predicates.push(other.clone()),
+            }
+        }
+        if !rewritten.predicates.is_empty() {
+            out.where_clause = Some(rewritten);
         }
     }
     out

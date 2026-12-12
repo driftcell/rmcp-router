@@ -74,13 +74,12 @@ where
         self.config.inject_instructions = false;
 
         let server = self.try_into_server_with_state(state)?;
-        let code_mode =
-            configure(CodeMode::builder(server).inject_instructions(router_inject)).build();
-        if !code_mode.catalog().validation_errors.is_empty() {
-            return Err(RouterError::CodeModeValidation {
-                errors: code_mode.catalog().validation_errors.clone(),
-            });
-        }
+        let code_mode = configure(CodeMode::builder(server).inject_instructions(router_inject))
+            .try_build()
+            .map_err(|error| match error {
+                CodeModeError::Validation(errors) => RouterError::CodeModeValidation { errors },
+                other => RouterError::CodeModeBuild { message: other.to_string() },
+            })?;
         Ok(code_mode)
     }
 }

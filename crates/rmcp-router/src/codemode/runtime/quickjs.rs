@@ -51,7 +51,7 @@ use crate::codemode::error::ExecutionErrorKind;
 #[cfg(feature = "local")]
 use crate::codemode::runtime::ToolInvokeError;
 use crate::codemode::runtime::console::ConsoleCollector;
-use crate::codemode::runtime::preprocess::preprocess_code;
+use crate::codemode::runtime::preprocess::try_preprocess_code;
 use crate::codemode::runtime::{
     CodeExecutor, ConsoleLevel, ExecuteError, ExecuteOutput, ToolBinding, ToolInvoker,
     explicitly_non_destructive, read_only_allowed,
@@ -78,22 +78,40 @@ struct ToolBridge {
 }
 
 #[cfg(feature = "local")]
+struct LocalInvocation {
+    future: Pin<Box<dyn Future<Output = Result<Value, ToolInvokeError>>>>,
+    reply: tokio::sync::oneshot::Sender<Result<Value, ToolInvokeError>>,
+}
+
+#[cfg(feature = "local")]
 async fn drive_local_invocations(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<LocalInvokeReq>,
     invoker: Arc<dyn ToolInvoker>,
+    cancel: CancellationToken,
+    deadline: Instant,
 ) {
-    let mut in_flight: Vec<Pin<Box<dyn Future<Output = ()>>>> = Vec::new();
+    let mut in_flight: Vec<LocalInvocation> = Vec::new();
     let mut rx_closed = false;
     std::future::poll_fn(|cx| {
-        if !rx_closed {
+        let stopped = cancel.is_cancelled() || Instant::now() >= deadline;
+        if !rx_closed && !stopped {
             loop {
                 match rx.poll_recv(cx) {
                     std::task::Poll::Ready(Some(req)) => {
+                        if req.reply.is_closed()
+                            || cancel.is_cancelled()
+                            || Instant::now() >= deadline
+                        {
+                            continue;
+                        }
                         let invoker = Arc::clone(&invoker);
-                        in_flight.push(Box::pin(async move {
-                            let res = invoker.invoke(&req.mcp_name, req.arguments).await;
-                            let _ = req.reply.send(res);
-                        }));
+                        let LocalInvokeReq { mcp_name, arguments, reply } = req;
+                        in_flight.push(LocalInvocation {
+                            future: Box::pin(
+                                async move { invoker.invoke(&mcp_name, arguments).await },
+                            ),
+                            reply,
+                        });
                     }
                     std::task::Poll::Ready(None) => {
                         rx_closed = true;
@@ -106,10 +124,30 @@ async fn drive_local_invocations(
 
         let mut i = 0;
         while i < in_flight.len() {
-            if in_flight[i].as_mut().poll(cx).is_ready() {
+            if stopped
+                || cancel.is_cancelled()
+                || Instant::now() >= deadline
+                || in_flight[i].reply.poll_closed(cx).is_ready()
+            {
                 drop(in_flight.swap_remove(i));
-            } else {
-                i += 1;
+                continue;
+            }
+            let poll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                in_flight[i].future.as_mut().poll(cx)
+            }));
+            match poll {
+                Ok(std::task::Poll::Ready(result)) => {
+                    let invocation = in_flight.swap_remove(i);
+                    let _ = invocation.reply.send(result);
+                }
+                Ok(std::task::Poll::Pending) => i += 1,
+                Err(_) => {
+                    let invocation = in_flight.swap_remove(i);
+                    let _ = invocation.reply.send(Err(ToolInvokeError {
+                        kind: ExecutionErrorKind::Internal,
+                        message: "tool invocation panicked while being polled".to_string(),
+                    }));
+                }
             }
         }
 
@@ -135,8 +173,9 @@ const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
 ///
 /// This type is available with `quickjs` and is installed automatically by
 /// [`CodeModeBuilder::build`](crate::codemode::CodeModeBuilder::build) when no custom executor is supplied.
-/// It is a stateless unit struct:
-/// each call to [`CodeExecutor::execute`] creates a fresh runtime and blocking task.
+/// It is a stateless unit struct: each call to [`CodeExecutor::execute`] creates a fresh runtime
+/// and blocking task. [`CodeModeBuilder`](crate::codemode::CodeModeBuilder) installs the shared
+/// concurrency limiter internally.
 ///
 /// # Tool policies and errors
 ///
@@ -181,6 +220,245 @@ impl QuickJsExecutor {
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct ConcurrencyLimitedQuickJs {
+    exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+}
+
+impl ConcurrencyLimitedQuickJs {
+    pub(crate) fn with_semaphore(semaphore: Option<Arc<tokio::sync::Semaphore>>) -> Self {
+        Self { exec_semaphore: semaphore }
+    }
+}
+
+fn execute_quickjs<'a>(
+    code: &'a str,
+    bindings: &'a [ToolBinding],
+    invoker: Arc<dyn ToolInvoker>,
+    config: &'a ExecutionConfig,
+    cancel: CancellationToken,
+    exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+) -> crate::BoxFuture<'a, ExecuteOutput> {
+    let processed_code = try_preprocess_code(code, config.strip_typescript);
+    let bindings = bindings.to_vec();
+    let config = config.clone();
+
+    Box::pin(async move {
+        let processed_code = match processed_code {
+            Ok(code) => code,
+            Err(message) => {
+                return ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(ExecuteError {
+                        kind: ExecutionErrorKind::StepLimit,
+                        message,
+                        stack: None,
+                    }),
+                    logs: Vec::new(),
+                    logs_truncated: false,
+                    duration_ms: 0,
+                    tool_calls: 0,
+                };
+            }
+        };
+        if cancel.is_cancelled() {
+            return ExecuteOutput {
+                ok: false,
+                result: Value::Null,
+                error: Some(ExecuteError {
+                    kind: ExecutionErrorKind::Cancelled,
+                    message: "execution cancelled before start".to_string(),
+                    stack: None,
+                }),
+                logs: Vec::new(),
+                logs_truncated: false,
+                duration_ms: 0,
+                tool_calls: 0,
+            };
+        }
+
+        let worker_permit = if let Some(semaphore) = exec_semaphore {
+            let acquired = tokio::select! {
+                result = semaphore.acquire_owned() => result.ok(),
+                () = cancel.cancelled() => None,
+            };
+            let Some(permit) = acquired else {
+                return ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled while waiting for concurrency slot"
+                            .to_string(),
+                        stack: None,
+                    }),
+                    logs: Vec::new(),
+                    logs_truncated: false,
+                    duration_ms: 0,
+                    tool_calls: 0,
+                };
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        let deadline = started + config.timeout;
+
+        #[cfg(not(feature = "local"))]
+        let bridge = ToolBridge { invoker, outer_handle: Handle::current() };
+        #[cfg(feature = "local")]
+        let (bridge, local_rx) = {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (ToolBridge { tx }, rx)
+        };
+
+        let console = ConsoleCollector::new(config.max_console_entries, config.max_console_bytes);
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>> = Arc::new(Mutex::new(None));
+        let tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        // Child token cancelled on either external cancellation OR outer timeout, so any
+        // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
+        // leaking `spawn_blocking` threads.
+        let run_cancel = cancel.child_token();
+        // Guarantee cancellation propagates to the blocking QuickJS thread and in-flight tool
+        // calls even if the caller drops this future without cancelling `cancel`.
+        let _run_cancel_guard = run_cancel.clone().drop_guard();
+
+        let console_clone = console.clone();
+        let tool_calls_clone = Arc::clone(&tool_calls);
+        let interrupt_clone = Arc::clone(&interrupt_reason);
+        let tool_errors_clone = Arc::clone(&tool_errors);
+        let config_clone = config.clone();
+        let run_cancel_clone = run_cancel.clone();
+
+        let blocking_fut = tokio::task::spawn_blocking(move || {
+            let _worker_permit = worker_permit;
+            let local_rt = match tokio::runtime::Builder::new_current_thread().enable_time().build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    return Err(ExecuteError {
+                        kind: ExecutionErrorKind::Internal,
+                        message: format!("failed to create local runtime: {e}"),
+                        stack: None,
+                    });
+                }
+            };
+
+            local_rt.block_on(run_in_quickjs(
+                processed_code,
+                bindings,
+                bridge,
+                config_clone,
+                deadline,
+                run_cancel_clone,
+                console_clone,
+                tool_calls_clone,
+                interrupt_clone,
+                tool_errors_clone,
+            ))
+        });
+
+        // Race blocking execution against wall-clock timeout and caller cancellation.
+        // Under `local`, concurrently drive `!Send` tool invocations on the caller's task.
+        #[cfg(not(feature = "local"))]
+        let outcome = tokio::select! {
+            res = tokio::time::timeout(config.timeout, blocking_fut) => {
+                match res {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(join_err)) => Err(ExecuteError {
+                        kind: ExecutionErrorKind::Internal,
+                        message: format!("sandbox task panicked or was cancelled: {join_err}"),
+                        stack: None,
+                    }),
+                    Err(_) => {
+                        run_cancel.cancel();
+                        Err(ExecuteError {
+                            kind: ExecutionErrorKind::Timeout,
+                            message: format!(
+                                "execution timed out after {}ms",
+                                config.timeout.as_millis()
+                            ),
+                            stack: None,
+                        })
+                    }
+                }
+            }
+            () = cancel.cancelled() => {
+                run_cancel.cancel();
+                Err(ExecuteError {
+                    kind: ExecutionErrorKind::Cancelled,
+                    message: "execution cancelled by client".to_string(),
+                    stack: None,
+                })
+            }
+        };
+
+        #[cfg(feature = "local")]
+        let outcome = tokio::select! {
+            () = drive_local_invocations(local_rx, invoker, run_cancel.clone(), deadline) => unreachable!("driver stays pending"),
+            res = tokio::time::timeout(config.timeout, blocking_fut) => {
+                match res {
+                    Ok(Ok(inner)) => inner,
+                    Ok(Err(join_err)) => Err(ExecuteError {
+                        kind: ExecutionErrorKind::Internal,
+                        message: format!("sandbox task panicked or was cancelled: {join_err}"),
+                        stack: None,
+                    }),
+                    Err(_) => {
+                        run_cancel.cancel();
+                        Err(ExecuteError {
+                            kind: ExecutionErrorKind::Timeout,
+                            message: format!(
+                                "execution timed out after {}ms",
+                                config.timeout.as_millis()
+                            ),
+                            stack: None,
+                        })
+                    }
+                }
+            }
+            () = cancel.cancelled() => {
+                run_cancel.cancel();
+                Err(ExecuteError {
+                    kind: ExecutionErrorKind::Cancelled,
+                    message: "execution cancelled by client".to_string(),
+                    stack: None,
+                })
+            }
+        };
+
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (logs, logs_truncated) = console.snapshot();
+        let calls_count = tool_calls.load(Ordering::Relaxed);
+
+        match outcome {
+            Ok(result) => ExecuteOutput {
+                ok: true,
+                result,
+                error: None,
+                logs,
+                logs_truncated,
+                duration_ms,
+                tool_calls: calls_count,
+            },
+            Err(error) => ExecuteOutput {
+                ok: false,
+                result: Value::Null,
+                error: Some(error),
+                logs,
+                logs_truncated,
+                duration_ms,
+                tool_calls: calls_count,
+            },
+        }
+    })
+}
+
 impl CodeExecutor for QuickJsExecutor {
     fn execute<'a>(
         &'a self,
@@ -190,182 +468,20 @@ impl CodeExecutor for QuickJsExecutor {
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput> {
-        let processed_code = preprocess_code(code, config.strip_typescript);
-        let bindings = bindings.to_vec();
-        let config = config.clone();
+        execute_quickjs(code, bindings, invoker, config, cancel, None)
+    }
+}
 
-        Box::pin(async move {
-            let started = Instant::now();
-            let deadline = started + config.timeout;
-
-            if cancel.is_cancelled() {
-                return ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError {
-                        kind: ExecutionErrorKind::Cancelled,
-                        message: "execution cancelled before start".to_string(),
-                        stack: None,
-                    }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 0,
-                };
-            }
-
-            #[cfg(not(feature = "local"))]
-            let bridge = ToolBridge { invoker, outer_handle: Handle::current() };
-            #[cfg(feature = "local")]
-            let (bridge, local_rx) = {
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                (ToolBridge { tx }, rx)
-            };
-
-            let console =
-                ConsoleCollector::new(config.max_console_entries, config.max_console_bytes);
-            let tool_calls = Arc::new(AtomicUsize::new(0));
-            let interrupt_reason: Arc<Mutex<Option<ExecutionErrorKind>>> =
-                Arc::new(Mutex::new(None));
-            let tool_errors: Arc<Mutex<HashMap<u64, ExecutionErrorKind>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-
-            // Child token cancelled on either external cancellation OR outer timeout, so any
-            // in-flight inner tool call and the QuickJS interrupt handler abort promptly without
-            // leaking `spawn_blocking` threads.
-            let run_cancel = cancel.child_token();
-            // Guarantee cancellation propagates to the blocking QuickJS thread and in-flight tool
-            // calls even if the caller drops this future without cancelling `cancel`.
-            let _run_cancel_guard = run_cancel.clone().drop_guard();
-
-            let console_clone = console.clone();
-            let tool_calls_clone = Arc::clone(&tool_calls);
-            let interrupt_clone = Arc::clone(&interrupt_reason);
-            let tool_errors_clone = Arc::clone(&tool_errors);
-            let config_clone = config.clone();
-            let run_cancel_clone = run_cancel.clone();
-
-            let blocking_fut = tokio::task::spawn_blocking(move || {
-                let local_rt =
-                    match tokio::runtime::Builder::new_current_thread().enable_time().build() {
-                        Ok(rt) => rt,
-                        Err(e) => {
-                            return Err(ExecuteError {
-                                kind: ExecutionErrorKind::Internal,
-                                message: format!("failed to create local runtime: {e}"),
-                                stack: None,
-                            });
-                        }
-                    };
-
-                local_rt.block_on(run_in_quickjs(
-                    processed_code,
-                    bindings,
-                    bridge,
-                    config_clone,
-                    deadline,
-                    run_cancel_clone,
-                    console_clone,
-                    tool_calls_clone,
-                    interrupt_clone,
-                    tool_errors_clone,
-                ))
-            });
-
-            // Race blocking execution against wall-clock timeout and caller cancellation.
-            // Under `local`, concurrently drive `!Send` tool invocations on the caller's task.
-            #[cfg(not(feature = "local"))]
-            let outcome = tokio::select! {
-                res = tokio::time::timeout(config.timeout, blocking_fut) => {
-                    match res {
-                        Ok(Ok(inner)) => inner,
-                        Ok(Err(join_err)) => Err(ExecuteError {
-                            kind: ExecutionErrorKind::Internal,
-                            message: format!("sandbox task panicked or was cancelled: {join_err}"),
-                            stack: None,
-                        }),
-                        Err(_) => {
-                            run_cancel.cancel();
-                            Err(ExecuteError {
-                                kind: ExecutionErrorKind::Timeout,
-                                message: format!(
-                                    "execution timed out after {}ms",
-                                    config.timeout.as_millis()
-                                ),
-                                stack: None,
-                            })
-                        }
-                    }
-                }
-                () = cancel.cancelled() => {
-                    run_cancel.cancel();
-                    Err(ExecuteError {
-                        kind: ExecutionErrorKind::Cancelled,
-                        message: "execution cancelled by client".to_string(),
-                        stack: None,
-                    })
-                }
-            };
-
-            #[cfg(feature = "local")]
-            let outcome = tokio::select! {
-                () = drive_local_invocations(local_rx, invoker) => unreachable!("driver stays pending"),
-                res = tokio::time::timeout(config.timeout, blocking_fut) => {
-                    match res {
-                        Ok(Ok(inner)) => inner,
-                        Ok(Err(join_err)) => Err(ExecuteError {
-                            kind: ExecutionErrorKind::Internal,
-                            message: format!("sandbox task panicked or was cancelled: {join_err}"),
-                            stack: None,
-                        }),
-                        Err(_) => {
-                            run_cancel.cancel();
-                            Err(ExecuteError {
-                                kind: ExecutionErrorKind::Timeout,
-                                message: format!(
-                                    "execution timed out after {}ms",
-                                    config.timeout.as_millis()
-                                ),
-                                stack: None,
-                            })
-                        }
-                    }
-                }
-                () = cancel.cancelled() => {
-                    run_cancel.cancel();
-                    Err(ExecuteError {
-                        kind: ExecutionErrorKind::Cancelled,
-                        message: "execution cancelled by client".to_string(),
-                        stack: None,
-                    })
-                }
-            };
-
-            let duration_ms = started.elapsed().as_millis() as u64;
-            let (logs, logs_truncated) = console.snapshot();
-            let calls_count = tool_calls.load(Ordering::Relaxed);
-
-            match outcome {
-                Ok(result) => ExecuteOutput {
-                    ok: true,
-                    result,
-                    error: None,
-                    logs,
-                    logs_truncated,
-                    duration_ms,
-                    tool_calls: calls_count,
-                },
-                Err(error) => ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(error),
-                    logs,
-                    logs_truncated,
-                    duration_ms,
-                    tool_calls: calls_count,
-                },
-            }
-        })
+impl CodeExecutor for ConcurrencyLimitedQuickJs {
+    fn execute<'a>(
+        &'a self,
+        code: &'a str,
+        bindings: &'a [ToolBinding],
+        invoker: Arc<dyn ToolInvoker>,
+        config: &'a ExecutionConfig,
+        cancel: CancellationToken,
+    ) -> crate::BoxFuture<'a, ExecuteOutput> {
+        execute_quickjs(code, bindings, invoker, config, cancel, self.exec_semaphore.clone())
     }
 }
 
