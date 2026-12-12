@@ -15,6 +15,22 @@ use rmcp::{
 
 use crate::RouterManifest;
 
+pub(crate) struct ScopedFallback<S> {
+    pub(crate) prefix: String,
+    pub(crate) prefix_with_sep: String,
+    pub(crate) handler: Arc<DynCallToolHandler<S>>,
+}
+
+impl<S> Clone for ScopedFallback<S> {
+    fn clone(&self) -> Self {
+        Self {
+            prefix: self.prefix.clone(),
+            prefix_with_sep: self.prefix_with_sep.clone(),
+            handler: Arc::clone(&self.handler),
+        }
+    }
+}
+
 /// A ready-to-serve [`ServerHandler`] produced by [`crate::McpRouter::into_server`].
 ///
 /// Cloning `McpServer` is O(1) via internal [`Arc`] handles, making it cheap for
@@ -26,7 +42,8 @@ pub struct McpServer<S = ()> {
     pub(crate) base_instructions: Option<String>,
     pub(crate) inject_instructions: bool,
     pub(crate) manifest: Arc<RouterManifest>,
-    pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
+    pub(crate) scoped_fallbacks: Arc<[ScopedFallback<S>]>,
+    pub(crate) root_fallback: Option<Arc<DynCallToolHandler<S>>>,
     pub(crate) l0_instructions_injected: bool,
 }
 
@@ -39,7 +56,8 @@ impl<S> Clone for McpServer<S> {
             base_instructions: self.base_instructions.clone(),
             inject_instructions: self.inject_instructions,
             manifest: Arc::clone(&self.manifest),
-            fallback: self.fallback.as_ref().map(Arc::clone),
+            scoped_fallbacks: Arc::clone(&self.scoped_fallbacks),
+            root_fallback: self.root_fallback.as_ref().map(Arc::clone),
             l0_instructions_injected: self.l0_instructions_injected,
         }
     }
@@ -92,6 +110,15 @@ impl<S> McpServer<S> {
     ) -> Result<crate::codemode::CodeMode<S>, crate::codemode::CodeModeError> {
         self.codemode().try_build()
     }
+
+    fn resolve_fallback(&self, tool_name: &str) -> Option<&Arc<DynCallToolHandler<S>>> {
+        for scoped in self.scoped_fallbacks.iter() {
+            if tool_name == scoped.prefix || tool_name.starts_with(&scoped.prefix_with_sep) {
+                return Some(&scoped.handler);
+            }
+        }
+        self.root_fallback.as_ref()
+    }
 }
 
 impl<S> ServerHandler for McpServer<S>
@@ -107,7 +134,7 @@ where
         let tool_name = request.name.clone();
         let ctx = ToolCallContext::new(self.state.as_ref(), request, context);
         let route_registered = self.router.get(ctx.name()).is_some();
-        if !route_registered && let Some(fallback) = &self.fallback {
+        if !route_registered && let Some(fallback) = self.resolve_fallback(ctx.name()) {
             #[cfg(feature = "tracing")]
             tracing::debug!(target: "rmcp_router::server", tool = "<unregistered>", fallback = true, route_registered, "dispatching tool to fallback");
             return (fallback)(ctx).await;

@@ -35,7 +35,7 @@ use std::sync::Arc;
 use rmcp::handler::server::tool::ToolName;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, ToolAnnotations};
-use rmcp_router::{McpRouter, middleware, tool, tool_fn, tools};
+use rmcp_router::{McpRouter, Next, middleware, tool, tool_fn, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -82,6 +82,14 @@ async fn not_found(ToolName(name): ToolName) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(format!("TOOL_NOT_AVAILABLE: {name}"))])
 }
 
+async fn audit<S>(
+    ctx: rmcp::handler::server::tool::ToolCallContext<'_, S>,
+    next: Next<S>,
+) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+    let _tool = ctx.name.clone();
+    next.run(ctx).await
+}
+
 fn build_router(gh: GithubState) -> McpRouter<()> {
     let prs = McpRouter::new()
         .summary("Pull request workflows")
@@ -94,16 +102,13 @@ fn build_router(gh: GithubState) -> McpRouter<()> {
         .tool(tool!(ping))
         .nest("github.prs", prs)
         .fallback(not_found)
-        .layer(middleware::from_fn(|ctx, next| async move {
-            let _tool = ctx.name.clone();
-            next.run(ctx).await
-        }))
+        .layer(middleware::from_fn(audit))
 }
 ```
 
 > **Tip**: If you write a non-macro handler that requires owned state, store `Arc<MyState>` on the router and extract `State<Arc<MyState>>` so extraction only bumps a reference count.
 >
-> For handlers returning `CallToolResult` directly, use `#[tool_fn(output = MyOutput)]` to generate `output_schema` without repeating `schema_for_output::<MyOutput>()`. `search_keywords` enters only the Code Mode BM25F index (and auto-registers Chinese domain phrases under `codemode-zh`) without appearing in MCP wire `Tool::description` or `Tool::_meta`.
+> For handlers returning `CallToolResult` directly, use `#[tool_fn(output = MyOutput)]` to generate `output_schema` without repeating `schema_for_output::<MyOutput>()`. `search_keywords` enters only the Code Mode BM25F index (and auto-registers Chinese domain phrases under `search-zh` / `codemode-zh`) without appearing in MCP wire `Tool::description` or `Tool::_meta`.
 
 ### Introspecting the Router
 
@@ -126,10 +131,11 @@ let server = router.into_server();
 #[cfg(feature = "codemode")]
 let codemode_server = router.try_into_codemode()?;
 
-// Or chain `.codemode()` on any `McpServer<S>` for custom config or stateful `CodeMode<S>`:
+// Or chain `.codemode()` on any `McpServer<S>` for custom config or stateful `CodeMode<S>`
+// (both `try_into_server*` and `try_build` unify cleanly into `CodeModeError` via `?`):
 #[cfg(feature = "codemode")]
 let custom_codemode = router
-    .into_server()
+    .try_into_server()?
     .codemode()
     .try_build()?;
 ```

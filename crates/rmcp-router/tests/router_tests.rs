@@ -471,7 +471,9 @@ async fn builtin_codemode_end_to_end_browse_search_and_execute() {
             .try_into_codemode();
         assert!(matches!(
             bad.err(),
-            Some(RouterError::IncompatibleSeparatorForCodeMode { found: "_" })
+            Some(rmcp_router::codemode::CodeModeError::Router(
+                RouterError::IncompatibleSeparatorForCodeMode { found: "_" }
+            ))
         ));
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -673,10 +675,10 @@ async fn typed_middleware_from_fn_with_state_and_borrowed() {
 
         let trace = Arc::new(Mutex::new(Vec::<String>::new()));
 
-        async fn named_audit(
+        async fn named_audit<S>(
             log: Arc<Mutex<Vec<String>>>,
-            ctx: ToolCallContext<'static, ()>,
-            next: Next<()>,
+            ctx: ToolCallContext<'_, S>,
+            next: Next<S>,
         ) -> Result<CallToolResponse, rmcp::ErrorData> {
             let name = ctx.name.to_string();
             log.lock().unwrap().push(format!("named:before:{name}"));
@@ -685,31 +687,42 @@ async fn typed_middleware_from_fn_with_state_and_borrowed() {
             res
         }
 
-        let trace_borrowed = Arc::clone(&trace);
+        async fn borrowed_tag_audit(
+            log: Arc<Mutex<Vec<String>>>,
+            ctx: ToolCallContext<'_, BorrowedCfg>,
+            next: Next<BorrowedCfg>,
+        ) -> Result<CallToolResponse, rmcp::ErrorData> {
+            log.lock().unwrap().push(format!("borrowed:{}", ctx.service.tag));
+            next.run(ctx).await
+        }
+
+        async fn passthrough_borrowed(
+            ctx: ToolCallContext<'_, BorrowedCfg>,
+            next: Next<BorrowedCfg>,
+        ) -> Result<CallToolResponse, rmcp::ErrorData> {
+            assert_eq!(ctx.service.tag, "alpha");
+            next.run(ctx).await
+        }
+
+        async fn outer_audit<S>(
+            log: Arc<Mutex<Vec<String>>>,
+            ctx: ToolCallContext<'_, S>,
+            next: Next<S>,
+        ) -> Result<CallToolResponse, rmcp::ErrorData> {
+            log.lock().unwrap().push(format!("outer:{}", ctx.name));
+            next.run(ctx).await
+        }
+
         let inner = McpRouter::new()
             .route("tag", tool!(read_tag))
-            .layer(middleware::from_fn_borrowed(
-                move |ctx: ToolCallContext<'_, BorrowedCfg>, next| {
-                    let log = Arc::clone(&trace_borrowed);
-                    Box::pin(async move {
-                        log.lock().unwrap().push(format!("borrowed:{}", ctx.service.tag));
-                        next.run(ctx).await
-                    })
-                },
-            ))
+            .layer(middleware::from_fn(passthrough_borrowed))
+            .layer(middleware::from_fn_with_state(Arc::clone(&trace), borrowed_tag_audit))
             .with_state(BorrowedCfg { tag: "alpha".into() });
 
-        let trace_outer = Arc::clone(&trace);
         let server = McpRouter::new()
             .nest("mw", inner)
             .layer(middleware::from_fn_with_state(Arc::clone(&trace), named_audit))
-            .layer(middleware::from_fn(move |ctx, next| {
-                let log = Arc::clone(&trace_outer);
-                async move {
-                    log.lock().unwrap().push(format!("outer:{}", ctx.name));
-                    next.run(ctx).await
-                }
-            }))
+            .layer(middleware::from_fn_with_state(Arc::clone(&trace), outer_audit))
             .into_server();
 
         let (server_io, client_io) = tokio::io::duplex(4096);
@@ -754,19 +767,21 @@ async fn fallback_hook_handles_unregistered_tools_and_integrates_with_layer() {
             )])
         }
 
+        async fn count_audit<S>(
+            counter: Arc<AtomicUsize>,
+            ctx: rmcp::handler::server::tool::ToolCallContext<'_, S>,
+            next: rmcp_router::Next<S>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            counter.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx).await
+        }
+
         let audited = Arc::new(AtomicUsize::new(0));
-        let audited_clone = Arc::clone(&audited);
 
         let server = McpRouter::new()
             .route("health.ping", tool!(ping))
             .fallback(structured_not_found)
-            .layer(middleware::from_fn(move |ctx, next| {
-                let counter = Arc::clone(&audited_clone);
-                async move {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                    next.run(ctx).await
-                }
-            }))
+            .layer(middleware::from_fn_with_state(Arc::clone(&audited), count_audit))
             .into_server();
 
         let (server_io, client_io) = tokio::io::duplex(4096);
@@ -1787,7 +1802,7 @@ fn codemode_validates_meta_tool_name_collisions_and_empty_names() {
         .expect("expected validation error");
 
     match err {
-        RouterError::CodeModeValidation { errors: errs } => {
+        rmcp_router::codemode::CodeModeError::Validation(errs) => {
             assert!(
                 errs.iter().any(|e| matches!(
                     e,
@@ -3275,4 +3290,253 @@ async fn stateful_codemode_and_try_build_validation() {
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn nested_fallback_longest_prefix_and_conflict_handling() {
+    run_compat(async {
+        use rmcp::{
+            ServiceExt,
+            handler::server::tool::ToolName,
+            model::{CallToolRequestParams, CallToolResult, ContentBlock},
+        };
+        use rmcp_router::{ConflictPolicy, middleware};
+
+        #[derive(Clone)]
+        struct ChildState {
+            label: &'static str,
+        }
+
+        async fn root_fb(ToolName(name): ToolName) -> CallToolResult {
+            CallToolResult::success(vec![ContentBlock::text(format!("root:{name}"))])
+        }
+
+        async fn child_fb(
+            rmcp_router::State(state): rmcp_router::State<ChildState>,
+            ToolName(name): ToolName,
+        ) -> CallToolResult {
+            CallToolResult::success(vec![ContentBlock::text(format!(
+                "child({}):{name}",
+                state.label
+            ))])
+        }
+
+        async fn deep_fb(ToolName(name): ToolName) -> CallToolResult {
+            CallToolResult::success(vec![ContentBlock::text(format!("deep:{name}"))])
+        }
+
+        async fn count_hits<S>(
+            hits: Arc<AtomicUsize>,
+            ctx: rmcp::handler::server::tool::ToolCallContext<'_, S>,
+            next: rmcp_router::Next<S>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            hits.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx).await
+        }
+
+        // Duplicate fallback on nest under ConflictPolicy::Fail returns DuplicateFallback.
+        let dup_a = McpRouter::<()>::new().fallback(deep_fb);
+        let dup_b = McpRouter::<()>::new().fallback(deep_fb);
+        let dup_err = McpRouter::<()>::new()
+            .nest("dup", dup_a)
+            .try_nest("dup", dup_b)
+            .err()
+            .expect("duplicate nested fallback should fail");
+        assert!(
+            matches!(dup_err, RouterError::DuplicateFallback { ref prefix } if prefix == "dup")
+        );
+
+        // Merging root fallbacks keeps the receiving handler under either conflict policy.
+        let merged =
+            McpRouter::<()>::new().fallback(root_fb).try_merge(McpRouter::new().fallback(deep_fb));
+        let overwritten = McpRouter::<()>::new()
+            .conflict_policy(ConflictPolicy::Overwrite)
+            .fallback(root_fb)
+            .try_merge(McpRouter::new().fallback(deep_fb));
+        assert!(overwritten.is_ok());
+
+        let child_hits = Arc::new(AtomicUsize::new(0));
+        let parent_hits = Arc::new(AtomicUsize::new(0));
+        let deep = McpRouter::<()>::new().fallback(deep_fb);
+        let child = McpRouter::<ChildState>::new()
+            .fallback(child_fb)
+            .layer(middleware::from_fn_with_state(Arc::clone(&child_hits), count_hits))
+            .with_state(ChildState { label: "v1" })
+            .nest("v2", deep);
+
+        let server = merged
+            .expect("root fallback merge should succeed")
+            .route("health.ping", tool!(ping))
+            .nest("child", child)
+            .layer(middleware::from_fn_with_state(Arc::clone(&parent_hits), count_hits))
+            .into_server();
+
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        // 1. Deepest namespace prefix wins (`child.v2.*` -> `deep_fb`, NOT `child_fb`).
+        let r_deep = client
+            .call_tool(CallToolRequestParams::new("child.v2.missing"))
+            .await
+            .expect("deep fallback");
+        assert!(format!("{r_deep:?}").contains("deep:child.v2.missing"));
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Parent namespace fallback matches `child.*` and triggers child's scoped middleware.
+        let r_child = client
+            .call_tool(CallToolRequestParams::new("child.unknown"))
+            .await
+            .expect("child fallback");
+        assert!(format!("{r_child:?}").contains("child(v1):child.unknown"));
+        assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 2);
+
+        // 3. Delimiter boundary safety: `child_other.foo` must NOT match `child` namespace!
+        let r_boundary = client
+            .call_tool(CallToolRequestParams::new("child_other.foo"))
+            .await
+            .expect("root fallback for sibling prefix");
+        assert!(format!("{r_boundary:?}").contains("root:child_other.foo"));
+        assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 3);
+
+        // 4. Unrelated tool falls through to root fallback.
+        let r_root = client
+            .call_tool(CallToolRequestParams::new("other.missing"))
+            .await
+            .expect("root fallback");
+        assert!(format!("{r_root:?}").contains("root:other.missing"));
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 4);
+
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
+}
+
+#[test]
+fn scoped_fallback_rejects_ambiguous_flattened_namespaces() {
+    for separator in [Separator::Underscore, Separator::Dash, Separator::Custom("__")] {
+        let sep = separator.as_str();
+        let sibling = format!("foo{sep}bar");
+        let err = McpRouter::new()
+            .separator(separator)
+            .nest("foo", McpRouter::new().fallback(ok_handler))
+            .nest(&sibling, McpRouter::new().route("ping", tool!(ping)))
+            .try_into_server()
+            .err()
+            .expect("fallback matching a sibling namespace must be rejected");
+        assert!(
+            matches!(
+                &err,
+                RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                    if prefix == "foo" && conflicting_path == &sibling
+            ),
+            "unexpected error for {separator:?}: {err}"
+        );
+
+        let nested = format!("bar{sep}baz");
+        let expected_prefix = format!("foo{sep}{nested}");
+        let expected_conflict = format!("foo{sep}bar");
+        let err = McpRouter::new()
+            .separator(separator)
+            .nest(
+                "foo",
+                McpRouter::new()
+                    .nest(&nested, McpRouter::new().fallback(ok_handler))
+                    .nest("bar", McpRouter::new().summary("Sibling").route("ping", tool!(ping))),
+            )
+            .try_into_server()
+            .err()
+            .expect("fallback contained in a sibling's flattened namespace must be rejected");
+        assert!(
+            matches!(
+                &err,
+                RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                    if prefix == &expected_prefix && conflicting_path == &expected_conflict
+            ),
+            "unexpected reverse-overlap error for {separator:?}: {err}"
+        );
+    }
+
+    let err = McpRouter::new()
+        .separator(Separator::Custom("__"))
+        .nest("foo", McpRouter::new().fallback(ok_handler))
+        .nest("foo_", McpRouter::new().fallback(ok_handler))
+        .try_into_server()
+        .err()
+        .expect("separator-qualified fallback prefixes must not overlap");
+    assert!(
+        matches!(
+            &err,
+            RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                if prefix == "foo" && conflicting_path == "foo_"
+        ),
+        "unexpected qualified-prefix error: {err}"
+    );
+
+    let valid = McpRouter::new()
+        .separator(Separator::Underscore)
+        .nest(
+            "foo",
+            McpRouter::new()
+                .summary("Foo")
+                .fallback(ok_handler)
+                .route("bar_ping", tool!(ping))
+                .nest("nested", McpRouter::new().fallback(ok_handler)),
+        )
+        .nest("other_bar", McpRouter::new().route("ping", tool!(ping)))
+        .try_into_server();
+    assert!(valid.is_ok(), "unrelated and same-namespace routes must remain valid");
+}
+
+#[cfg(feature = "codemode-core")]
+#[test]
+fn codemode_unified_error_and_bm25f_weights_builder() {
+    use rmcp_router::codemode::{Bm25fWeights, CodeMode, CodeModeError};
+
+    fn build_codemode(sep: Separator) -> Result<CodeMode<()>, CodeModeError> {
+        let server =
+            McpRouter::new().separator(sep).route("sys.ping", tool!(ping)).try_into_server()?;
+        server.codemode().try_build()
+    }
+
+    // Single `?` chain propagates RouterError via CodeModeError::Router.
+    let err = build_codemode(Separator::Custom(" "))
+        .err()
+        .expect("invalid separator must fail through unified CodeModeError");
+    assert!(matches!(err, CodeModeError::Router(RouterError::InvalidSeparator { separator: " " })));
+
+    // Valid dot separator builds cleanly through the same unified `?` chain.
+    assert!(build_codemode(Separator::Dot).is_ok());
+
+    // Bm25fWeights::builder() sets every field ergonomically.
+    let weights = Bm25fWeights::builder()
+        .name(4.0)
+        .keywords(6.0)
+        .description(2.0)
+        .schema_names(1.5)
+        .schema_descriptions(0.9)
+        .b_name(0.2)
+        .b_keywords(0.0)
+        .b_description(0.5)
+        .b_schema_names(0.35)
+        .b_schema_descriptions(0.65)
+        .k1(1.4)
+        .build();
+    assert_eq!(weights.name, 4.0);
+    assert_eq!(weights.keywords, 6.0);
+    assert_eq!(weights.description, 2.0);
+    assert_eq!(weights.schema_names, 1.5);
+    assert_eq!(weights.schema_descriptions, 0.9);
+    assert_eq!(weights.b_name, 0.2);
+    assert_eq!(weights.b_keywords, 0.0);
+    assert_eq!(weights.b_description, 0.5);
+    assert_eq!(weights.b_schema_names, 0.35);
+    assert_eq!(weights.b_schema_descriptions, 0.65);
+    assert_eq!(weights.k1, 1.4);
 }

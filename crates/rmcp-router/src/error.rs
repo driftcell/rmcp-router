@@ -29,6 +29,26 @@ pub enum RouterError {
         path: String,
     },
 
+    /// Two fallback handlers resolved to the same namespace prefix under [`crate::ConflictPolicy::Fail`].
+    #[error("duplicate fallback handler for namespace `{prefix}`")]
+    DuplicateFallback {
+        /// The conflicting namespace prefix (empty string for the root fallback).
+        prefix: String,
+    },
+
+    /// A scoped fallback's flattened prefix also matches a different logical route or namespace.
+    #[error(
+        "ambiguous scoped fallback namespace `{prefix}`: logical path `{conflicting_path}` overlaps when flattened with separator `{separator}`"
+    )]
+    AmbiguousFallback {
+        /// The fallback namespace formatted with the configured separator.
+        prefix: String,
+        /// A logical route or namespace with an overlapping flattened prefix.
+        conflicting_path: String,
+        /// The separator that makes the logical paths overlap.
+        separator: &'static str,
+    },
+
     /// A flattened tool name exceeded MCP's 128-character limit.
     #[error("flattened tool name `{name}` exceeds 128 characters ({len} bytes)")]
     ToolNameTooLong {
@@ -51,27 +71,4 @@ pub enum RouterError {
         /// The separator string configured on the router.
         found: &'static str,
     },
-
-    /// Code Mode catalog validation failed when compiling the router manifest.
-    #[cfg(feature = "codemode-core")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
-    #[error("codemode catalog validation failed ({} error(s)): {}", errors.len(), format_validation_errors(errors))]
-    CodeModeValidation {
-        /// Structural validation errors detected in the compiled catalog.
-        errors: Vec<crate::codemode::ValidationError>,
-    },
-
-    /// Code Mode construction failed for a reason outside catalog validation.
-    #[cfg(feature = "codemode-core")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
-    #[error("failed to build Code Mode: {message}")]
-    CodeModeBuild {
-        /// Human-readable construction failure.
-        message: String,
-    },
-}
-
-#[cfg(feature = "codemode-core")]
-fn format_validation_errors(errors: &[crate::codemode::ValidationError]) -> String {
-    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ")
 }

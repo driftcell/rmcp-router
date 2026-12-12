@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -19,7 +19,7 @@ use rmcp::{
 
 use crate::{
     Exposure, GroupInfo, IntoRouterRoute, McpServer, RouteInfo, RouterError, RouterManifest,
-    manifest::effective_summary_from,
+    manifest::effective_summary_from, server::ScopedFallback,
 };
 
 const MAX_TOOL_NAME_LEN: usize = 128;
@@ -118,7 +118,7 @@ pub struct McpRouter<S = ()> {
     pub(crate) routes: BTreeMap<Vec<String>, RouteEntry<S>>,
     pub(crate) groups: BTreeMap<Vec<String>, GroupMeta>,
     pub(crate) config: RouterConfig,
-    pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
+    pub(crate) fallbacks: BTreeMap<Vec<String>, Arc<DynCallToolHandler<S>>>,
 }
 
 impl<S> Default for McpRouter<S> {
@@ -133,7 +133,7 @@ impl<S> Clone for McpRouter<S> {
             routes: self.routes.clone(),
             groups: self.groups.clone(),
             config: self.config.clone(),
-            fallback: self.fallback.as_ref().map(Arc::clone),
+            fallbacks: self.fallbacks.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
         }
     }
 }
@@ -145,7 +145,7 @@ impl<S> McpRouter<S> {
             routes: BTreeMap::new(),
             groups: BTreeMap::new(),
             config: RouterConfig::default(),
-            fallback: None,
+            fallbacks: BTreeMap::new(),
         }
     }
 
@@ -304,11 +304,15 @@ impl<S> McpRouter<S> {
         RouterManifest { separator: self.config.separator, groups, routes }
     }
 
-    /// Wraps every route currently registered in this router (and any configured [`Self::fallback`])
-    /// with a transformation function.
+    /// Wraps every route currently registered in this router (and any configured [`Self::fallback`]
+    /// handlers, including nested ones) with a transformation function.
     ///
-    /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`],
-    /// [`crate::middleware::from_fn_with_state`], or [`crate::middleware::from_fn_borrowed`].
+    /// Apply common authentication, audit, or rate-limiting middleware after all [`Self::nest`]
+    /// and [`Self::merge`] calls so it covers routes and scoped fallbacks added during composition.
+    /// A root fallback is not a middleware layer for more specific fallbacks.
+    ///
+    /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`] or
+    /// [`crate::middleware::from_fn_with_state`].
     pub fn layer<F>(mut self, mut wrapper: F) -> Self
     where
         S: MaybeSend + 'static,
@@ -322,18 +326,25 @@ impl<S> McpRouter<S> {
                 (path, entry)
             })
             .collect();
-        if let Some(fb) = self.fallback.take() {
-            let synthetic = ToolRoute::new_dyn(
-                Tool::new("__fallback", "", schema_for_empty_input()),
-                move |ctx: ToolCallContext<'_, S>| (fb)(ctx),
-            );
-            self.fallback = Some(wrapper(synthetic).call);
-        }
+        self.fallbacks = self
+            .fallbacks
+            .into_iter()
+            .map(|(prefix, fb)| {
+                let synthetic = ToolRoute::new_dyn(
+                    Tool::new("__fallback", "", schema_for_empty_input()),
+                    move |ctx: ToolCallContext<'_, S>| (fb)(ctx),
+                );
+                (prefix, wrapper(synthetic).call)
+            })
+            .collect();
         self
     }
 
     /// Sets a fallback handler invoked by [`McpServer`] when a `tools/call` request targets
-    /// an unregistered tool name.
+    /// an unregistered tool name within this router's namespace.
+    ///
+    /// When nested via [`Self::nest`], the fallback remains scoped to the nested namespace prefix
+    /// and is matched using longest-prefix-first lookup before falling back to the root fallback.
     ///
     /// Accepts any [`CallToolHandler<S, A>`] — including functions taking
     /// [`ToolName`](rmcp::handler::server::tool::ToolName), [`State`](crate::State),
@@ -347,7 +358,7 @@ impl<S> McpRouter<S> {
         H: CallToolHandler<S, A> + MaybeSend + Clone + 'static,
     {
         let route = ToolRoute::new(Tool::new("__fallback", "", schema_for_empty_input()), handler);
-        self.fallback = Some(route.call);
+        self.fallbacks.insert(Vec::new(), route.call);
         self
     }
 
@@ -495,10 +506,19 @@ impl<S> McpRouter<S> {
             self.insert_route(full_path, entry)?;
         }
 
+        for (sub_fb_prefix, fb) in sub.fallbacks {
+            let mut full_prefix = prefix_segs.clone();
+            full_prefix.extend(sub_fb_prefix);
+            self.insert_fallback(full_prefix, fb)?;
+        }
+
         Ok(self)
     }
 
     /// Merges another router at the same namespace level.
+    ///
+    /// An existing root fallback is retained for compatibility; scoped fallbacks use the configured
+    /// conflict policy.
     ///
     /// # Panics
     /// Panics if any route conflicts under [`ConflictPolicy::Fail`].
@@ -538,8 +558,11 @@ impl<S> McpRouter<S> {
             self.insert_route(path, entry)?;
         }
 
-        if self.fallback.is_none() {
-            self.fallback = other.fallback;
+        for (fb_prefix, fb) in other.fallbacks {
+            if fb_prefix.is_empty() && self.fallbacks.contains_key(&fb_prefix) {
+                continue;
+            }
+            self.insert_fallback(fb_prefix, fb)?;
         }
 
         Ok(self)
@@ -601,6 +624,56 @@ impl<S> McpRouter<S> {
             });
         }
         self.routes.insert(path, entry);
+        Ok(())
+    }
+
+    fn insert_fallback(
+        &mut self,
+        prefix: Vec<String>,
+        handler: Arc<DynCallToolHandler<S>>,
+    ) -> Result<(), RouterError> {
+        if self.config.conflict_policy == ConflictPolicy::Fail
+            && self.fallbacks.contains_key(&prefix)
+        {
+            return Err(RouterError::DuplicateFallback {
+                prefix: prefix.join(self.config.separator.as_str()),
+            });
+        }
+        self.fallbacks.insert(prefix, handler);
+        Ok(())
+    }
+
+    fn validate_scoped_fallback_namespaces(&self) -> Result<(), RouterError> {
+        let sep = self.config.separator.as_str();
+        let mut paths = BTreeSet::new();
+        paths.extend(self.groups.keys().cloned());
+        paths.extend(self.fallbacks.keys().cloned());
+        for route in self.routes.keys() {
+            for len in 1..=route.len() {
+                paths.insert(route[..len].to_vec());
+            }
+        }
+
+        for prefix in self.fallbacks.keys().filter(|prefix| !prefix.is_empty()) {
+            let flattened_prefix = prefix.join(sep);
+            let prefix_with_sep = format!("{flattened_prefix}{sep}");
+            let conflict = paths.iter().find(|path| {
+                if path.starts_with(prefix.as_slice()) || prefix.starts_with(path.as_slice()) {
+                    return false;
+                }
+                let flattened_path = path.join(sep);
+                let path_with_sep = format!("{flattened_path}{sep}");
+                prefix_with_sep.starts_with(&path_with_sep)
+                    || path_with_sep.starts_with(&prefix_with_sep)
+            });
+            if let Some(path) = conflict {
+                return Err(RouterError::AmbiguousFallback {
+                    prefix: flattened_prefix,
+                    conflicting_path: path.join(sep),
+                    separator: sep,
+                });
+            }
+        }
         Ok(())
     }
 
@@ -705,28 +778,32 @@ where
             })
             .collect();
 
-        let fallback = self.fallback.map(|inner_fb| {
-            let state = Arc::clone(&state);
-            let wrapped = ToolRoute::new_dyn(
-                Tool::new("__fallback", "", schema_for_empty_input()),
-                move |ctx: ToolCallContext<'_, NewS>| {
-                    let inner_fb = Arc::clone(&inner_fb);
-                    let state = Arc::clone(&state);
-                    Box::pin(async move {
-                        let mut params = CallToolRequestParams::new(ctx.name);
-                        params.arguments = ctx.arguments;
-                        params.input_responses = ctx.input_responses;
-                        params.request_state = ctx.request_state;
-                        let inner_ctx =
-                            ToolCallContext::new(state.as_ref(), params, ctx.request_context);
-                        (inner_fb)(inner_ctx).await
-                    })
-                },
-            );
-            wrapped.call
-        });
+        let fallbacks = self
+            .fallbacks
+            .into_iter()
+            .map(|(prefix, inner_fb)| {
+                let state = Arc::clone(&state);
+                let wrapped = ToolRoute::new_dyn(
+                    Tool::new("__fallback", "", schema_for_empty_input()),
+                    move |ctx: ToolCallContext<'_, NewS>| {
+                        let inner_fb = Arc::clone(&inner_fb);
+                        let state = Arc::clone(&state);
+                        Box::pin(async move {
+                            let mut params = CallToolRequestParams::new(ctx.name);
+                            params.arguments = ctx.arguments;
+                            params.input_responses = ctx.input_responses;
+                            params.request_state = ctx.request_state;
+                            let inner_ctx =
+                                ToolCallContext::new(state.as_ref(), params, ctx.request_context);
+                            (inner_fb)(inner_ctx).await
+                        })
+                    },
+                );
+                (prefix, wrapped.call)
+            })
+            .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config, fallback }
+        McpRouter { routes, groups: self.groups, config: self.config, fallbacks }
     }
 
     /// Maps an outer state `Outer` to `&S` for every route (and any configured [`Self::fallback`])
@@ -768,29 +845,33 @@ where
             })
             .collect();
 
-        let fallback = self.fallback.map(|inner_fb| {
-            let mapper = mapper.clone();
-            let wrapped = ToolRoute::new_dyn(
-                Tool::new("__fallback", "", schema_for_empty_input()),
-                move |ctx: ToolCallContext<'_, Outer>| {
-                    let inner_fb = Arc::clone(&inner_fb);
-                    let mapper = mapper.clone();
-                    Box::pin(async move {
-                        let inner_service = mapper(ctx.service);
-                        let mut params = CallToolRequestParams::new(ctx.name);
-                        params.arguments = ctx.arguments;
-                        params.input_responses = ctx.input_responses;
-                        params.request_state = ctx.request_state;
-                        let inner_ctx =
-                            ToolCallContext::new(inner_service, params, ctx.request_context);
-                        (inner_fb)(inner_ctx).await
-                    })
-                },
-            );
-            wrapped.call
-        });
+        let fallbacks = self
+            .fallbacks
+            .into_iter()
+            .map(|(prefix, inner_fb)| {
+                let mapper = mapper.clone();
+                let wrapped = ToolRoute::new_dyn(
+                    Tool::new("__fallback", "", schema_for_empty_input()),
+                    move |ctx: ToolCallContext<'_, Outer>| {
+                        let inner_fb = Arc::clone(&inner_fb);
+                        let mapper = mapper.clone();
+                        Box::pin(async move {
+                            let inner_service = mapper(ctx.service);
+                            let mut params = CallToolRequestParams::new(ctx.name);
+                            params.arguments = ctx.arguments;
+                            params.input_responses = ctx.input_responses;
+                            params.request_state = ctx.request_state;
+                            let inner_ctx =
+                                ToolCallContext::new(inner_service, params, ctx.request_context);
+                            (inner_fb)(inner_ctx).await
+                        })
+                    },
+                );
+                (prefix, wrapped.call)
+            })
+            .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config, fallback }
+        McpRouter { routes, groups: self.groups, config: self.config, fallbacks }
     }
 }
 
@@ -806,9 +887,7 @@ where
     /// Fallible variant of [`Self::into_tool_router`].
     pub fn try_into_tool_router(self) -> Result<ToolRouter<S>, RouterError> {
         let sep = self.config.separator.as_str();
-        if sep.is_empty() || sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(RouterError::InvalidSeparator { separator: sep });
-        }
+        validate_separator(sep)?;
         let conflict_policy = self.config.conflict_policy;
         let mut out = ToolRouter::new();
         let mut seen: HashMap<String, ()> = HashMap::new();
@@ -843,12 +922,37 @@ where
     where
         S: Sync,
     {
+        let sep = self.config.separator.as_str();
+        validate_separator(sep)?;
+        self.validate_scoped_fallback_namespaces()?;
         let (config, l0_instructions_injected) = self.build_server_config();
         let base_instructions = self.config.base_instructions.clone();
         let inject_instructions = self.config.inject_instructions;
+        let conflict_policy = self.config.conflict_policy;
         let manifest = Arc::new(self.manifest());
-        let fallback = self.fallback.take();
+        let mut raw_fallbacks = std::mem::take(&mut self.fallbacks);
+        let root_fallback = raw_fallbacks.remove(&Vec::new());
         let router = self.try_into_tool_router()?;
+
+        let mut seen_fallbacks: HashMap<String, usize> = HashMap::new();
+        let mut scoped_fallbacks: Vec<ScopedFallback<S>> = Vec::with_capacity(raw_fallbacks.len());
+        for (segments, handler) in raw_fallbacks {
+            let prefix = segments.join(sep);
+            if let Some(&existing_idx) = seen_fallbacks.get(&prefix) {
+                if conflict_policy == ConflictPolicy::Fail {
+                    return Err(RouterError::DuplicateFallback { prefix });
+                }
+                scoped_fallbacks[existing_idx].handler = handler;
+            } else {
+                let prefix_with_sep = format!("{prefix}{sep}");
+                seen_fallbacks.insert(prefix.clone(), scoped_fallbacks.len());
+                scoped_fallbacks.push(ScopedFallback { prefix, prefix_with_sep, handler });
+            }
+        }
+        scoped_fallbacks.sort_by(|a, b| {
+            b.prefix.len().cmp(&a.prefix.len()).then_with(|| a.prefix.cmp(&b.prefix))
+        });
+
         Ok(McpServer {
             router: Arc::new(router),
             state: Arc::new(state),
@@ -856,7 +960,8 @@ where
             base_instructions,
             inject_instructions,
             manifest,
-            fallback,
+            scoped_fallbacks: Arc::from(scoped_fallbacks),
+            root_fallback,
             l0_instructions_injected,
         })
     }
@@ -872,6 +977,13 @@ impl McpRouter<()> {
     pub fn try_into_server(self) -> Result<McpServer<()>, RouterError> {
         self.try_into_server_with_state(())
     }
+}
+
+fn validate_separator(separator: &'static str) -> Result<(), RouterError> {
+    if separator.is_empty() || separator.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RouterError::InvalidSeparator { separator });
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_segments(input: &str) -> Result<Vec<String>, RouterError> {
