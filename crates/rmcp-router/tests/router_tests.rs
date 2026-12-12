@@ -3364,6 +3364,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
         assert!(overwritten.is_ok());
 
         let child_hits = Arc::new(AtomicUsize::new(0));
+        let parent_hits = Arc::new(AtomicUsize::new(0));
         let deep = McpRouter::<()>::new().fallback(deep_fb);
         let child = McpRouter::<ChildState>::new()
             .fallback(child_fb)
@@ -3375,6 +3376,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .route("health.ping", tool!(ping))
             .nest("child", child)
             .fallback(root_fb)
+            .layer(middleware::from_fn_with_state(Arc::clone(&parent_hits), count_hits))
             .into_server();
 
         let (server_io, client_io) = tokio::io::duplex(4096);
@@ -3390,6 +3392,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .await
             .expect("deep fallback");
         assert!(format!("{r_deep:?}").contains("deep:child.v2.missing"));
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 1);
 
         // 2. Parent namespace fallback matches `child.*` and triggers child's scoped middleware.
         let r_child = client
@@ -3398,6 +3401,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .expect("child fallback");
         assert!(format!("{r_child:?}").contains("child(v1):child.unknown"));
         assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 2);
 
         // 3. Delimiter boundary safety: `child_other.foo` must NOT match `child` namespace!
         let r_boundary = client
@@ -3406,6 +3410,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .expect("root fallback for sibling prefix");
         assert!(format!("{r_boundary:?}").contains("root:child_other.foo"));
         assert_eq!(child_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 3);
 
         // 4. Unrelated tool falls through to root fallback.
         let r_root = client
@@ -3413,11 +3418,72 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .await
             .expect("root fallback");
         assert!(format!("{r_root:?}").contains("root:other.missing"));
+        assert_eq!(parent_hits.load(Ordering::SeqCst), 4);
 
         let _ = client.cancel().await;
         server_task.abort();
     })
     .await;
+}
+
+#[test]
+fn scoped_fallback_rejects_ambiguous_flattened_namespaces() {
+    for separator in [Separator::Underscore, Separator::Dash, Separator::Custom("__")] {
+        let sep = separator.as_str();
+        let sibling = format!("foo{sep}bar");
+        let err = McpRouter::new()
+            .separator(separator)
+            .nest("foo", McpRouter::new().fallback(ok_handler))
+            .nest(&sibling, McpRouter::new().route("ping", tool!(ping)))
+            .try_into_server()
+            .err()
+            .expect("fallback matching a sibling namespace must be rejected");
+        assert!(
+            matches!(
+                &err,
+                RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                    if prefix == "foo" && conflicting_path == &sibling
+            ),
+            "unexpected error for {separator:?}: {err}"
+        );
+
+        let nested = format!("bar{sep}baz");
+        let expected_prefix = format!("foo{sep}{nested}");
+        let expected_conflict = format!("foo{sep}bar");
+        let err = McpRouter::new()
+            .separator(separator)
+            .nest(
+                "foo",
+                McpRouter::new()
+                    .nest(&nested, McpRouter::new().fallback(ok_handler))
+                    .nest("bar", McpRouter::new().summary("Sibling").route("ping", tool!(ping))),
+            )
+            .try_into_server()
+            .err()
+            .expect("fallback contained in a sibling's flattened namespace must be rejected");
+        assert!(
+            matches!(
+                &err,
+                RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                    if prefix == &expected_prefix && conflicting_path == &expected_conflict
+            ),
+            "unexpected reverse-overlap error for {separator:?}: {err}"
+        );
+    }
+
+    let valid = McpRouter::new()
+        .separator(Separator::Underscore)
+        .nest(
+            "foo",
+            McpRouter::new()
+                .summary("Foo")
+                .fallback(ok_handler)
+                .route("bar_ping", tool!(ping))
+                .nest("nested", McpRouter::new().fallback(ok_handler)),
+        )
+        .nest("other_bar", McpRouter::new().route("ping", tool!(ping)))
+        .try_into_server();
+    assert!(valid.is_ok(), "unrelated and same-namespace routes must remain valid");
 }
 
 #[cfg(feature = "codemode-core")]

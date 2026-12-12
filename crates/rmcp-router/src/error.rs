@@ -36,6 +36,19 @@ pub enum RouterError {
         prefix: String,
     },
 
+    /// A scoped fallback's flattened prefix also matches a different logical route or namespace.
+    #[error(
+        "ambiguous scoped fallback namespace `{prefix}`: logical path `{conflicting_path}` overlaps when flattened with separator `{separator}`"
+    )]
+    AmbiguousFallback {
+        /// The fallback namespace formatted with the configured separator.
+        prefix: String,
+        /// A logical route or namespace with an overlapping flattened prefix.
+        conflicting_path: String,
+        /// The separator that makes the logical paths overlap.
+        separator: &'static str,
+    },
+
     /// A flattened tool name exceeded MCP's 128-character limit.
     #[error("flattened tool name `{name}` exceeds 128 characters ({len} bytes)")]
     ToolNameTooLong {

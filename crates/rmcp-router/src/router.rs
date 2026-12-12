@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 
@@ -306,6 +306,10 @@ impl<S> McpRouter<S> {
 
     /// Wraps every route currently registered in this router (and any configured [`Self::fallback`]
     /// handlers, including nested ones) with a transformation function.
+    ///
+    /// Apply common authentication, audit, or rate-limiting middleware after all [`Self::nest`]
+    /// and [`Self::merge`] calls so it covers routes and scoped fallbacks added during composition.
+    /// A root fallback is not a middleware layer for more specific fallbacks.
     ///
     /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`] or
     /// [`crate::middleware::from_fn_with_state`].
@@ -633,6 +637,40 @@ impl<S> McpRouter<S> {
         Ok(())
     }
 
+    fn validate_scoped_fallback_namespaces(&self) -> Result<(), RouterError> {
+        let sep = self.config.separator.as_str();
+        let mut paths = BTreeSet::new();
+        paths.extend(self.groups.keys().cloned());
+        paths.extend(self.fallbacks.keys().cloned());
+        for route in self.routes.keys() {
+            for len in 1..=route.len() {
+                paths.insert(route[..len].to_vec());
+            }
+        }
+
+        for prefix in self.fallbacks.keys().filter(|prefix| !prefix.is_empty()) {
+            let flattened_prefix = prefix.join(sep);
+            let prefix_with_sep = format!("{flattened_prefix}{sep}");
+            let conflict = paths.iter().find(|path| {
+                if path.starts_with(prefix.as_slice()) || prefix.starts_with(path.as_slice()) {
+                    return false;
+                }
+                let flattened_path = path.join(sep);
+                flattened_path == flattened_prefix
+                    || flattened_path.starts_with(&prefix_with_sep)
+                    || flattened_prefix.starts_with(&format!("{flattened_path}{sep}"))
+            });
+            if let Some(path) = conflict {
+                return Err(RouterError::AmbiguousFallback {
+                    prefix: flattened_prefix,
+                    conflicting_path: path.join(sep),
+                    separator: sep,
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn build_server_config(&self) -> (ServerConfig, bool) {
         let mut config = ServerConfig::default();
         config.capabilities = ServerCapabilities::builder().enable_tools().build();
@@ -843,9 +881,7 @@ where
     /// Fallible variant of [`Self::into_tool_router`].
     pub fn try_into_tool_router(self) -> Result<ToolRouter<S>, RouterError> {
         let sep = self.config.separator.as_str();
-        if sep.is_empty() || sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            return Err(RouterError::InvalidSeparator { separator: sep });
-        }
+        validate_separator(sep)?;
         let conflict_policy = self.config.conflict_policy;
         let mut out = ToolRouter::new();
         let mut seen: HashMap<String, ()> = HashMap::new();
@@ -880,10 +916,12 @@ where
     where
         S: Sync,
     {
+        let sep = self.config.separator.as_str();
+        validate_separator(sep)?;
+        self.validate_scoped_fallback_namespaces()?;
         let (config, l0_instructions_injected) = self.build_server_config();
         let base_instructions = self.config.base_instructions.clone();
         let inject_instructions = self.config.inject_instructions;
-        let sep = self.config.separator.as_str();
         let conflict_policy = self.config.conflict_policy;
         let manifest = Arc::new(self.manifest());
         let mut raw_fallbacks = std::mem::take(&mut self.fallbacks);
@@ -933,6 +971,13 @@ impl McpRouter<()> {
     pub fn try_into_server(self) -> Result<McpServer<()>, RouterError> {
         self.try_into_server_with_state(())
     }
+}
+
+fn validate_separator(separator: &'static str) -> Result<(), RouterError> {
+    if separator.is_empty() || separator.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RouterError::InvalidSeparator { separator });
+    }
+    Ok(())
 }
 
 pub(crate) fn parse_segments(input: &str) -> Result<Vec<String>, RouterError> {

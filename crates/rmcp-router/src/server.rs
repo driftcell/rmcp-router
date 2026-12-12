@@ -94,7 +94,7 @@ impl<S> McpServer<S> {
     /// validating the catalog synchronously.
     ///
     /// # Panics
-    /// Panics if the router separator is not [`crate::Separator::Dot`] or catalog validation fails.
+    /// Panics if catalog validation fails.
     #[cfg(feature = "codemode-core")]
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     #[must_use]
