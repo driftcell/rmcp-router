@@ -1232,6 +1232,12 @@ fn summarize_description_preserves_inline_code_and_versions() {
             McpRouter::new()
                 .description("管理 `github.prs` 和版本 v2.0 仓库。第二句话不应出现在摘要中。")
                 .route("list", (bare_tool("list", "List"), ok_handler)),
+        )
+        .nest(
+            "unmatched",
+            McpRouter::new()
+                .description("Use ` alone. More.")
+                .route("list", (bare_tool("list", "List"), ok_handler)),
         );
 
     let manifest = router.manifest();
@@ -1243,6 +1249,9 @@ fn summarize_description_preserves_inline_code_and_versions() {
 
     let cn = manifest.groups.iter().find(|g| g.path == "cn").unwrap();
     assert_eq!(cn.effective_summary().as_deref(), Some("管理 `github.prs` 和版本 v2.0 仓库。"));
+
+    let unmatched = manifest.groups.iter().find(|g| g.path == "unmatched").unwrap();
+    assert_eq!(unmatched.effective_summary().as_deref(), Some("Use ` alone."));
 }
 
 #[test]
@@ -1653,6 +1662,99 @@ fn ts_gen_handles_aliases_shared_dags_and_reference_siblings() {
     let dag_dts = generate_dts(&[&dag_tool], &TsGenOptions::default());
     assert!(dag_dts.contains("export interface D24"), "missing shared DAG root:\n{dag_dts}");
     assert!(dag_dts.contains("export type D0 = string;"), "missing shared DAG leaf:\n{dag_dts}");
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_preserves_literal_and_nullable_semantics_and_bounds_cycles() {
+    let nullable_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "required": ["a", "b"],
+        "$defs": {
+            "Leaf": {
+                "type": "object",
+                "properties": { "value": { "type": "string" } },
+                "nullable": true
+            },
+            "A": {
+                "type": "object",
+                "properties": { "x": { "$ref": "#/$defs/Leaf" } },
+                "required": ["x"]
+            },
+            "B": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "object",
+                        "properties": { "value": { "type": "string" } },
+                        "nullable": true
+                    }
+                },
+                "required": ["x"]
+            }
+        }
+    }))
+    .unwrap();
+    let nullable_tool =
+        Tool::new("ns.nullable_objects", "Nullable objects", Arc::new(nullable_schema));
+    let nullable_dts = generate_dts(&[&nullable_tool], &TsGenOptions::default());
+    assert!(
+        nullable_dts.contains("export type Leaf = { value?: string } | null;"),
+        "nullable object was hoisted without nullability:\n{nullable_dts}"
+    );
+
+    let literal_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "$defs": {
+            "Leaf": { "type": "string" },
+            "A": { "const": { "$ref": "#/$defs/Leaf" } },
+            "B": { "const": { "type": "string" } }
+        }
+    }))
+    .unwrap();
+    let literal_tool = Tool::new("ns.literal_refs", "Literal refs", Arc::new(literal_schema));
+    let literal_dts = generate_dts(&[&literal_tool], &TsGenOptions::default());
+    assert!(literal_dts.contains("export type A"), "missing literal A:\n{literal_dts}");
+    assert!(literal_dts.contains("export type B"), "literal B reused A:\n{literal_dts}");
+
+    let mut definitions = serde_json::Map::new();
+    definitions.insert(
+        "D0".to_string(),
+        json!({
+            "type": "object",
+            "properties": { "next": { "$ref": "#/$defs/D0", "nullable": true } }
+        }),
+    );
+    for depth in 1..=24 {
+        definitions.insert(
+            format!("D{depth}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": { "$ref": format!("#/$defs/D{}", depth - 1) },
+                    "right": { "$ref": format!("#/$defs/D{}", depth - 1) }
+                }
+            }),
+        );
+    }
+    let cyclic_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/D24" } },
+        "$defs": Value::Object(definitions)
+    }))
+    .unwrap();
+    let cyclic_tool = Tool::new("ns.cyclic_dag", "Cyclic DAG", Arc::new(cyclic_schema));
+    let cyclic_dts = generate_dts(&[&cyclic_tool], &TsGenOptions::default());
+    assert!(cyclic_dts.contains("export interface D24"), "missing cyclic DAG root");
+    assert!(cyclic_dts.contains("next?: D0 | null;"), "lost recursive declaration:\n{cyclic_dts}");
 }
 
 #[cfg(feature = "codemode")]
@@ -2224,8 +2326,62 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
         let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        struct ObserveSecondCall {
+            inner: tokio::io::DuplexStream,
+            seen: Arc<AtomicUsize>,
+            notify: Arc<Notify>,
+        }
+
+        impl tokio::io::AsyncRead for ObserveSecondCall {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+                if result.is_ready()
+                    && buf.filled().windows(b"second-call".len()).any(|window| window == b"second-call")
+                {
+                    self.seen.store(1, Ordering::SeqCst);
+                    self.notify.notify_one();
+                }
+                result
+            }
+        }
+
+        impl tokio::io::AsyncWrite for ObserveSecondCall {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let second_seen = Arc::new(AtomicUsize::new(0));
+        let second_notify = Arc::new(Notify::new());
+        let observed_io = ObserveSecondCall {
+            inner: server_io,
+            seen: Arc::clone(&second_seen),
+            notify: Arc::clone(&second_notify),
+        };
         let server_task = spawn_server_task(async move {
-            let running = cm.serve(server_io).await.expect("serve");
+            let running = cm.serve(observed_io).await.expect("serve");
             let _ = running.waiting().await;
         });
         let client = Arc::new(().serve(client_io).await.expect("client"));
@@ -2268,7 +2424,7 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
                     .call_tool(
                         CallToolRequestParams::new("execute_code").with_arguments(
                             serde_json::from_value(
-                                json!({ "code": "return await tools.gate.wait();" }),
+                                json!({ "code": "/* second-call */ return await tools.gate.wait();" }),
                             )
                             .unwrap(),
                         ),
@@ -2278,7 +2434,19 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
             })
         };
 
-        tokio::time::sleep(Duration::from_millis(60)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call2 => {
+                    let result = result.expect("join 2 before admission");
+                    panic!("call 2 finished before server admission: {result:?}");
+                }
+                () = second_notify.notified() => {}
+            }
+        })
+        .await
+        .expect("call 2 was not read by the server before the deadline");
+        assert_eq!(second_seen.load(Ordering::SeqCst), 1);
+        assert!(!call2.is_finished(), "call 2 must still be pending on the permit");
         assert_eq!(peak.load(Ordering::SeqCst), 1, "concurrency limit 1 must not be exceeded");
 
         // Release #1, then wait for #2 to enter and release #2.
@@ -2475,6 +2643,16 @@ async fn quickjs_preprocesses_interpolation_edges_and_enforces_budget() {
         .await;
     assert!(!limited.ok);
     assert_eq!(limited.error.expect("budget error").kind, ExecutionErrorKind::StepLimit);
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancelled_out =
+        executor.execute(&deeply_nested, &[], Arc::new(AddInvoker), &cfg, cancelled).await;
+    assert_eq!(
+        cancelled_out.error.expect("cancellation error").kind,
+        ExecutionErrorKind::Cancelled,
+        "cancelled requests must not spend work in preprocessing"
+    );
 }
 
 #[cfg(feature = "codemode")]
@@ -2563,7 +2741,7 @@ async fn codemode_search_and_browse_group_normalization_collapse_and_limit_clamp
         let client = ().serve(client_io).await.expect("client");
 
         // 1. BM25F group normalization accepts trailing `/`, `.**`, and case-insensitive root prefix.
-        for group in ["github/", "github.**", "TOOLS.github", "tools."] {
+        for group in ["github/", "github.**", "TOOLS.github", "tools.", "github.*.lis*"] {
             let res = client
                 .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
                     serde_json::from_value(json!({ "group": group, "query": "pull" })).unwrap(),
@@ -2678,6 +2856,39 @@ fn macro_doc_concat_has_no_extra_indentation_and_lifetime_bounded_generic_compil
     assert_eq!(router.manifest().routes[0].tool.name.as_ref(), "early_bound_spec");
     assert_eq!(router.manifest().routes[1].tool.name.as_ref(), "inline_lifetime_bound");
     assert_eq!(router.manifest().routes[2].tool.name.as_ref(), "lifetime_generic");
+}
+
+#[test]
+fn macro_sanitizes_and_merges_higher_ranked_lifetime_binders() {
+    trait OutlivesMarker<'a> {}
+    impl<'a> OutlivesMarker<'a> for () {}
+
+    trait Pair<'a, 'b> {}
+    impl<'a, 'b> Pair<'a, 'b> for () {}
+
+    #[tool_fn]
+    async fn outlives_binder<'a: 'b, 'b>(state: &'a ()) -> String
+    where
+        (): OutlivesMarker<'a>,
+    {
+        let _ = state;
+        "outlives".to_string()
+    }
+
+    #[tool_fn]
+    async fn existing_binder<'a>(state: &'a ()) -> String
+    where
+        (): for<'b> Pair<'a, 'b>,
+    {
+        let _ = state;
+        "existing".to_string()
+    }
+
+    let router: McpRouter<()> = McpRouter::<()>::new()
+        .tool(tool!(outlives_binder))
+        .tool(tool!(existing_binder))
+        .with_state(());
+    assert_eq!(router.manifest().routes.len(), 2);
 }
 
 #[cfg(feature = "codemode")]

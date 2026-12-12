@@ -224,6 +224,13 @@ fn build_level(
     }
 
     let mut subgroups = Vec::new();
+    let root = sanitize_identifier(&config.namespace);
+    let qualify_root = raw_prefix.is_empty()
+        && prefix.first().is_some_and(|segment| segment.eq_ignore_ascii_case(&root));
+    let display_path = |segments: &[String]| {
+        let path = segments.join(".");
+        if qualify_root { format!("{root}.{path}") } else { path }
+    };
     for (segment, members) in children {
         let mut child_prefix = prefix.clone();
         child_prefix.push(segment);
@@ -246,7 +253,7 @@ fn build_level(
             .collect();
         let children_preview: Vec<String> =
             child_names.iter().take(5).map(|name| (*name).to_string()).collect();
-        let path = collapsed.join(".");
+        let path = display_path(&collapsed);
         let summary = lookup_collapsed_metadata(&collapsed, child_prefix.len(), group_summaries);
         subgroups.push(BrowseSubgroupView {
             summary,
@@ -266,7 +273,7 @@ fn build_level(
     let tools: Vec<BrowseToolView> = direct
         .into_iter()
         .map(|entry| BrowseToolView {
-            name: tool_segments(entry).join("."),
+            name: display_path(tool_segments(entry)),
             description: first_sentence(entry),
         })
         .collect();
@@ -279,7 +286,7 @@ fn build_level(
     let displayed_entries = subgroup_count + tool_count;
     let description =
         lookup_collapsed_metadata(&prefix, raw_prefix.len().max(1), group_descriptions);
-    let prefix = (!prefix.is_empty()).then(|| prefix.join("."));
+    let prefix = (!prefix.is_empty()).then(|| display_path(&prefix));
 
     BrowseToolsView {
         prefix,
@@ -395,6 +402,7 @@ mod tests {
         assert_eq!(normalize_group_key("github.*.create"), "github.*.create");
         assert_eq!(normalize_group_key("*"), "");
         assert_eq!(normalize_group_key("."), "");
+        assert_eq!(normalize_group_key("github.*.lis*"), "github.*.lis*");
     }
 
     #[test]
@@ -440,6 +448,19 @@ mod tests {
         let github = level(browse(entries.iter(), Some("github.*"), None, &empty, &empty, &config));
         assert_eq!(github.total_tools, 6);
         assert!(github.subgroups.iter().any(|group| group.path == "github.project"));
+    }
+
+    #[test]
+    fn root_subgroup_paths_remain_usable_when_they_match_the_namespace() {
+        let entries = [entry("tools.alpha", "Alpha"), entry("tools.alpha.one", "One")];
+        let config = no_inline_config();
+        let empty = BTreeMap::new();
+        let root = level(browse(entries.iter(), None, None, &empty, &empty, &config));
+        assert_eq!(root.subgroups[0].path, "tools.tools.alpha");
+
+        let displayed = root.subgroups[0].path.clone();
+        let nested = level(browse(entries.iter(), Some(&displayed), None, &empty, &empty, &config));
+        assert_eq!(nested.total_tools, 2);
     }
 
     #[test]

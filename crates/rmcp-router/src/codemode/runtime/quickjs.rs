@@ -239,29 +239,9 @@ fn execute_quickjs<'a>(
     cancel: CancellationToken,
     exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
 ) -> crate::BoxFuture<'a, ExecuteOutput> {
-    let processed_code = try_preprocess_code(code, config.strip_typescript);
-    let bindings = bindings.to_vec();
     let config = config.clone();
 
     Box::pin(async move {
-        let processed_code = match processed_code {
-            Ok(code) => code,
-            Err(message) => {
-                return ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError {
-                        kind: ExecutionErrorKind::StepLimit,
-                        message,
-                        stack: None,
-                    }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 0,
-                };
-            }
-        };
         if cancel.is_cancelled() {
             return ExecuteOutput {
                 ok: false,
@@ -303,6 +283,25 @@ fn execute_quickjs<'a>(
         } else {
             None
         };
+        let processed_code = match try_preprocess_code(code, config.strip_typescript) {
+            Ok(code) => code,
+            Err(message) => {
+                return ExecuteOutput {
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(ExecuteError {
+                        kind: ExecutionErrorKind::StepLimit,
+                        message,
+                        stack: None,
+                    }),
+                    logs: Vec::new(),
+                    logs_truncated: false,
+                    duration_ms: 0,
+                    tool_calls: 0,
+                };
+            }
+        };
+        let bindings = bindings.to_vec();
         let started = Instant::now();
         let deadline = started + config.timeout;
 
@@ -833,10 +832,15 @@ async fn invoke_tool_checked(
                 match res {
                     Ok(Ok(inner)) => inner,
                     Ok(Err(_)) => {
-                        return Err((
-                            ExecutionErrorKind::Cancelled,
-                            "tool invocation cancelled".to_string(),
-                        ));
+                        let (kind, message) = if Instant::now() >= deadline {
+                            (
+                                ExecutionErrorKind::Timeout,
+                                format!("execution timed out after {}ms", config.timeout.as_millis()),
+                            )
+                        } else {
+                            (ExecutionErrorKind::Cancelled, "tool invocation cancelled".to_string())
+                        };
+                        return Err((kind, message));
                     }
                     Err(_) => {
                         return Err((

@@ -320,6 +320,7 @@ fn build_type_decl_body(schema: &Value, ctx: &mut ResolveCtx<'_>) -> TypeDeclBod
     // `additionalProperties` (mixing typed properties with an index signature inside an
     // interface causes TypeScript error TS2411; use an intersection type alias instead).
     if is_object_with_properties(schema)
+        && schema.get("nullable").and_then(Value::as_bool) != Some(true)
         && !has_additional_properties(schema)
         && schema.get("oneOf").is_none()
         && schema.get("anyOf").is_none()
@@ -794,15 +795,20 @@ fn json_literal_to_ts(val: &Value) -> String {
 }
 
 /// Produces a bounded structural fingerprint with local `$ref` targets expanded. Shared acyclic
-/// definitions are hashed once, while cycle markers retain their traversal-relative depth.
+/// definitions are hashed once. Excessive cyclic traversal falls back to the raw definition graph
+/// so compact schemas cannot force exponential work or merge with a different graph.
 fn resolved_canonical_fingerprint(
     val: &Value,
     defs: &BTreeMap<String, Value>,
     root_type_name: Option<&str>,
     visiting: &mut Vec<String>,
 ) -> u64 {
+    const MAX_FINGERPRINT_VISITS: usize = 1024;
+
     let mut memo = HashMap::new();
-    fingerprint_value(val, defs, root_type_name, visiting, &mut memo).hash
+    let mut remaining = MAX_FINGERPRINT_VISITS;
+    let context = fingerprint_context(defs, root_type_name);
+    fingerprint_value(val, defs, root_type_name, visiting, &mut memo, &mut remaining, context).hash
 }
 
 #[derive(Clone, Copy)]
@@ -816,14 +822,72 @@ fn write_fingerprint_str(hasher: &mut std::collections::hash_map::DefaultHasher,
     hasher.write(value.as_bytes());
 }
 
+fn fingerprint_literal(val: &Value) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+
+    let mut hasher = DefaultHasher::new();
+    match val {
+        Value::Object(map) => {
+            write_fingerprint_str(&mut hasher, "literal-object");
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                write_fingerprint_str(&mut hasher, key);
+                hasher.write_u64(fingerprint_literal(&map[key]));
+            }
+        }
+        Value::Array(items) => {
+            write_fingerprint_str(&mut hasher, "literal-array");
+            hasher.write_usize(items.len());
+            for item in items {
+                hasher.write_u64(fingerprint_literal(item));
+            }
+        }
+        other => {
+            write_fingerprint_str(&mut hasher, "literal-value");
+            write_fingerprint_str(&mut hasher, &other.to_string());
+        }
+    }
+    hasher.finish()
+}
+
+fn fingerprint_context(defs: &BTreeMap<String, Value>, root_type_name: Option<&str>) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+
+    let mut hasher = DefaultHasher::new();
+    write_fingerprint_str(&mut hasher, "fingerprint-context");
+    write_fingerprint_str(&mut hasher, root_type_name.unwrap_or(""));
+    for (key, value) in defs {
+        write_fingerprint_str(&mut hasher, key);
+        hasher.write_u64(fingerprint_literal(value));
+    }
+    hasher.finish()
+}
+
+fn literal_schema_child(key: &str, value: &Value) -> Option<StructuralFingerprint> {
+    matches!(key, "const" | "enum" | "default")
+        .then(|| StructuralFingerprint { hash: fingerprint_literal(value), acyclic: true })
+}
+
 fn fingerprint_value(
     val: &Value,
     defs: &BTreeMap<String, Value>,
     root_type_name: Option<&str>,
     visiting: &mut Vec<String>,
     memo: &mut HashMap<String, StructuralFingerprint>,
+    remaining: &mut usize,
+    context: u64,
 ) -> StructuralFingerprint {
     use std::collections::hash_map::DefaultHasher;
+
+    if *remaining == 0 {
+        let mut hasher = DefaultHasher::new();
+        write_fingerprint_str(&mut hasher, "bounded-fallback");
+        hasher.write_u64(context);
+        hasher.write_u64(fingerprint_literal(val));
+        return StructuralFingerprint { hash: hasher.finish(), acyclic: true };
+    }
+    *remaining -= 1;
 
     if let Value::Object(map) = val
         && let Some(Value::String(ref_str)) = map.get("$ref")
@@ -844,8 +908,15 @@ fn fingerprint_value(
                     *cached
                 } else {
                     visiting.push(def_key.clone());
-                    let fingerprint =
-                        fingerprint_value(target, defs, root_type_name, visiting, memo);
+                    let fingerprint = fingerprint_value(
+                        target,
+                        defs,
+                        root_type_name,
+                        visiting,
+                        memo,
+                        remaining,
+                        context,
+                    );
                     visiting.pop();
                     // Cycle depth depends on the active traversal, so only acyclic graphs are reusable.
                     if fingerprint.acyclic {
@@ -873,7 +944,17 @@ fn fingerprint_value(
             keys.sort();
             for key in keys {
                 write_fingerprint_str(&mut hasher, key);
-                let child = fingerprint_value(&map[key], defs, root_type_name, visiting, memo);
+                let child = literal_schema_child(key, &map[key]).unwrap_or_else(|| {
+                    fingerprint_value(
+                        &map[key],
+                        defs,
+                        root_type_name,
+                        visiting,
+                        memo,
+                        remaining,
+                        context,
+                    )
+                });
                 hasher.write_u64(child.hash);
                 acyclic &= child.acyclic;
             }
@@ -890,7 +971,17 @@ fn fingerprint_value(
             keys.sort();
             for key in keys {
                 write_fingerprint_str(&mut hasher, key);
-                let child = fingerprint_value(&map[key], defs, root_type_name, visiting, memo);
+                let child = literal_schema_child(key, &map[key]).unwrap_or_else(|| {
+                    fingerprint_value(
+                        &map[key],
+                        defs,
+                        root_type_name,
+                        visiting,
+                        memo,
+                        remaining,
+                        context,
+                    )
+                });
                 hasher.write_u64(child.hash);
                 acyclic &= child.acyclic;
             }
@@ -899,7 +990,15 @@ fn fingerprint_value(
             write_fingerprint_str(&mut hasher, "array");
             hasher.write_usize(items.len());
             for item in items {
-                let child = fingerprint_value(item, defs, root_type_name, visiting, memo);
+                let child = fingerprint_value(
+                    item,
+                    defs,
+                    root_type_name,
+                    visiting,
+                    memo,
+                    remaining,
+                    context,
+                );
                 hasher.write_u64(child.hash);
                 acyclic &= child.acyclic;
             }

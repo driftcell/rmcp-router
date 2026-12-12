@@ -62,10 +62,16 @@ pub(crate) fn effective_summary_from(
 /// inside dotted identifiers, version numbers, or inline code spans (such as `` `github.prs` ``).
 pub(crate) fn find_sentence_end(normalized: &str) -> usize {
     let mut in_backtick = false;
+    let mut remaining_backticks = normalized.bytes().filter(|byte| *byte == b'`').count();
     let mut iter = normalized.char_indices().peekable();
     while let Some((index, ch)) = iter.next() {
         if ch == '`' {
-            in_backtick = !in_backtick;
+            remaining_backticks -= 1;
+            if in_backtick {
+                in_backtick = false;
+            } else if remaining_backticks > 0 {
+                in_backtick = true;
+            }
             continue;
         }
         if matches!(ch, '。' | '！' | '？') {

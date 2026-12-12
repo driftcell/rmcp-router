@@ -493,11 +493,48 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
         lifetime_params.iter().map(|param| param.lifetime.ident.to_string()).collect();
 
     fn higher_ranked_lifetimes(params: &[syn::LifetimeParam]) -> syn::BoundLifetimes {
+        let lifetimes = params
+            .iter()
+            .cloned()
+            .map(|mut param| {
+                param.colon_token = None;
+                param.bounds = Punctuated::new();
+                syn::GenericParam::Lifetime(param)
+            })
+            .collect();
         syn::BoundLifetimes {
             for_token: Default::default(),
             lt_token: Default::default(),
-            lifetimes: params.iter().cloned().map(syn::GenericParam::Lifetime).collect(),
+            lifetimes,
             gt_token: Default::default(),
+        }
+    }
+
+    fn extend_higher_ranked_lifetimes(
+        existing: &mut Option<syn::BoundLifetimes>,
+        params: &[syn::LifetimeParam],
+    ) {
+        let additional = higher_ranked_lifetimes(params);
+        let Some(existing) = existing else {
+            *existing = Some(additional);
+            return;
+        };
+        let bound_names: std::collections::HashSet<String> = existing
+            .lifetimes
+            .iter()
+            .filter_map(|param| match param {
+                syn::GenericParam::Lifetime(param) => Some(param.lifetime.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+        for param in additional.lifetimes {
+            let name = match &param {
+                syn::GenericParam::Lifetime(param) => param.lifetime.ident.to_string(),
+                _ => continue,
+            };
+            if !bound_names.contains(&name) {
+                existing.lifetimes.push(param);
+            }
         }
     }
 
@@ -523,9 +560,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
             syn::TypeParamBound::Trait(mut trait_bound)
                 if mentions_lifetime(&trait_bound, stripped_lifetimes) =>
             {
-                if trait_bound.lifetimes.is_none() {
-                    trait_bound.lifetimes = Some(higher_ranked_lifetimes(lifetime_params));
-                }
+                extend_higher_ranked_lifetimes(&mut trait_bound.lifetimes, lifetime_params);
                 Some(syn::TypeParamBound::Trait(trait_bound))
             }
             other => Some(other),
@@ -564,9 +599,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
                 syn::WherePredicate::Type(predicate) => {
                     let mut cloned = predicate.clone();
                     if mentions_lifetime(&cloned.bounded_ty, &stripped_lifetimes) {
-                        if cloned.lifetimes.is_none() {
-                            cloned.lifetimes = Some(higher_ranked_lifetimes(&lifetime_params));
-                        }
+                        extend_higher_ranked_lifetimes(&mut cloned.lifetimes, &lifetime_params);
                         rewritten.predicates.push(syn::WherePredicate::Type(cloned));
                         continue;
                     }

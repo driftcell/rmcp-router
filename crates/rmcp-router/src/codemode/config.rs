@@ -20,12 +20,13 @@ pub use crate::Exposure;
 
 pub(crate) fn normalize_group_key(raw: &str) -> String {
     let mut key = raw.trim();
+    if key.chars().all(|c| c == '*') {
+        return String::new();
+    }
     loop {
         let stripped = if let Some(value) = key.strip_suffix(".**") {
             value
         } else if let Some(value) = key.strip_suffix(".*") {
-            value
-        } else if let Some(value) = key.strip_suffix('*') {
             value
         } else if let Some(value) = key.strip_suffix('.').or_else(|| key.strip_suffix('/')) {
             value
