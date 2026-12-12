@@ -1506,7 +1506,7 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
             let once = preprocess_code(&input, true);
             let twice = preprocess_code(&once, true);
             assert!(once.is_char_boundary(once.len()));
-            assert_eq!(twice, preprocess_code(&twice, true), "non-idempotent on case {case}");
+            assert_eq!(once, twice, "non-idempotent on case {case}");
         }
     }
 }

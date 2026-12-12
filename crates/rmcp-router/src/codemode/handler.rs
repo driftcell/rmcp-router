@@ -74,6 +74,35 @@ impl<S> Clone for CodeMode<S> {
     }
 }
 
+#[cfg(feature = "tracing")]
+fn trace_execute_output(output: &crate::codemode::runtime::ExecuteOutput) {
+    if output.ok {
+        tracing::info!(
+            target: "rmcp_router::codemode",
+            ok = true,
+            tool_calls = output.tool_calls,
+            duration_ms = output.duration_ms,
+            logs_truncated = output.logs_truncated,
+            "execute_code succeeded"
+        );
+    } else {
+        let error_kind = output
+            .error
+            .as_ref()
+            .map(|error| error.kind.to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        tracing::warn!(
+            target: "rmcp_router::codemode",
+            ok = false,
+            tool_calls = output.tool_calls,
+            duration_ms = output.duration_ms,
+            logs_truncated = output.logs_truncated,
+            error_kind = %error_kind,
+            "execute_code failed"
+        );
+    }
+}
+
 impl<S> CodeMode<S> {
     /// Wraps `server` with [`CodeModeConfig::default`] and the default executor.
     ///
@@ -215,6 +244,14 @@ impl<S> CodeMode<S> {
                 self.render_search_outcome(outcome, SearchFormat::Concise)
             }
             BrowseOutcome::Level(view) => {
+                let rendered_text = self
+                    .renderer
+                    .render_browse(&view)
+                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+                let mut result = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
+                if self.config.render.include_structured_search_result {
+                    result.structured_content = Some(browse_structured_content(&view));
+                }
                 #[cfg(feature = "tracing")]
                 tracing::debug!(
                     target: "rmcp_router::codemode",
@@ -224,14 +261,6 @@ impl<S> CodeMode<S> {
                     total_tools = view.total_tools,
                     "browse_tools completed"
                 );
-                let rendered_text = self
-                    .renderer
-                    .render_browse(&view)
-                    .map_err(|error| McpError::internal_error(error.to_string(), None))?;
-                let mut result = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
-                if self.config.render.include_structured_search_result {
-                    result.structured_content = Some(browse_structured_content(&view));
-                }
                 Ok(result.into())
             }
         }
@@ -258,15 +287,6 @@ impl<S> CodeMode<S> {
         outcome: SearchOutcome,
         format: SearchFormat,
     ) -> Result<CallToolResponse, McpError> {
-        #[cfg(feature = "tracing")]
-        tracing::debug!(
-            target: "rmcp_router::codemode",
-            matched = outcome.hits.len(),
-            total_matched = outcome.total_matched,
-            group = outcome.resolved_group.as_deref().unwrap_or(""),
-            format = ?format,
-            "search_tools completed"
-        );
         let available_groups = self.catalog.available_groups.clone();
         let rendered_text = match format {
             SearchFormat::Concise => {
@@ -326,6 +346,15 @@ impl<S> CodeMode<S> {
             }
         };
 
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            target: "rmcp_router::codemode",
+            matched = outcome.hits.len(),
+            total_matched = outcome.total_matched,
+            group = outcome.resolved_group.as_deref().unwrap_or(""),
+            format = ?format,
+            "search_tools completed"
+        );
         let mut result = CallToolResult::success(vec![ContentBlock::text(rendered_text)]);
         if self.config.render.include_structured_search_result {
             result.structured_content = Some(serde_json::json!({
@@ -398,6 +427,8 @@ impl<S> CodeMode<S> {
                     {
                         result.structured_content = Some(val);
                     }
+                    #[cfg(feature = "tracing")]
+                    trace_execute_output(&output);
                     return Ok(result.into());
                 }
             }
@@ -424,35 +455,6 @@ impl<S> CodeMode<S> {
             .await;
         drop(exec_cancel_guard);
 
-        #[cfg(feature = "tracing")]
-        {
-            if output.ok {
-                tracing::info!(
-                    target: "rmcp_router::codemode",
-                    ok = true,
-                    tool_calls = output.tool_calls,
-                    duration_ms = output.duration_ms,
-                    logs_truncated = output.logs_truncated,
-                    "execute_code succeeded"
-                );
-            } else {
-                let error_kind = output
-                    .error
-                    .as_ref()
-                    .map(|e| e.kind.to_string())
-                    .unwrap_or_else(|| "unknown".to_string());
-                tracing::warn!(
-                    target: "rmcp_router::codemode",
-                    ok = false,
-                    tool_calls = output.tool_calls,
-                    duration_ms = output.duration_ms,
-                    logs_truncated = output.logs_truncated,
-                    error_kind = %error_kind,
-                    "execute_code failed"
-                );
-            }
-        }
-
         let rendered = self
             .renderer
             .render_execute(&output, &self.config.meta_tools.execute_tool_name, &self.config.render)
@@ -470,6 +472,8 @@ impl<S> CodeMode<S> {
             result.structured_content = Some(val);
         }
 
+        #[cfg(feature = "tracing")]
+        trace_execute_output(&output);
         Ok(result.into())
     }
 
