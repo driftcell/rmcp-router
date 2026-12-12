@@ -20,12 +20,13 @@ pub use crate::Exposure;
 
 pub(crate) fn normalize_group_key(raw: &str) -> String {
     let mut key = raw.trim();
+    if key.chars().all(|c| c == '*') {
+        return String::new();
+    }
     loop {
         let stripped = if let Some(value) = key.strip_suffix(".**") {
             value
         } else if let Some(value) = key.strip_suffix(".*") {
-            value
-        } else if let Some(value) = key.strip_suffix('*') {
             value
         } else if let Some(value) = key.strip_suffix('.').or_else(|| key.strip_suffix('/')) {
             value
@@ -68,6 +69,7 @@ pub enum SearchFormat {
 /// passed to the scoring formula without validation, so tune them deliberately and test ranking
 /// against representative queries.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Bm25fWeights {
     /// Weight for tool name, namespace segments, `Tool::title`, and `annotations.title`.
     pub name: f64,
@@ -120,13 +122,14 @@ impl Default for Bm25fWeights {
 /// The builder clamps both limits to at least one and then clamps `default_limit` to
 /// `max_limit`. Direct field mutation of `max_limit` to zero is also treated as one by the
 /// built-in backend. `stop_words` is independent of `zh_stop_words`; replacing one does not
-/// replace the other. Chinese fields remain present without `search-zh` but have no effect.
+/// replace the other. Chinese fields remain present without `codemode-zh` but have no effect.
 ///
 /// A built [`CodeMode`](crate::codemode::CodeMode) has immutable configuration. To apply a different search
 /// configuration, construct a new wrapper or call [`Catalog::from_manifest`](crate::codemode::Catalog::from_manifest) with
 /// the new configuration. Catalog invalidation only refreshes tool data under the existing
 /// configuration.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct SearchConfig {
     /// Default output format when the caller omits `format`.
     pub default_format: SearchFormat,
@@ -144,11 +147,11 @@ pub struct SearchConfig {
     pub weights: Bm25fWeights,
     /// General stop words removed during tokenization. Defaults to [`DEFAULT_STOP_WORDS`].
     pub stop_words: Vec<String>,
-    /// Chinese function words removed from Jieba tokens with `search-zh`.
+    /// Chinese function words removed from Jieba tokens with `codemode-zh`.
     ///
     /// Defaults to [`DEFAULT_ZH_STOP_WORDS`]; inert without that feature.
     pub zh_stop_words: Vec<String>,
-    /// Han-only domain terms added to Jieba with `search-zh`; empty by default and otherwise inert.
+    /// Han-only domain terms added to Jieba with `codemode-zh`; empty by default and otherwise inert.
     ///
     /// Terms are trimmed, normalized as a set, and cached process-wide with at most eight custom
     /// dictionaries. Non-Han terms are ignored when the segmenter is materialized.
@@ -161,7 +164,7 @@ pub const DEFAULT_STOP_WORDS: &[&str] = &[
     "it", "of", "on", "or", "that", "the", "this", "to", "was", "were", "will", "with",
 ];
 
-/// Default Chinese function words used when `search-zh` is enabled. Action verbs are preserved.
+/// Default Chinese function words used when `codemode-zh` is enabled. Action verbs are preserved.
 pub const DEFAULT_ZH_STOP_WORDS: &[&str] = &[
     "的", "了", "和", "与", "或", "在", "中", "为", "对", "将", "把", "等", "及", "用于", "通过",
     "以及", "并且", "而", "也", "都", "就", "被", "从", "到",
@@ -246,7 +249,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces Chinese stop words used with `search-zh`.
+    /// Replaces Chinese stop words used with `codemode-zh`.
     ///
     /// Entries are trimmed and empty entries removed. Replacing this list removes the Chinese
     /// defaults; it does not change general [`SearchConfig::stop_words`].
@@ -265,7 +268,7 @@ impl SearchConfigBuilder {
         self
     }
 
-    /// Replaces Han domain terms added to Jieba with `search-zh`.
+    /// Replaces Han domain terms added to Jieba with `codemode-zh`.
     ///
     /// Entries are trimmed and empty entries removed. Dictionary materialization additionally
     /// rejects non-Han terms and deduplicates the complete set.
@@ -334,6 +337,7 @@ impl SearchConfigBuilder {
 /// assert!(execution.deny_destructive);
 /// ```
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct ExecutionConfig {
     /// Maximum wall-clock duration for a single execution.
     pub timeout: Duration,
@@ -367,6 +371,11 @@ pub struct ExecutionConfig {
     /// Enabled by default (`true`) so LLM-generated TypeScript executes cleanly.
     /// One outer Markdown code fence is always removed, independently of this setting.
     pub strip_typescript: bool,
+    /// Maximum number of concurrent `execute_code` runs allowed by [`CodeMode`](crate::codemode::CodeMode).
+    ///
+    /// `0` disables the concurrency cap (default). Setting a positive bound prevents burst
+    /// timeouts from saturating Tokio's blocking thread pool or QuickJS heap memory.
+    pub max_concurrent_executions: usize,
 }
 
 impl Default for ExecutionConfig {
@@ -382,6 +391,7 @@ impl Default for ExecutionConfig {
             read_only_only: false,
             deny_destructive: false,
             strip_typescript: true,
+            max_concurrent_executions: 0,
         }
     }
 }
@@ -477,6 +487,13 @@ impl ExecutionConfigBuilder {
         self
     }
 
+    /// Sets the maximum number of concurrent `execute_code` executions (`0` = unlimited).
+    #[must_use]
+    pub fn max_concurrent_executions(mut self, limit: usize) -> Self {
+        self.inner.max_concurrent_executions = limit;
+        self
+    }
+
     /// Builds the [`ExecutionConfig`].
     #[must_use]
     pub fn build(self) -> ExecutionConfig {
@@ -491,6 +508,7 @@ impl ExecutionConfigBuilder {
 /// tool names: meta-tool names take precedence in `call_tool`, and no uniqueness validation is
 /// performed here. Search descriptions remain static across catalog builds.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct MetaToolsConfig {
     /// Tool name for discovery (default `"search_tools"`).
     pub search_tool_name: String,
@@ -525,6 +543,7 @@ impl Default for MetaToolsConfig {
 /// content is the complete [`ExecuteOutput`](crate::codemode::ExecuteOutput). None is truncated by
 /// `max_result_bytes`.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct RenderConfig {
     /// Whether to attach the full `ExecuteOutput` as `CallToolResult::structured_content`.
     /// This is not truncated by `max_result_bytes`.
@@ -610,6 +629,7 @@ impl RenderConfigBuilder {
 /// [`ExecutionConfig`], and [`RenderConfig`]. Prefer [`CodeModeConfig::builder`] or
 /// [`CodeModeBuilder`](crate::codemode::CodeModeBuilder) for construction.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CodeModeConfig {
     /// Root JS/TS namespace (default `"tools"`).
     pub namespace: String,

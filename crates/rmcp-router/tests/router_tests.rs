@@ -13,6 +13,53 @@ use rmcp::{
     model::{Implementation, ToolAnnotations},
     schemars, tool_router as rmcp_tool_router,
 };
+
+#[cfg(not(feature = "local"))]
+async fn run_compat<F: std::future::Future<Output = ()>>(fut: F) {
+    fut.await;
+}
+
+#[cfg(feature = "local")]
+async fn run_compat<F: std::future::Future<Output = ()>>(fut: F) {
+    tokio::task::LocalSet::new().run_until(fut).await;
+}
+
+#[cfg(not(feature = "local"))]
+fn spawn_server_task<F>(fut: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(fut)
+}
+
+#[cfg(not(feature = "local"))]
+#[cfg(feature = "codemode")]
+fn spawn_task<F, T>(fut: F) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::spawn(fut)
+}
+
+#[cfg(feature = "local")]
+#[cfg(feature = "codemode")]
+fn spawn_task<F, T>(fut: F) -> tokio::task::JoinHandle<T>
+where
+    F: std::future::Future<Output = T> + 'static,
+    T: 'static,
+{
+    tokio::task::spawn_local(fut)
+}
+
+#[cfg(feature = "local")]
+fn spawn_server_task<F>(fut: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + 'static,
+{
+    tokio::task::spawn_local(fut)
+}
+
 use rmcp_router::{
     ConflictPolicy, Exposure, McpRouter, RouterError, Separator, State, tool, tool_fn,
 };
@@ -149,7 +196,7 @@ fn exposure_inheritance_follows_leaf_over_child_over_parent_without_meta_polluti
             calls: Arc::new(AtomicUsize::new(0)),
         });
 
-    let manifest = McpRouter::stateless().nest("github", gh_router).manifest();
+    let manifest = McpRouter::<()>::new().nest("github", gh_router).manifest();
 
     let create = manifest.routes.iter().find(|r| r.path == "github.pr.create").unwrap();
     assert_eq!(create.exposure, Some(Exposure::CODE_MODE_ONLY));
@@ -233,7 +280,7 @@ fn map_state_borrows_from_shared_app_state() {
 
 #[test]
 fn separator_switches_export_names_and_group_descriptions() {
-    let router = McpRouter::stateless()
+    let router = McpRouter::<()>::new()
         .nest("github.pr", McpRouter::new().description("PR tools").route("create", tool!(ping)))
         .separator(Separator::Underscore);
 
@@ -274,30 +321,30 @@ fn layer_wraps_subtree_routes() {
         })
     });
 
-    let router = McpRouter::stateless().nest("sys", sub).into_tool_router();
+    let router = McpRouter::<()>::new().nest("sys", sub).into_tool_router();
     assert!(router.get("sys.ping").is_some());
     assert_eq!(wrapped_count.load(Ordering::SeqCst), 0);
 }
 
 #[test]
 fn validates_empty_invalid_duplicate_and_overlong_routes() {
-    let err = McpRouter::stateless().try_route("", tool!(ping)).err().unwrap();
+    let err = McpRouter::<()>::new().try_route("", tool!(ping)).err().unwrap();
     assert!(matches!(err, RouterError::EmptySegment { .. }));
 
-    let err = McpRouter::stateless().try_route("a..b", tool!(ping)).err().unwrap();
+    let err = McpRouter::<()>::new().try_route("a..b", tool!(ping)).err().unwrap();
     assert!(matches!(err, RouterError::EmptySegment { .. }));
 
-    let err = McpRouter::stateless().try_route("a/b", tool!(ping)).err().unwrap();
+    let err = McpRouter::<()>::new().try_route("a/b", tool!(ping)).err().unwrap();
     assert!(matches!(err, RouterError::InvalidSegment { .. }));
 
-    let err = McpRouter::stateless()
+    let err = McpRouter::<()>::new()
         .route("a.b", tool!(ping))
         .try_route("a.b", tool!(ping))
         .err()
         .unwrap();
     assert!(matches!(err, RouterError::DuplicateRoute { ref path } if path == "a.b"));
 
-    let ok = McpRouter::stateless()
+    let ok = McpRouter::<()>::new()
         .conflict_policy(ConflictPolicy::Overwrite)
         .route("a.b", tool!(ping))
         .try_route("a.b", tool!(ping));
@@ -305,13 +352,13 @@ fn validates_empty_invalid_duplicate_and_overlong_routes() {
 
     let long_seg = "a".repeat(129);
     let err =
-        McpRouter::stateless().route(long_seg, tool!(ping)).try_into_tool_router().err().unwrap();
+        McpRouter::<()>::new().route(long_seg, tool!(ping)).try_into_tool_router().err().unwrap();
     assert!(matches!(err, RouterError::ToolNameTooLong { len: 129, .. }));
 }
 
 #[test]
 fn l0_instructions_caps_at_12_and_respects_disable_flag() {
-    let mut router = McpRouter::stateless();
+    let mut router = McpRouter::<()>::new();
     for i in 0..15 {
         router = router.nest(
             format!("grp_{i:02}"),
@@ -336,7 +383,7 @@ fn manifest_captures_groups_tool_counts_and_formats_display() {
     let github =
         McpRouter::new().description("GitHub root").nest("pr", pr).route("ping", tool!(ping));
 
-    let server = McpRouter::stateless()
+    let server = McpRouter::new()
         .nest(
             "github",
             github.with_state(GitHubState {
@@ -366,122 +413,128 @@ fn manifest_captures_groups_tool_counts_and_formats_display() {
 
 #[tokio::test]
 async fn end_to_end_duplex_call_tool_dispatches_state_and_layer() {
-    use rmcp::{ServiceExt, model::CallToolRequestParams};
+    run_compat(async {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let layer_hits = Arc::new(AtomicUsize::new(0));
-    let layer_hits_clone = Arc::clone(&layer_hits);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let layer_hits = Arc::new(AtomicUsize::new(0));
+        let layer_hits_clone = Arc::clone(&layer_hits);
 
-    let gh_router = McpRouter::new()
-        .route("pr.create", tool!(create_pr))
-        .layer(move |route: ToolRoute<GitHubState>| {
-            let hits = Arc::clone(&layer_hits_clone);
-            let inner = route.call;
-            ToolRoute::new_dyn(route.attr, move |ctx: ToolCallContext<'_, GitHubState>| {
-                hits.fetch_add(1, Ordering::SeqCst);
-                (inner)(ctx)
+        let gh_router = McpRouter::new()
+            .route("pr.create", tool!(create_pr))
+            .layer(move |route: ToolRoute<GitHubState>| {
+                let hits = Arc::clone(&layer_hits_clone);
+                let inner = route.call;
+                ToolRoute::new_dyn(route.attr, move |ctx: ToolCallContext<'_, GitHubState>| {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (inner)(ctx)
+                })
             })
-        })
-        .with_state(GitHubState { org: "driftcell".to_string(), calls: Arc::clone(&calls) });
+            .with_state(GitHubState { org: "driftcell".to_string(), calls: Arc::clone(&calls) });
 
-    let server = McpRouter::stateless().nest("github", gh_router).into_server();
+        let server = McpRouter::new().nest("github", gh_router).into_server();
 
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("server serve");
-        let _ = running.waiting().await;
-    });
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("server serve");
+            let _ = running.waiting().await;
+        });
 
-    let client = ().serve(client_io).await.expect("client serve");
-    let listed = client.list_all_tools().await.expect("list_all_tools");
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].name, "github.pr.create");
+        let client = ().serve(client_io).await.expect("client serve");
+        let listed = client.list_all_tools().await.expect("list_all_tools");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "github.pr.create");
 
-    let mut req = CallToolRequestParams::new("github.pr.create");
-    req.arguments = serde_json::json!({ "title": "feat: end-to-end" }).as_object().cloned();
-    let res = client.call_tool(req).await.expect("call_tool");
-    assert_ne!(res.is_error, Some(true));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(layer_hits.load(Ordering::SeqCst), 1);
+        let mut req = CallToolRequestParams::new("github.pr.create");
+        req.arguments = serde_json::json!({ "title": "feat: end-to-end" }).as_object().cloned();
+        let res = client.call_tool(req).await.expect("call_tool");
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(layer_hits.load(Ordering::SeqCst), 1);
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
 }
 
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn builtin_codemode_end_to_end_browse_search_and_execute() {
-    use rmcp::{ServiceExt, model::CallToolRequestParams};
+    run_compat(async {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
 
-    // Reject non-dot separator
-    let bad = McpRouter::stateless()
-        .separator(Separator::Underscore)
-        .route("sys.ping", tool!(ping))
-        .try_into_codemode();
-    assert!(matches!(
-        bad.err(),
-        Some(RouterError::IncompatibleSeparatorForCodeMode { found: "_" })
-    ));
+        // Reject non-dot separator
+        let bad = McpRouter::new()
+            .separator(Separator::Underscore)
+            .route("sys.ping", tool!(ping))
+            .try_into_codemode();
+        assert!(matches!(
+            bad.err(),
+            Some(RouterError::IncompatibleSeparatorForCodeMode { found: "_" })
+        ));
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let pr_router = McpRouter::new()
-        .description("Pull request creation and management")
-        .exposure(Exposure::CODE_MODE_ONLY)
-        .route("create", tool!(create_pr));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let pr_router = McpRouter::new()
+            .description("Pull request creation and management")
+            .exposure(Exposure::CODE_MODE_ONLY)
+            .route("create", tool!(create_pr));
 
-    let github_router = McpRouter::new()
-        .description("GitHub domain tools")
-        .nest("pr", pr_router)
-        .with_state(GitHubState { org: "driftcell".to_string(), calls: Arc::clone(&calls) });
+        let github_router = McpRouter::new()
+            .description("GitHub domain tools")
+            .nest("pr", pr_router)
+            .with_state(GitHubState { org: "driftcell".to_string(), calls: Arc::clone(&calls) });
 
-    let server = McpRouter::stateless()
-        .nest("github", github_router)
-        .route("health.ping", tool!(ping)) // Exposure::DIRECT
-        .into_codemode();
+        let server = McpRouter::new()
+            .nest("github", github_router)
+            .route("health.ping", tool!(ping)) // Exposure::DIRECT
+            .into_codemode();
 
-    let (server_io, client_io) = tokio::io::duplex(8192);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("codemode serve");
-        let _ = running.waiting().await;
-    });
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("codemode serve");
+            let _ = running.waiting().await;
+        });
 
-    let client = ().serve(client_io).await.expect("client serve");
+        let client = ().serve(client_io).await.expect("client serve");
 
-    // 1. tools/list exposes search_tools, execute_code, and direct health.ping (not github.pr.create)
-    let listed: Vec<String> = client
-        .list_all_tools()
-        .await
-        .expect("list_all_tools")
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
-    assert!(listed.contains(&"search_tools".to_string()));
-    assert!(listed.contains(&"execute_code".to_string()));
-    assert!(listed.contains(&"health.ping".to_string()));
-    assert!(!listed.contains(&"github.pr.create".to_string()));
+        // 1. tools/list exposes search_tools, execute_code, and direct health.ping (not github.pr.create)
+        let listed: Vec<String> = client
+            .list_all_tools()
+            .await
+            .expect("list_all_tools")
+            .into_iter()
+            .map(|t| t.name.to_string())
+            .collect();
+        assert!(listed.contains(&"search_tools".to_string()));
+        assert!(listed.contains(&"execute_code".to_string()));
+        assert!(listed.contains(&"health.ping".to_string()));
+        assert!(!listed.contains(&"github.pr.create".to_string()));
 
-    // 2. BM25F search finds github.pr.create
-    let mut search_req = CallToolRequestParams::new("search_tools");
-    search_req.arguments = serde_json::json!({ "query": "pull request" }).as_object().cloned();
-    let search_res = client.call_tool(search_req).await.expect("search_tools");
-    let search_text = format!("{search_res:?}");
-    assert!(search_text.contains("github.pr.create"));
+        // 2. BM25F search finds github.pr.create
+        let mut search_req = CallToolRequestParams::new("search_tools");
+        search_req.arguments = serde_json::json!({ "query": "pull request" }).as_object().cloned();
+        let search_res = client.call_tool(search_req).await.expect("search_tools");
+        let search_text = format!("{search_res:?}");
+        assert!(search_text.contains("github.pr.create"));
 
-    // 3. execute_code runs JS in rquickjs and dispatches into GitHubState
-    let mut exec_req = CallToolRequestParams::new("execute_code");
-    exec_req.arguments = serde_json::json!({
-        "code": "return await tools.github.pr.create({ title: 'from quickjs' });"
+        // 3. execute_code runs JS in rquickjs and dispatches into GitHubState
+        let mut exec_req = CallToolRequestParams::new("execute_code");
+        exec_req.arguments = serde_json::json!({
+            "code": "return await tools.github.pr.create({ title: 'from quickjs' });"
+        })
+        .as_object()
+        .cloned();
+        let exec_res = client.call_tool(exec_req).await.expect("execute_code");
+        assert_ne!(exec_res.is_error, Some(true));
+        let exec_text = format!("{exec_res:?}");
+        assert!(exec_text.contains("from quickjs"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let _ = client.cancel().await;
+        server_task.abort();
     })
-    .as_object()
-    .cloned();
-    let exec_res = client.call_tool(exec_req).await.expect("execute_code");
-    assert_ne!(exec_res.is_error, Some(true));
-    let exec_text = format!("{exec_res:?}");
-    assert!(exec_text.contains("from quickjs"));
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-
-    let _ = client.cancel().await;
-    server_task.abort();
+    .await;
 }
 
 #[cfg(feature = "codemode")]
@@ -489,7 +542,7 @@ async fn builtin_codemode_end_to_end_browse_search_and_execute() {
 fn codemode_validates_synchronously_at_build_time() {
     use rmcp_router::codemode::ValidationError;
 
-    let err = McpRouter::stateless()
+    let err = McpRouter::new()
         .route("sys.ping", tool!(ping))
         .try_into_codemode_with(|b| b.namespace("123-invalid"))
         .err()
@@ -510,7 +563,7 @@ fn codemode_validates_synchronously_at_build_time() {
         "ok".to_string()
     }
 
-    let code_mode = McpRouter::stateless()
+    let code_mode = McpRouter::new()
         .route("sys.ping", tool!(ping))
         .route("sys.check", tool!(internal_check))
         .into_codemode();
@@ -527,382 +580,411 @@ fn codemode_validates_synchronously_at_build_time() {
 
 #[tokio::test]
 async fn borrowed_state_zero_clone_async_and_sync_tool_fn() {
-    use rmcp::{ServiceExt, model::CallToolRequestParams, schemars::JsonSchema};
+    run_compat(async {
+        use rmcp::{ServiceExt, model::CallToolRequestParams, schemars::JsonSchema};
 
-    // Intentionally does NOT implement `Clone` to prove zero-clone borrowed state `&S`.
-    struct NonCloneState {
-        prefix: String,
-        hits: AtomicUsize,
-    }
+        // Intentionally does NOT implement `Clone` to prove zero-clone borrowed state `&S`.
+        struct NonCloneState {
+            prefix: String,
+            hits: AtomicUsize,
+        }
 
-    #[derive(Deserialize, JsonSchema)]
-    struct EchoInput {
-        msg: String,
-    }
+        #[derive(Deserialize, JsonSchema)]
+        struct EchoInput {
+            msg: String,
+        }
 
-    /// Async tool borrowing `&NonCloneState` directly.
-    #[tool_fn(title = "Async Borrowed Echo")]
-    async fn async_echo(state: &NonCloneState, Parameters(input): Parameters<EchoInput>) -> String {
-        let n = state.hits.fetch_add(1, Ordering::SeqCst) + 1;
-        format!("{}:{}#{n}", state.prefix, input.msg)
-    }
+        /// Async tool borrowing `&NonCloneState` directly.
+        #[tool_fn(title = "Async Borrowed Echo")]
+        async fn async_echo(
+            state: &NonCloneState,
+            Parameters(input): Parameters<EchoInput>,
+        ) -> String {
+            let n = state.hits.fetch_add(1, Ordering::SeqCst) + 1;
+            format!("{}:{}#{n}", state.prefix, input.msg)
+        }
 
-    /// Sync tool borrowing `&NonCloneState` directly.
-    #[tool_fn]
-    fn sync_count(state: &NonCloneState) -> String {
-        format!("count={}", state.hits.load(Ordering::SeqCst))
-    }
+        /// Sync tool borrowing `&NonCloneState` directly.
+        #[tool_fn]
+        fn sync_count(state: &NonCloneState) -> String {
+            format!("count={}", state.hits.load(Ordering::SeqCst))
+        }
 
-    // Original functions remain directly callable in unit tests without any macro wrapper.
-    let direct_state = NonCloneState { prefix: "unit".into(), hits: AtomicUsize::new(0) };
-    assert_eq!(
-        async_echo(&direct_state, Parameters(EchoInput { msg: "hi".into() })).await,
-        "unit:hi#1"
-    );
-    assert_eq!(sync_count(&direct_state), "count=1");
+        // Original functions remain directly callable in unit tests without any macro wrapper.
+        let direct_state = NonCloneState { prefix: "unit".into(), hits: AtomicUsize::new(0) };
+        assert_eq!(
+            async_echo(&direct_state, Parameters(EchoInput { msg: "hi".into() })).await,
+            "unit:hi#1"
+        );
+        assert_eq!(sync_count(&direct_state), "count=1");
 
-    let router = McpRouter::new()
-        .route("echo", tool!(async_echo))
-        .route("count", tool!(sync_count))
-        .with_state(NonCloneState { prefix: "live".into(), hits: AtomicUsize::new(0) });
+        let router = McpRouter::new()
+            .route("echo", tool!(async_echo))
+            .route("count", tool!(sync_count))
+            .with_state(NonCloneState { prefix: "live".into(), hits: AtomicUsize::new(0) });
 
-    let server = McpRouter::stateless().nest("svc", router).into_server();
+        let server = McpRouter::new().nest("svc", router).into_server();
 
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("serve");
-        let _ = running.waiting().await;
-    });
-    let client = ().serve(client_io).await.expect("client");
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
 
-    let mut req = CallToolRequestParams::new("svc.echo");
-    req.arguments = serde_json::json!({ "msg": "hello" }).as_object().cloned();
-    let res = client.call_tool(req).await.expect("svc.echo");
-    assert!(format!("{res:?}").contains("live:hello#1"));
+        let mut req = CallToolRequestParams::new("svc.echo");
+        req.arguments = serde_json::json!({ "msg": "hello" }).as_object().cloned();
+        let res = client.call_tool(req).await.expect("svc.echo");
+        assert!(format!("{res:?}").contains("live:hello#1"));
 
-    let count_res =
-        client.call_tool(CallToolRequestParams::new("svc.count")).await.expect("svc.count");
-    assert!(format!("{count_res:?}").contains("count=1"));
+        let count_res =
+            client.call_tool(CallToolRequestParams::new("svc.count")).await.expect("svc.count");
+        assert!(format!("{count_res:?}").contains("count=1"));
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn typed_middleware_from_fn_with_state_and_borrowed() {
-    use std::sync::Mutex;
+    run_compat(async {
+        use std::sync::Mutex;
 
-    use rmcp::{
-        ServiceExt,
-        handler::server::tool::ToolCallContext,
-        model::{CallToolRequestParams, CallToolResponse},
-    };
-    use rmcp_router::{Next, middleware};
+        use rmcp::{
+            ServiceExt,
+            handler::server::tool::ToolCallContext,
+            model::{CallToolRequestParams, CallToolResponse},
+        };
+        use rmcp_router::{Next, middleware};
 
-    struct BorrowedCfg {
-        tag: String,
-    }
+        struct BorrowedCfg {
+            tag: String,
+        }
 
-    #[tool_fn]
-    async fn read_tag(cfg: &BorrowedCfg) -> String {
-        cfg.tag.clone()
-    }
+        #[tool_fn]
+        async fn read_tag(cfg: &BorrowedCfg) -> String {
+            cfg.tag.clone()
+        }
 
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+        let trace = Arc::new(Mutex::new(Vec::<String>::new()));
 
-    async fn named_audit(
-        log: Arc<Mutex<Vec<String>>>,
-        ctx: ToolCallContext<'static, ()>,
-        next: Next<()>,
-    ) -> Result<CallToolResponse, rmcp::ErrorData> {
-        let name = ctx.name.to_string();
-        log.lock().unwrap().push(format!("named:before:{name}"));
-        let res = next.run(ctx).await;
-        log.lock().unwrap().push(format!("named:after:{name}"));
-        res
-    }
+        async fn named_audit(
+            log: Arc<Mutex<Vec<String>>>,
+            ctx: ToolCallContext<'static, ()>,
+            next: Next<()>,
+        ) -> Result<CallToolResponse, rmcp::ErrorData> {
+            let name = ctx.name.to_string();
+            log.lock().unwrap().push(format!("named:before:{name}"));
+            let res = next.run(ctx).await;
+            log.lock().unwrap().push(format!("named:after:{name}"));
+            res
+        }
 
-    let trace_borrowed = Arc::clone(&trace);
-    let inner = McpRouter::new()
-        .route("tag", tool!(read_tag))
-        .layer(middleware::from_fn_borrowed(move |ctx: ToolCallContext<'_, BorrowedCfg>, next| {
-            let log = Arc::clone(&trace_borrowed);
-            Box::pin(async move {
-                log.lock().unwrap().push(format!("borrowed:{}", ctx.service.tag));
-                next.run(ctx).await
-            })
-        }))
-        .with_state(BorrowedCfg { tag: "alpha".into() });
+        let trace_borrowed = Arc::clone(&trace);
+        let inner = McpRouter::new()
+            .route("tag", tool!(read_tag))
+            .layer(middleware::from_fn_borrowed(
+                move |ctx: ToolCallContext<'_, BorrowedCfg>, next| {
+                    let log = Arc::clone(&trace_borrowed);
+                    Box::pin(async move {
+                        log.lock().unwrap().push(format!("borrowed:{}", ctx.service.tag));
+                        next.run(ctx).await
+                    })
+                },
+            ))
+            .with_state(BorrowedCfg { tag: "alpha".into() });
 
-    let trace_outer = Arc::clone(&trace);
-    let server = McpRouter::stateless()
-        .nest("mw", inner)
-        .layer(middleware::from_fn_with_state(Arc::clone(&trace), named_audit))
-        .layer(middleware::from_fn(move |ctx, next| {
-            let log = Arc::clone(&trace_outer);
-            async move {
-                log.lock().unwrap().push(format!("outer:{}", ctx.name));
-                next.run(ctx).await
-            }
-        }))
-        .into_server();
+        let trace_outer = Arc::clone(&trace);
+        let server = McpRouter::new()
+            .nest("mw", inner)
+            .layer(middleware::from_fn_with_state(Arc::clone(&trace), named_audit))
+            .layer(middleware::from_fn(move |ctx, next| {
+                let log = Arc::clone(&trace_outer);
+                async move {
+                    log.lock().unwrap().push(format!("outer:{}", ctx.name));
+                    next.run(ctx).await
+                }
+            }))
+            .into_server();
 
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("serve");
-        let _ = running.waiting().await;
-    });
-    let client = ().serve(client_io).await.expect("client");
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
 
-    let res = client.call_tool(CallToolRequestParams::new("mw.tag")).await.expect("mw.tag");
-    assert!(format!("{res:?}").contains("alpha"));
+        let res = client.call_tool(CallToolRequestParams::new("mw.tag")).await.expect("mw.tag");
+        assert!(format!("{res:?}").contains("alpha"));
 
-    let events = trace.lock().unwrap().clone();
-    assert_eq!(
-        events,
-        vec!["outer:mw.tag", "named:before:mw.tag", "borrowed:alpha", "named:after:mw.tag",]
-    );
+        let events = trace.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec!["outer:mw.tag", "named:before:mw.tag", "borrowed:alpha", "named:after:mw.tag",]
+        );
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn fallback_hook_handles_unregistered_tools_and_integrates_with_layer() {
-    use rmcp::{
-        ServiceExt,
-        handler::server::tool::ToolName,
-        model::{CallToolRequestParams, CallToolResult, ContentBlock},
-    };
-    use rmcp_router::middleware;
+    run_compat(async {
+        use rmcp::{
+            ServiceExt,
+            handler::server::tool::ToolName,
+            model::{CallToolRequestParams, CallToolResult, ContentBlock},
+        };
+        use rmcp_router::middleware;
 
-    async fn structured_not_found(ToolName(name): ToolName) -> CallToolResult {
-        CallToolResult::error(vec![ContentBlock::text(
-            serde_json::json!({
-                "code": "TOOL_NOT_AVAILABLE",
-                "tool": name,
-            })
-            .to_string(),
-        )])
-    }
+        async fn structured_not_found(ToolName(name): ToolName) -> CallToolResult {
+            CallToolResult::error(vec![ContentBlock::text(
+                serde_json::json!({
+                    "code": "TOOL_NOT_AVAILABLE",
+                    "tool": name,
+                })
+                .to_string(),
+            )])
+        }
 
-    let audited = Arc::new(AtomicUsize::new(0));
-    let audited_clone = Arc::clone(&audited);
+        let audited = Arc::new(AtomicUsize::new(0));
+        let audited_clone = Arc::clone(&audited);
 
-    let server = McpRouter::stateless()
-        .route("health.ping", tool!(ping))
-        .fallback(structured_not_found)
-        .layer(middleware::from_fn(move |ctx, next| {
-            let counter = Arc::clone(&audited_clone);
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                next.run(ctx).await
-            }
-        }))
-        .into_server();
+        let server = McpRouter::new()
+            .route("health.ping", tool!(ping))
+            .fallback(structured_not_found)
+            .layer(middleware::from_fn(move |ctx, next| {
+                let counter = Arc::clone(&audited_clone);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    next.run(ctx).await
+                }
+            }))
+            .into_server();
 
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("serve");
-        let _ = running.waiting().await;
-    });
-    let client = ().serve(client_io).await.expect("client");
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
 
-    let res = client
-        .call_tool(CallToolRequestParams::new("does.not.exist"))
-        .await
-        .expect("fallback should return structured tool error instead of protocol error");
-    assert_eq!(res.is_error, Some(true));
-    let text = format!("{res:?}");
-    assert!(text.contains("TOOL_NOT_AVAILABLE"));
-    assert!(text.contains("does.not.exist"));
-    assert_eq!(audited.load(Ordering::SeqCst), 1);
+        let res = client
+            .call_tool(CallToolRequestParams::new("does.not.exist"))
+            .await
+            .expect("fallback should return structured tool error instead of protocol error");
+        assert_eq!(res.is_error, Some(true));
+        let text = format!("{res:?}");
+        assert!(text.contains("TOOL_NOT_AVAILABLE"));
+        assert!(text.contains("does.not.exist"));
+        assert_eq!(audited.load(Ordering::SeqCst), 1);
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
 }
 
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() {
-    use rmcp::{
-        ServiceExt,
-        handler::server::tool::ToolName,
-        model::{CallToolRequestParams, CallToolResult, ContentBlock},
-    };
+    run_compat(async {
+        use rmcp::{
+            ServiceExt,
+            handler::server::tool::ToolName,
+            model::{CallToolRequestParams, CallToolResult, ContentBlock},
+        };
 
-    #[tool_fn(exposure = "code_mode_only")]
-    async fn doc_get() -> String {
-        "get".into()
-    }
+        #[tool_fn(exposure = "code_mode_only")]
+        async fn doc_get() -> String {
+            "get".into()
+        }
 
-    #[tool_fn(exposure = "code_mode_only")]
-    async fn doc_search() -> String {
-        "search".into()
-    }
+        #[tool_fn(exposure = "code_mode_only")]
+        async fn doc_search() -> String {
+            "search".into()
+        }
 
-    #[tool_fn(exposure = "code_mode_only")]
-    async fn bill_list() -> String {
-        "list".into()
-    }
+        #[tool_fn(exposure = "code_mode_only")]
+        async fn bill_list() -> String {
+            "list".into()
+        }
 
-    async fn tool_not_available(ToolName(name): ToolName) -> CallToolResult {
-        CallToolResult::error(vec![ContentBlock::text(format!("TOOL_NOT_AVAILABLE:{name}"))])
-    }
+        async fn tool_not_available(ToolName(name): ToolName) -> CallToolResult {
+            CallToolResult::error(vec![ContentBlock::text(format!("TOOL_NOT_AVAILABLE:{name}"))])
+        }
 
-    // Group 1: explicit `summary` + detailed `description`
-    let docs_group = McpRouter::new()
-        .summary("Document search and retrieval")
-        .description(
-            "Full routing rules for docs.\n\nPrerequisites: call doc_search before doc_get.",
-        )
-        .route("get", tool!(doc_get))
-        .route("search", tool!(doc_search));
+        // Group 1: explicit `summary` + detailed `description`
+        let docs_group = McpRouter::new()
+            .summary("Document search and retrieval")
+            .description(
+                "Full routing rules for docs.\n\nPrerequisites: call doc_search before doc_get.",
+            )
+            .route("get", tool!(doc_get))
+            .route("search", tool!(doc_search));
 
-    // Group 2: only multi-sentence `description` (summary auto-derived from first sentence)
-    let billing_group = McpRouter::new()
-        .description(
-            "Billing queries and invoices. Never mutate closed periods.\n\nExtra boundaries.",
-        )
-        .route("list", tool!(bill_list));
+        // Group 2: only multi-sentence `description` (summary auto-derived from first sentence)
+        let billing_group = McpRouter::new()
+            .description(
+                "Billing queries and invoices. Never mutate closed periods.\n\nExtra boundaries.",
+            )
+            .route("list", tool!(bill_list));
 
-    let router = McpRouter::stateless()
-        .instructions("HDI base instructions")
-        .nest("docs", docs_group)
-        .nest("billing", billing_group)
-        .fallback(tool_not_available);
+        let router = McpRouter::new()
+            .instructions("HDI base instructions")
+            .nest("docs", docs_group)
+            .nest("billing", billing_group)
+            .fallback(tool_not_available);
 
-    // 1. Default `into_codemode()` must NOT duplicate group summaries
-    let cm = router.clone().try_into_codemode_with(|b| b.browse_inline_limit(0)).expect("codemode");
-    let info = cm.get_info();
-    let instr = info.instructions.expect("instructions");
-    assert!(instr.contains("HDI base instructions"));
-    assert!(!instr.contains("Available tool groups:"), "router-side list must be suppressed");
-    assert_eq!(instr.matches("Document search and retrieval").count(), 1);
-    assert!(!instr.contains("Prerequisites: call doc_search"), "full description stays out of L0");
-    assert_eq!(instr.matches("Billing queries and invoices.").count(), 1);
-    assert!(!instr.contains("Never mutate closed periods"), "only first sentence derived for L0");
+        // 1. Default `into_codemode()` must NOT duplicate group summaries
+        let cm =
+            router.clone().try_into_codemode_with(|b| b.browse_inline_limit(0)).expect("codemode");
+        let info = cm.get_info();
+        let instr = info.instructions.expect("instructions");
+        assert!(instr.contains("HDI base instructions"));
+        assert!(!instr.contains("Available tool groups:"), "router-side list must be suppressed");
+        assert_eq!(instr.matches("Document search and retrieval").count(), 1);
+        assert!(
+            !instr.contains("Prerequisites: call doc_search"),
+            "full description stays out of L0"
+        );
+        assert_eq!(instr.matches("Billing queries and invoices.").count(), 1);
+        assert!(
+            !instr.contains("Never mutate closed periods"),
+            "only first sentence derived for L0"
+        );
 
-    // 2. Respects `router.inject_instructions(false)`
-    let cm_no_inject = router.clone().inject_instructions(false).into_codemode();
-    let instr_no_inject = cm_no_inject.get_info().instructions.expect("instructions");
-    assert!(instr_no_inject.contains("HDI base instructions"));
-    assert!(!instr_no_inject.contains("Document search and retrieval"));
+        // 2. Respects `router.inject_instructions(false)`
+        let cm_no_inject = router.clone().inject_instructions(false).into_codemode();
+        let instr_no_inject = cm_no_inject.get_info().instructions.expect("instructions");
+        assert!(instr_no_inject.contains("HDI base instructions"));
+        assert!(!instr_no_inject.contains("Document search and retrieval"));
 
-    // 3. End-to-end browse: root shows summaries only; entering `docs` shows full description;
-    //    unknown tool triggers fallback.
-    let (server_io, client_io) = tokio::io::duplex(8192);
-    let server_task = tokio::spawn(async move {
-        let running = cm.serve(server_io).await.expect("serve");
-        let _ = running.waiting().await;
-    });
-    let client = ().serve(client_io).await.expect("client");
+        // 3. End-to-end browse: root shows summaries only; entering `docs` shows full description;
+        //    unknown tool triggers fallback.
+        let (server_io, client_io) = tokio::io::duplex(8192);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
 
-    // Root browse
-    let root_res =
-        client.call_tool(CallToolRequestParams::new("search_tools")).await.expect("root browse");
-    let root_text = format!("{root_res:?}");
-    assert!(root_text.contains("Document search and retrieval"));
-    assert!(!root_text.contains("Prerequisites: call doc_search"));
-    assert!(root_text.contains("Billing queries and invoices."));
-    assert!(!root_text.contains("Never mutate closed periods"));
+        // Root browse
+        let root_res = client
+            .call_tool(CallToolRequestParams::new("search_tools"))
+            .await
+            .expect("root browse");
+        let root_text = format!("{root_res:?}");
+        assert!(root_text.contains("Document search and retrieval"));
+        assert!(!root_text.contains("Prerequisites: call doc_search"));
+        assert!(root_text.contains("Billing queries and invoices."));
+        assert!(!root_text.contains("Never mutate closed periods"));
 
-    // Drill into `docs` -> full description rendered
-    let mut docs_req = CallToolRequestParams::new("search_tools");
-    docs_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
-    let docs_res = client.call_tool(docs_req).await.expect("docs browse");
-    let docs_text = format!("{docs_res:?}");
-    assert!(docs_text.contains("Full routing rules for docs."));
-    assert!(docs_text.contains("Prerequisites: call doc_search before doc_get."));
+        // Drill into `docs` -> full description rendered
+        let mut docs_req = CallToolRequestParams::new("search_tools");
+        docs_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
+        let docs_res = client.call_tool(docs_req).await.expect("docs browse");
+        let docs_text = format!("{docs_res:?}");
+        assert!(docs_text.contains("Full routing rules for docs."));
+        assert!(docs_text.contains("Prerequisites: call doc_search before doc_get."));
 
-    // Unknown tool in CodeMode delegates to inner fallback
-    let missing_res = client
-        .call_tool(CallToolRequestParams::new("unknown.tool"))
-        .await
-        .expect("codemode fallback");
-    assert_eq!(missing_res.is_error, Some(true));
-    assert!(format!("{missing_res:?}").contains("TOOL_NOT_AVAILABLE:unknown.tool"));
+        // Unknown tool in CodeMode delegates to inner fallback
+        let missing_res = client
+            .call_tool(CallToolRequestParams::new("unknown.tool"))
+            .await
+            .expect("codemode fallback");
+        assert_eq!(missing_res.is_error, Some(true));
+        assert!(format!("{missing_res:?}").contains("TOOL_NOT_AVAILABLE:unknown.tool"));
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
 
-    // 4. Small-group inline browse also surfaces full group description
-    let cm_inline = router.into_codemode();
-    let (server_io2, client_io2) = tokio::io::duplex(8192);
-    let server_task2 = tokio::spawn(async move {
-        let running = cm_inline.serve(server_io2).await.expect("serve inline");
-        let _ = running.waiting().await;
-    });
-    let client2 = ().serve(client_io2).await.expect("client inline");
+        // 4. Small-group inline browse also surfaces full group description
+        let cm_inline = router.into_codemode();
+        let (server_io2, client_io2) = tokio::io::duplex(8192);
+        let server_task2 = spawn_server_task(async move {
+            let running = cm_inline.serve(server_io2).await.expect("serve inline");
+            let _ = running.waiting().await;
+        });
+        let client2 = ().serve(client_io2).await.expect("client inline");
 
-    let mut inline_req = CallToolRequestParams::new("search_tools");
-    inline_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
-    let inline_res = client2.call_tool(inline_req).await.expect("docs inline browse");
-    let inline_text = format!("{inline_res:?}");
-    assert!(inline_text.contains("Prerequisites: call doc_search before doc_get."));
-    assert!(inline_text.contains("declare namespace tools"));
+        let mut inline_req = CallToolRequestParams::new("search_tools");
+        inline_req.arguments = serde_json::json!({ "group": "docs" }).as_object().cloned();
+        let inline_res = client2.call_tool(inline_req).await.expect("docs inline browse");
+        let inline_text = format!("{inline_res:?}");
+        assert!(inline_text.contains("Prerequisites: call doc_search before doc_get."));
+        assert!(inline_text.contains("declare namespace tools"));
 
-    let _ = client2.cancel().await;
-    server_task2.abort();
+        let _ = client2.cancel().await;
+        server_task2.abort();
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn cohesive_tool_and_batch_tools_macro_registration() {
-    use rmcp::{ServiceExt, model::CallToolRequestParams};
-    use rmcp_router::tools;
+    run_compat(async {
+        use rmcp::{ServiceExt, model::CallToolRequestParams};
+        use rmcp_router::tools;
 
-    struct DemandState {
-        tenant: String,
-    }
+        struct DemandState {
+            tenant: String,
+        }
 
-    #[tool_fn]
-    async fn list_demands(state: &DemandState) -> String {
-        format!("list:{}", state.tenant)
-    }
+        #[tool_fn]
+        async fn list_demands(state: &DemandState) -> String {
+            format!("list:{}", state.tenant)
+        }
 
-    #[tool_fn(name = "get")]
-    async fn get_demand(state: &DemandState) -> String {
-        format!("get:{}", state.tenant)
-    }
+        #[tool_fn(name = "get")]
+        async fn get_demand(state: &DemandState) -> String {
+            format!("get:{}", state.tenant)
+        }
 
-    #[tool_fn(exposure = "direct")]
-    async fn health() -> String {
-        "ok".into()
-    }
+        #[tool_fn(exposure = "direct")]
+        async fn health() -> String {
+            "ok".into()
+        }
 
-    let demands = McpRouter::new()
-        .summary("Demand workflows")
-        .tools(tools![list_demands, get_demand, health])
-        .tools(tools![]) // empty batch compiles cleanly without type annotations
-        .with_state(DemandState { tenant: "acme".into() });
+        let demands = McpRouter::new()
+            .summary("Demand workflows")
+            .tools(tools![list_demands, get_demand, health])
+            .tools(tools![]) // empty batch compiles cleanly without type annotations
+            .with_state(DemandState { tenant: "acme".into() });
 
-    let server = McpRouter::stateless().tool(tool!(ping)).nest("demands", demands).into_server();
+        let server = McpRouter::new().tool(tool!(ping)).nest("demands", demands).into_server();
 
-    let names: Vec<String> = server.manifest().routes.iter().map(|r| r.path.clone()).collect();
-    assert_eq!(names, vec!["demands.get", "demands.health", "demands.list_demands", "ping"]);
+        let names: Vec<String> = server.manifest().routes.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(names, vec!["demands.get", "demands.health", "demands.list_demands", "ping"]);
 
-    let (server_io, client_io) = tokio::io::duplex(4096);
-    let server_task = tokio::spawn(async move {
-        let running = server.serve(server_io).await.expect("serve");
-        let _ = running.waiting().await;
-    });
-    let client = ().serve(client_io).await.expect("client");
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
 
-    let list_res = client
-        .call_tool(CallToolRequestParams::new("demands.list_demands"))
-        .await
-        .expect("demands.list_demands");
-    assert!(format!("{list_res:?}").contains("list:acme"));
+        let list_res = client
+            .call_tool(CallToolRequestParams::new("demands.list_demands"))
+            .await
+            .expect("demands.list_demands");
+        assert!(format!("{list_res:?}").contains("list:acme"));
 
-    let get_res =
-        client.call_tool(CallToolRequestParams::new("demands.get")).await.expect("demands.get");
-    assert!(format!("{get_res:?}").contains("get:acme"));
+        let get_res =
+            client.call_tool(CallToolRequestParams::new("demands.get")).await.expect("demands.get");
+        assert!(format!("{get_res:?}").contains("get:acme"));
 
-    let ping_res = client.call_tool(CallToolRequestParams::new("ping")).await.expect("ping");
-    assert!(format!("{ping_res:?}").contains("pong"));
+        let ping_res = client.call_tool(CallToolRequestParams::new("ping")).await.expect("ping");
+        assert!(format!("{ping_res:?}").contains("pong"));
 
-    let _ = client.cancel().await;
-    server_task.abort();
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
 }
 
 #[test]
@@ -928,7 +1010,7 @@ fn tool_fn_output_shorthand_generates_output_schema() {
         CallToolResult::success(vec![])
     }
 
-    let server = McpRouter::stateless()
+    let server = McpRouter::new()
         .tools(rmcp_router::tools![lookup_university, lookup_university_str])
         .into_server();
 
@@ -945,6 +1027,7 @@ fn tool_fn_output_shorthand_generates_output_schema() {
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn search_keywords_boost_bm25f_without_polluting_wire_metadata() {
+    run_compat(async {
     use rmcp::{ServiceExt, model::CallToolRequestParams};
 
     /// Search institutional records in the catalog.
@@ -962,7 +1045,7 @@ async fn search_keywords_boost_bm25f_without_polluting_wire_metadata() {
         "g1".into()
     }
 
-    let router = McpRouter::stateless()
+    let router = McpRouter::new()
         .tools(rmcp_router::tools![university_search, generic_catalog_search]);
 
     // 1. Manifest carries search_keywords, while MCP wire Tool description & _meta remain clean.
@@ -984,7 +1067,7 @@ async fn search_keywords_boost_bm25f_without_polluting_wire_metadata() {
     // 2. BM25F ranks university_search #1 for English keyword alias.
     let cm = router.into_codemode();
     let (server_io, client_io) = tokio::io::duplex(8192);
-    let server_task = tokio::spawn(async move {
+    let server_task = spawn_server_task(async move {
         let running = cm.serve(server_io).await.expect("serve codemode");
         let _ = running.waiting().await;
     });
@@ -1023,4 +1106,2143 @@ async fn search_keywords_boost_bm25f_without_polluting_wire_metadata() {
 
     let _ = client.cancel().await;
     server_task.abort();
+
+    }).await;
+}
+
+// ===========================================================================
+// Edge-case & Code Mode tests
+// ===========================================================================
+
+use rmcp::model::Tool;
+
+#[cfg(feature = "codemode")]
+use rmcp::ServiceExt;
+#[cfg(feature = "codemode")]
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+#[cfg(feature = "codemode")]
+use rmcp_router::codemode::{
+    Catalog, CodeExecutor, CodeMode, CodeModeConfig, ExecutionConfig, ExecutionErrorKind,
+    MetaToolsConfig, QuickJsExecutor, ToolBinding, ToolInvokeError, ToolInvoker, ValidationError,
+    runtime::preprocess::preprocess_code,
+    schema::{TsGenOptions, find_dangling_refs, generate_dts},
+};
+#[cfg(feature = "codemode")]
+use serde_json::{Map, Value, json};
+#[cfg(feature = "codemode")]
+use std::time::Duration;
+#[cfg(feature = "codemode")]
+use tokio_util::sync::CancellationToken;
+
+async fn ok_handler() -> String {
+    "ok".to_string()
+}
+
+fn bare_tool(name: &str, desc: &str) -> Tool {
+    Tool::new(
+        name.to_string(),
+        desc.to_string(),
+        rmcp::handler::server::common::schema_for_empty_input(),
+    )
+}
+
+fn read_only_annotations() -> ToolAnnotations {
+    ToolAnnotations::new().read_only(true).destructive(false)
+}
+
+#[test]
+fn annotations_applied_after_route_registration_backfills_existing_routes() {
+    let mut leaf_ann = ToolAnnotations::new();
+    leaf_ann.idempotent_hint = Some(true);
+
+    let router: McpRouter<()> = McpRouter::new()
+        .route("plain", (bare_tool("plain", "Plain tool"), ok_handler))
+        .route(
+            "annotated",
+            (bare_tool("annotated", "Annotated tool").annotate(leaf_ann), ok_handler),
+        )
+        // Applied AFTER routes are registered (order-independent, matching `.exposure()`).
+        .annotations(read_only_annotations());
+
+    let manifest = router.manifest();
+    let plain = manifest.routes.iter().find(|r| r.tool.name.as_ref() == "plain").unwrap();
+    let annotated = manifest.routes.iter().find(|r| r.tool.name.as_ref() == "annotated").unwrap();
+
+    let plain_ann = plain.tool.annotations.as_ref().expect("plain should inherit annotations");
+    assert_eq!(plain_ann.read_only_hint, Some(true));
+    assert_eq!(plain_ann.destructive_hint, Some(false));
+
+    let ann = annotated.tool.annotations.as_ref().expect("annotated should merge annotations");
+    assert_eq!(ann.read_only_hint, Some(true));
+    assert_eq!(ann.idempotent_hint, Some(true), "explicit leaf field must be preserved");
+}
+
+#[test]
+fn try_nest_preserves_existing_group_defaults_when_merging_prefix() {
+    let first: McpRouter<()> = McpRouter::new()
+        .annotations(read_only_annotations())
+        .exposure(Exposure::ALL)
+        .summary("GitHub operations")
+        .route("list", (bare_tool("list", "List items"), ok_handler));
+
+    let second: McpRouter<()> =
+        McpRouter::new().route("get", (bare_tool("get", "Get item"), ok_handler));
+
+    // Nesting a second sub-router under the same prefix without defaults must not wipe the first's.
+    let router = McpRouter::new().nest("github", first).nest("github", second);
+
+    let manifest = router.manifest();
+    let list_route =
+        manifest.routes.iter().find(|r| r.tool.name.as_ref() == "github.list").unwrap();
+    assert_eq!(list_route.tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
+    assert_eq!(list_route.exposure, Some(Exposure::ALL));
+    assert!(manifest.groups.iter().any(|g| g.path == "github" && g.summary.is_some()));
+}
+
+#[test]
+fn separator_custom_empty_or_whitespace_is_rejected() {
+    let empty_err = McpRouter::<()>::new()
+        .separator(Separator::Custom(""))
+        .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+        .try_into_tool_router()
+        .unwrap_err();
+    assert!(matches!(empty_err, RouterError::InvalidSeparator { separator: "" }));
+
+    let ws_err = McpRouter::<()>::new()
+        .separator(Separator::Custom(" "))
+        .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+        .try_into_tool_router()
+        .unwrap_err();
+    assert!(matches!(ws_err, RouterError::InvalidSeparator { separator: " " }));
+}
+
+#[test]
+fn summarize_description_preserves_inline_code_and_versions() {
+    let router: McpRouter<()> = McpRouter::new()
+        .nest(
+            "github",
+            McpRouter::new()
+                .description(
+                    "Manage `github.prs` via API v2.0 (e.g. reviews and merges). Second sentence here.",
+                )
+                .route("list", (bare_tool("list", "List PRs"), ok_handler)),
+        )
+        .nest(
+            "cn",
+            McpRouter::new()
+                .description("管理 `github.prs` 和版本 v2.0 仓库。第二句话不应出现在摘要中。")
+                .route("list", (bare_tool("list", "List"), ok_handler)),
+        )
+        .nest(
+            "unmatched",
+            McpRouter::new()
+                .description("Use ` alone. More.")
+                .route("list", (bare_tool("list", "List"), ok_handler)),
+        );
+
+    let manifest = router.manifest();
+    let gh = manifest.groups.iter().find(|g| g.path == "github").unwrap();
+    assert_eq!(
+        gh.effective_summary().as_deref(),
+        Some("Manage `github.prs` via API v2.0 (e.g. reviews and merges).")
+    );
+
+    let cn = manifest.groups.iter().find(|g| g.path == "cn").unwrap();
+    assert_eq!(cn.effective_summary().as_deref(), Some("管理 `github.prs` 和版本 v2.0 仓库。"));
+
+    let unmatched = manifest.groups.iter().find(|g| g.path == "unmatched").unwrap();
+    assert_eq!(unmatched.effective_summary().as_deref(), Some("Use ` alone."));
+}
+
+#[test]
+fn macro_preserves_doc_paragraphs_indentation_and_supports_generics() {
+    /// First paragraph describing the tool.
+    ///
+    /// Second paragraph with an indented list:
+    ///   - item one
+    ///   - item two
+    #[tool_fn]
+    async fn doc_paragraphs() -> String {
+        "ok".to_string()
+    }
+
+    let (spec, _) = tool!(doc_paragraphs);
+    assert_eq!(
+        spec.tool.description.as_deref(),
+        Some(
+            "First paragraph describing the tool.\n\nSecond paragraph with an indented list:\n  - item one\n  - item two"
+        )
+    );
+
+    trait LabelProvider: Send + Sync + 'static {
+        fn label(&self) -> &str;
+    }
+
+    struct MyState {
+        label: String,
+    }
+
+    impl LabelProvider for MyState {
+        fn label(&self) -> &str {
+            &self.label
+        }
+    }
+
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct EchoArgs {
+        msg: String,
+    }
+
+    #[tool_fn]
+    async fn generic_echo<S: LabelProvider>(
+        state: &S,
+        Parameters(args): Parameters<EchoArgs>,
+    ) -> String {
+        format!("{}: {}", state.label(), args.msg)
+    }
+
+    let router: McpRouter<()> = McpRouter::<MyState>::new()
+        .tool(tool!(generic_echo::<MyState>))
+        .with_state(MyState { label: "srv".to_string() });
+
+    let manifest = router.manifest();
+    assert_eq!(manifest.routes.len(), 1);
+    assert_eq!(manifest.routes[0].tool.name.as_ref(), "generic_echo");
+}
+
+// ===========================================================================
+// Code Mode regression tests
+// ===========================================================================
+
+#[cfg(feature = "codemode")]
+struct AddInvoker;
+
+#[cfg(feature = "codemode")]
+impl ToolInvoker for AddInvoker {
+    fn invoke<'a>(
+        &'a self,
+        mcp_tool_name: &'a str,
+        arguments: Option<Map<String, Value>>,
+    ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+        let name = mcp_tool_name.to_string();
+        Box::pin(async move {
+            if name == "math.add" {
+                let map = arguments.unwrap_or_default();
+                let a = map.get("a").and_then(Value::as_i64).unwrap_or(0);
+                let b = map.get("b").and_then(Value::as_i64).unwrap_or(0);
+                Ok(json!({ "sum": a + b }))
+            } else {
+                Err(ToolInvokeError {
+                    kind: ExecutionErrorKind::ToolError,
+                    message: format!("unknown tool {name}"),
+                })
+            }
+        })
+    }
+}
+
+#[cfg(feature = "codemode")]
+fn add_binding() -> ToolBinding {
+    ToolBinding {
+        mcp_name: "math.add".to_string(),
+        path_segments: vec!["tools".to_string(), "math".to_string(), "add".to_string()],
+        annotations: Some(read_only_annotations()),
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_dag_shared_references_serialize_without_false_circular() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+
+    let dag_out = executor
+        .execute(
+            "const shared = { x: 1, nested: [2, 3] }; return { a: shared, b: shared, list: [shared, shared] };",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(dag_out.ok, "DAG serialization failed: {:?}", dag_out.error);
+    assert_eq!(
+        dag_out.result,
+        json!({
+            "a": { "x": 1, "nested": [2, 3] },
+            "b": { "x": 1, "nested": [2, 3] },
+            "list": [
+                { "x": 1, "nested": [2, 3] },
+                { "x": 1, "nested": [2, 3] }
+            ]
+        })
+    );
+
+    let cycle_out = executor
+        .execute(
+            "const c = { name: 'loop' }; c.self = c; return c;",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(cycle_out.ok, "Cycle serialization failed: {:?}", cycle_out.error);
+    assert_eq!(cycle_out.result, json!({ "name": "loop", "self": "[Circular]" }));
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_survives_user_mutating_builtins_and_validates_non_object_tool_args() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+    let bindings = vec![add_binding()];
+
+    // 1. User clobbers global built-ins before calling tool, console.log, and returning.
+    let clobber_out = executor
+        .execute(
+            r#"
+            globalThis.JSON = null;
+            globalThis.Error = null;
+            globalThis.WeakSet = null;
+            globalThis.Object = null;
+            globalThis.Array = null;
+            const res = await tools.math.add({ a: 10, b: 32 });
+            console.log("computed", res);
+            return res;
+            "#,
+            &bindings,
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(clobber_out.ok, "Expected success despite clobbered globals: {:?}", clobber_out.error);
+    assert_eq!(clobber_out.result, json!({ "sum": 42 }));
+    assert_eq!(clobber_out.logs.len(), 1);
+
+    // 2. Passing function / array / primitive to a tool produces RuntimeError (not Internal).
+    for bad_call in [
+        "return await tools.math.add(() => {});",
+        "return await tools.math.add([1, 2]);",
+        "return await tools.math.add(123);",
+    ] {
+        let out = executor
+            .execute(bad_call, &bindings, Arc::new(AddInvoker), &cfg, CancellationToken::new())
+            .await;
+        assert!(!out.ok);
+        let err = out.error.expect("expected error");
+        assert_eq!(err.kind, ExecutionErrorKind::RuntimeError, "for call: {bad_call}");
+        assert!(
+            err.message.contains("expects an object argument"),
+            "unexpected message for {bad_call}: {}",
+            err.message
+        );
+    }
+
+    // 3. Empty bindings still define frozen `globalThis.tools`.
+    let empty_out = executor
+        .execute(
+            "return { kind: typeof tools, frozen: Object.isFrozen(tools), keys: Object.keys(tools) };",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(empty_out.ok, "Empty bindings failed: {:?}", empty_out.error);
+    assert_eq!(empty_out.result, json!({ "kind": "object", "frozen": true, "keys": [] }));
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn preprocess_handles_braces_in_template_strings_and_strips_ts_in_interpolations() {
+    let src = r#"const obj: Record<string, string> = { "}": "brace" };
+const val: unknown = 41;
+const msg: string = `${obj["}"]} => ${(val as number) + 1}`;
+return msg;"#;
+
+    let processed = preprocess_code(src, true);
+    assert_eq!(processed.lines().count(), src.lines().count(), "line numbers must be preserved");
+    assert!(
+        processed.contains(r#"${obj["}"]}"#),
+        "brace inside string in template broke scanning: {processed}"
+    );
+    assert!(
+        !processed.contains("as number"),
+        "TS `as number` inside interpolation was not stripped: {processed}"
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_cross_tool_defs_self_root_and_json_pointer_escape() {
+    // Two tools in the same namespace both define `$defs.Wrapper` pointing to `#/$defs/Inner`,
+    // but Tool A's `Inner` is `string` and Tool B's `Inner` is `number`.
+    let schema_a: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "wrap": { "$ref": "#/$defs/Wrapper" }
+        },
+        "required": ["wrap"],
+        "$defs": {
+            "Wrapper": {
+                "type": "object",
+                "properties": { "val": { "$ref": "#/$defs/Inner" } },
+                "required": ["val"]
+            },
+            "Inner": { "type": "string" }
+        }
+    }))
+    .unwrap();
+
+    let schema_b: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "wrap": { "$ref": "#/$defs/Wrapper" }
+        },
+        "required": ["wrap"],
+        "$defs": {
+            "Wrapper": {
+                "type": "object",
+                "properties": { "val": { "$ref": "#/$defs/Inner" } },
+                "required": ["val"]
+            },
+            "Inner": { "type": "number" }
+        }
+    }))
+    .unwrap();
+
+    // Schema with self-root `"#"` and JSON Pointer escaped key `"a/b~c"`.
+    let schema_c: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "next": { "$ref": "#" },
+            "meta": { "$ref": "#/$defs/a~1b~0c" }
+        },
+        "$defs": {
+            "a/b~c": {
+                "type": "object",
+                "properties": { "flag": { "type": "boolean" } },
+                "required": ["flag"]
+            }
+        }
+    }))
+    .unwrap();
+
+    assert!(
+        find_dangling_refs(&schema_c).is_empty(),
+        "self-root and escaped JSON pointer must resolve"
+    );
+
+    let tool_a = Tool::new("ns.alpha", "Alpha", Arc::new(schema_a));
+    let tool_b = Tool::new("ns.beta", "Beta", Arc::new(schema_b));
+    let tool_c = Tool::new("ns.gamma", "Gamma", Arc::new(schema_c));
+
+    let dts = generate_dts(&[&tool_a, &tool_b, &tool_c], &TsGenOptions::default());
+
+    assert!(dts.contains("export interface Wrapper"), "missing first Wrapper:\n{dts}");
+    assert!(
+        dts.contains("export interface BetaWrapper"),
+        "second tool's structurally distinct Wrapper must not be falsely deduplicated:\n{dts}"
+    );
+    assert!(
+        dts.contains("next?: GammaInput;"),
+        "self-root `#` should resolve to GammaInput:\n{dts}"
+    );
+    assert!(
+        dts.contains("flag: boolean;"),
+        "escaped JSON pointer `$defs/a/b~c` should resolve:\n{dts}"
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_handles_aliases_shared_dags_and_reference_siblings() {
+    let alias_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/A" } },
+        "$defs": {
+            "A": { "$ref": "#/$defs/B" },
+            "B": { "type": "string" }
+        }
+    }))
+    .unwrap();
+    let alias_tool = Tool::new("ns.alias", "Alias", Arc::new(alias_schema));
+    let alias_dts = generate_dts(&[&alias_tool], &TsGenOptions::default());
+    assert!(alias_dts.contains("export type B = string;"), "missing B alias:\n{alias_dts}");
+    assert!(alias_dts.contains("export type A = B;"), "alias should reference B:\n{alias_dts}");
+    assert!(!alias_dts.contains("export type A = A;"), "self alias generated:\n{alias_dts}");
+
+    let sibling_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "$defs": {
+            "Leaf": { "type": "string" },
+            "A": {
+                "type": "object",
+                "properties": { "v": { "$ref": "#/$defs/Leaf", "nullable": true } },
+                "required": ["v"]
+            },
+            "B": {
+                "type": "object",
+                "properties": { "v": { "$ref": "#/$defs/Leaf" } },
+                "required": ["v"]
+            }
+        }
+    }))
+    .unwrap();
+    let sibling_tool = Tool::new("ns.siblings", "Siblings", Arc::new(sibling_schema));
+    let sibling_dts = generate_dts(&[&sibling_tool], &TsGenOptions::default());
+    assert!(sibling_dts.contains("export interface A"), "missing nullable A:\n{sibling_dts}");
+    assert!(sibling_dts.contains("export interface B"), "B incorrectly reused A:\n{sibling_dts}");
+    assert!(sibling_dts.contains("v: Leaf | null;"), "lost reference nullability:\n{sibling_dts}");
+    assert!(
+        sibling_dts.contains("v: Leaf;"),
+        "incorrectly transferred nullability:\n{sibling_dts}"
+    );
+
+    let nested_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "oneOf": [{
+            "type": "object",
+            "properties": { "x": { "type": ["string", "null", "number"] } }
+        }],
+        "nullable": true
+    }))
+    .unwrap();
+    let nested_tool = Tool::new("ns.nested", "Nested", Arc::new(nested_schema));
+    let nested_dts = generate_dts(&[&nested_tool], &TsGenOptions::default());
+    assert!(
+        nested_dts.contains("export type NestedInput = { x?: string | null | number } | null;"),
+        "nested null suppressed outer nullability:\n{nested_dts}"
+    );
+
+    let recursive_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "node": { "$ref": "#/$defs/Node" } },
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": { "next": { "$ref": "#/$defs/Node", "nullable": true } }
+            }
+        }
+    }))
+    .unwrap();
+    let recursive_tool = Tool::new("ns.recursive", "Recursive", Arc::new(recursive_schema));
+    let recursive_dts = generate_dts(&[&recursive_tool], &TsGenOptions::default());
+    assert!(
+        recursive_dts.contains("next?: Node | null;"),
+        "recursive object definition regressed:\n{recursive_dts}"
+    );
+
+    let mut definitions = serde_json::Map::new();
+    definitions.insert("D0".to_string(), json!({ "type": "string" }));
+    for depth in 1..=24 {
+        definitions.insert(
+            format!("D{depth}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": { "$ref": format!("#/$defs/D{}", depth - 1) },
+                    "right": { "$ref": format!("#/$defs/D{}", depth - 1) }
+                }
+            }),
+        );
+    }
+    let dag_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/D24" } },
+        "$defs": Value::Object(definitions)
+    }))
+    .unwrap();
+    let dag_tool = Tool::new("ns.dag", "DAG", Arc::new(dag_schema));
+    let dag_dts = generate_dts(&[&dag_tool], &TsGenOptions::default());
+    assert!(dag_dts.contains("export interface D24"), "missing shared DAG root:\n{dag_dts}");
+    assert!(dag_dts.contains("export type D0 = string;"), "missing shared DAG leaf:\n{dag_dts}");
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_preserves_literal_and_nullable_semantics_and_bounds_cycles() {
+    let nullable_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "required": ["a", "b"],
+        "$defs": {
+            "Leaf": {
+                "type": "object",
+                "properties": { "value": { "type": "string" } },
+                "nullable": true
+            },
+            "A": {
+                "type": "object",
+                "properties": { "x": { "$ref": "#/$defs/Leaf" } },
+                "required": ["x"]
+            },
+            "B": {
+                "type": "object",
+                "properties": {
+                    "x": {
+                        "type": "object",
+                        "properties": { "value": { "type": "string" } },
+                        "nullable": true
+                    }
+                },
+                "required": ["x"]
+            }
+        }
+    }))
+    .unwrap();
+    let nullable_tool =
+        Tool::new("ns.nullable_objects", "Nullable objects", Arc::new(nullable_schema));
+    let nullable_dts = generate_dts(&[&nullable_tool], &TsGenOptions::default());
+    assert!(
+        nullable_dts.contains("export type Leaf = { value?: string } | null;"),
+        "nullable object was hoisted without nullability:\n{nullable_dts}"
+    );
+
+    let literal_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/A" },
+            "b": { "$ref": "#/$defs/B" }
+        },
+        "$defs": {
+            "Leaf": { "type": "string" },
+            "A": { "const": { "$ref": "#/$defs/Leaf" } },
+            "B": { "const": { "type": "string" } }
+        }
+    }))
+    .unwrap();
+    let literal_tool = Tool::new("ns.literal_refs", "Literal refs", Arc::new(literal_schema));
+    let literal_dts = generate_dts(&[&literal_tool], &TsGenOptions::default());
+    assert!(literal_dts.contains("export type A"), "missing literal A:\n{literal_dts}");
+    assert!(literal_dts.contains("export type B"), "literal B reused A:\n{literal_dts}");
+
+    let mut definitions = serde_json::Map::new();
+    definitions.insert(
+        "D0".to_string(),
+        json!({
+            "type": "object",
+            "properties": { "next": { "$ref": "#/$defs/D0", "nullable": true } }
+        }),
+    );
+    for depth in 1..=24 {
+        definitions.insert(
+            format!("D{depth}"),
+            json!({
+                "type": "object",
+                "properties": {
+                    "left": { "$ref": format!("#/$defs/D{}", depth - 1) },
+                    "right": { "$ref": format!("#/$defs/D{}", depth - 1) }
+                }
+            }),
+        );
+    }
+    let cyclic_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "value": { "$ref": "#/$defs/D24" } },
+        "$defs": Value::Object(definitions)
+    }))
+    .unwrap();
+    let cyclic_tool = Tool::new("ns.cyclic_dag", "Cyclic DAG", Arc::new(cyclic_schema));
+    let cyclic_dts = generate_dts(&[&cyclic_tool], &TsGenOptions::default());
+    assert!(cyclic_dts.contains("export interface D24"), "missing cyclic DAG root");
+    assert!(cyclic_dts.contains("next?: D0 | null;"), "lost recursive declaration:\n{cyclic_dts}");
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn codemode_validates_meta_tool_name_collisions_and_empty_names() {
+    // 1. Registered tool named `search_tools` collides with default search meta-tool.
+    let err = McpRouter::<()>::new()
+        .route("search_tools", (bare_tool("search_tools", "Collides"), ok_handler))
+        .try_into_codemode()
+        .err()
+        .expect("expected validation error");
+
+    match err {
+        RouterError::CodeModeValidation { errors: errs } => {
+            assert!(
+                errs.iter().any(|e| matches!(
+                    e,
+                    ValidationError::InvalidMetaToolName { name, .. } if name == "search_tools"
+                )),
+                "expected InvalidMetaToolName for search_tools, got: {errs:?}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+
+    // 2. Identical search_tool_name and execute_tool_name.
+    let cfg = CodeModeConfig::builder()
+        .meta_tools({
+            let mut meta = MetaToolsConfig::default();
+            meta.search_tool_name = "run".to_string();
+            meta.execute_tool_name = "run".to_string();
+            meta
+        })
+        .build();
+    let err2 = McpRouter::<()>::new()
+        .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+        .try_into_codemode_with(|b| b.config(cfg))
+        .err()
+        .expect("expected validation error for duplicate meta-tool names");
+    match err2 {
+        RouterError::CodeModeValidation { errors: errs } => {
+            assert!(
+                errs.iter().any(|e| matches!(e, ValidationError::InvalidMetaToolName { .. })),
+                "expected InvalidMetaToolName, got: {errs:?}"
+            );
+        }
+        other => panic!("unexpected error: {other}"),
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_policy_filters_search_browse_and_instructions_and_supports_globs_and_root() {
+    run_compat(async {
+        let mut destructive = ToolAnnotations::new();
+        destructive.destructive_hint = Some(true);
+
+        let router: McpRouter<()> = McpRouter::new()
+            .nest(
+                "github",
+                McpRouter::new().summary("GitHub tools").nest(
+                    "pr",
+                    McpRouter::new()
+                        .route(
+                            "list",
+                            (
+                                bare_tool("list", "List pull requests")
+                                    .annotate(read_only_annotations()),
+                                ok_handler,
+                            ),
+                        )
+                        .route(
+                            "delete",
+                            (
+                                bare_tool("delete", "Delete pull request permanently")
+                                    .annotate(destructive.clone()),
+                                ok_handler,
+                            ),
+                        ),
+                ),
+            )
+            .nest(
+                "admin",
+                McpRouter::new().summary("Admin destructive tools").route(
+                    "wipe",
+                    (bare_tool("wipe", "Wipe database").annotate(destructive), ok_handler),
+                ),
+            );
+
+        let cfg = CodeModeConfig::builder()
+            .execution(ExecutionConfig::builder().read_only_only(true).build())
+            .build();
+
+        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+
+        // 1. L0 instructions must omit `admin` because all its tools are blocked by read_only_only.
+        let info = cm.get_info();
+        let instr = info.instructions.as_deref().unwrap_or_default();
+        assert!(instr.contains("`github`"), "github should appear in instructions: {instr}");
+        assert!(
+            !instr.contains("`admin`"),
+            "blocked group `admin` should be hidden from instructions: {instr}"
+        );
+
+        // 2. End-to-end search_tools tests via duplex transport.
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        // 2a. Keyword search for "wipe" or "delete" returns 0 hits under read_only_only.
+        let search_blocked =
+            client
+                .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                    serde_json::from_value(json!({ "query": "wipe delete" })).unwrap(),
+                ))
+                .await
+                .expect("search_tools");
+        let blocked_text = search_blocked.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            !blocked_text.contains("admin.wipe"),
+            "blocked tool leaked into search: {blocked_text}"
+        );
+        assert!(
+            !blocked_text.contains("github.pr.delete"),
+            "blocked tool leaked into search: {blocked_text}"
+        );
+
+        // 2b. Intermediate glob `*.pr` works in BM25F search mode (with query).
+        let glob_search = client
+            .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                serde_json::from_value(json!({ "group": "*.pr", "query": "pull" })).unwrap(),
+            ))
+            .await
+            .expect("glob search");
+        let glob_text = glob_search.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            glob_text.contains("github.pr.list"),
+            "glob `*.pr` should match github.pr.list: {glob_text}"
+        );
+
+        // 2c. Exact root namespace `group: "tools"` works in browse mode.
+        let root_browse = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(serde_json::from_value(json!({ "group": "tools" })).unwrap()),
+            )
+            .await
+            .expect("root browse");
+        let root_text = root_browse.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            root_text.contains("export function list()"),
+            "exact root `tools` should browse root: {root_text}"
+        );
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn codemode_new_wrapping_into_server_does_not_duplicate_l0_instructions() {
+    let router: McpRouter<()> = McpRouter::new().nest(
+        "billing",
+        McpRouter::new()
+            .summary("Billing operations")
+            .route("list", (bare_tool("list", "List invoices"), ok_handler)),
+    );
+
+    let cm = CodeMode::new(router.into_server());
+    let instr = cm.get_info().instructions.unwrap_or_default();
+    let count = instr.matches("Billing operations").count();
+    assert_eq!(count, 1, "L0 group overview should not be duplicated in instructions:\n{instr}");
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_browse_preserves_summary_and_description_across_collapsed_groups() {
+    run_compat(async {
+        let mut leaf_router: McpRouter<()> = McpRouter::new();
+        for i in 0..8 {
+            let name = format!("op_{i}");
+            leaf_router =
+                leaf_router.route(name.clone(), (bare_tool(&name, "Operation tool"), ok_handler));
+        }
+
+        let router = McpRouter::new()
+            .nest(
+                "org",
+                McpRouter::new()
+                    .summary("Organization root summary")
+                    .description("Detailed organization guide for all org tools.")
+                    .nest("repo", leaf_router),
+            )
+            .nest("other", McpRouter::new().route("ping", (bare_tool("ping", "Ping"), ok_handler)));
+
+        let cm = router.try_into_codemode().expect("valid codemode");
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        // Root browse collapses `org` -> `org.repo`, should still display `org`'s summary.
+        let root_res = client
+            .call_tool(CallToolRequestParams::new("search_tools"))
+            .await
+            .expect("root browse");
+        let root_text = root_res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            root_text.contains("Organization root summary"),
+            "collapsed child group should fall back to pre-collapse summary:\n{root_text}"
+        );
+
+        // Drilling into `org` collapses to `org.repo`, should still display `org`'s description.
+        let org_res = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(serde_json::from_value(json!({ "group": "org" })).unwrap()),
+            )
+            .await
+            .expect("org browse");
+        let org_text = org_res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            org_text.contains("Detailed organization guide"),
+            "collapsed level should fall back to pre-collapse description:\n{org_text}"
+        );
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_execute_timeout_cancels_inner_tool_context_token() {
+    run_compat(async {
+    let captured_ct: Arc<std::sync::Mutex<Option<CancellationToken>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let captured_clone = Arc::clone(&captured_ct);
+
+    let router: McpRouter<()> = McpRouter::new().nest(
+        "slow",
+        McpRouter::new().route(
+            "hang",
+            (
+                bare_tool("hang", "Hangs until cancelled"),
+                move |ctx: rmcp::service::RequestContext<rmcp::RoleServer>| {
+                    let slot = Arc::clone(&captured_clone);
+                    async move {
+                        *slot.lock().unwrap() = Some(ctx.ct.clone());
+                        ctx.ct.cancelled().await;
+                        CallToolResult::success(vec![ContentBlock::text("cancelled")])
+                    }
+                },
+            ),
+        ),
+    );
+
+    let cfg = CodeModeConfig::builder()
+        .execution(ExecutionConfig::builder().timeout(Duration::from_millis(80)).build())
+        .build();
+
+    let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = spawn_server_task(async move {
+        let running = cm.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let res = client
+        .call_tool(CallToolRequestParams::new("execute_code").with_arguments(
+            serde_json::from_value(json!({ "code": "return await tools.slow.hang();" })).unwrap(),
+        ))
+        .await
+        .expect("execute_code");
+    assert_eq!(res.is_error, Some(true));
+
+    let inner_ct = captured_ct
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("inner tool should have started and captured its CancellationToken");
+    assert!(
+        inner_ct.is_cancelled(),
+        "inner tool's RequestContext CancellationToken should be cancelled on execute_code timeout"
+    );
+
+    client.cancel().await.expect("cancel");
+    server_task.await.expect("join");
+
+    }).await;
+}
+
+// ===========================================================================
+// Deep-review edge-case tests (Groups A-D)
+// ===========================================================================
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_dropping_execute_future_aborts_inflight_tool_task() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct DropTrackInvoker {
+        started: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+        dropped_notify: Arc<Notify>,
+    }
+
+    struct DropFlag {
+        flag: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl ToolInvoker for DropTrackInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _mcp_tool_name: &'a str,
+            _arguments: Option<Map<String, Value>>,
+        ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+            let started = Arc::clone(&self.started);
+            let dropped = Arc::clone(&self.dropped);
+            let dropped_notify = Arc::clone(&self.dropped_notify);
+            Box::pin(async move {
+                let _guard = DropFlag { flag: dropped, notify: dropped_notify };
+                started.notify_one();
+                std::future::pending::<()>().await;
+                Ok(Value::Null)
+            })
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_notify = Arc::new(Notify::new());
+    let invoker = Arc::new(DropTrackInvoker {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+        dropped_notify: Arc::clone(&dropped_notify),
+    });
+
+    let binding = ToolBinding {
+        mcp_name: "slow.hang".to_string(),
+        path_segments: vec!["tools".to_string(), "slow".to_string(), "hang".to_string()],
+        annotations: Some(read_only_annotations()),
+    };
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::builder().timeout(Duration::from_secs(10)).build();
+
+    let bindings = [binding];
+    let mut exec_fut = executor.execute(
+        "return await tools.slow.hang();",
+        &bindings,
+        invoker,
+        &cfg,
+        CancellationToken::new(),
+    );
+
+    // Poll until the inner tool has started, then drop `exec_fut` without cancelling the token.
+    tokio::select! {
+        _ = &mut exec_fut => panic!("pending tool unexpectedly completed"),
+        () = started.notified() => {}
+    }
+    drop(exec_fut);
+
+    if !dropped.load(Ordering::SeqCst) {
+        tokio::time::timeout(Duration::from_secs(2), dropped_notify.notified())
+            .await
+            .expect("dropping QuickJsExecutor::execute future must abort in-flight tool task");
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_unawaited_tool_call_does_not_stall_until_deadline() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
+
+    struct FireAndForgetInvoker {
+        started: Arc<AtomicBool>,
+        started_notify: Arc<Notify>,
+        dropped: Arc<AtomicBool>,
+        dropped_notify: Arc<Notify>,
+    }
+
+    struct DropFlag {
+        flag: Arc<AtomicBool>,
+        notify: Arc<Notify>,
+    }
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.flag.store(true, Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl ToolInvoker for FireAndForgetInvoker {
+        fn invoke<'a>(
+            &'a self,
+            mcp_tool_name: &'a str,
+            _arguments: Option<Map<String, Value>>,
+        ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+            let started = Arc::clone(&self.started);
+            let started_notify = Arc::clone(&self.started_notify);
+            let dropped = Arc::clone(&self.dropped);
+            let dropped_notify = Arc::clone(&self.dropped_notify);
+            let name = mcp_tool_name.to_string();
+            Box::pin(async move {
+                if name == "slow.wait_started" {
+                    let notified = started_notify.notified();
+                    if !started.load(Ordering::SeqCst) {
+                        notified.await;
+                    }
+                    return Ok(Value::Null);
+                }
+                let _guard = DropFlag { flag: dropped, notify: dropped_notify };
+                started.store(true, Ordering::SeqCst);
+                started_notify.notify_waiters();
+                std::future::pending::<()>().await;
+                Ok(Value::Null)
+            })
+        }
+    }
+
+    let started = Arc::new(AtomicBool::new(false));
+    let started_notify = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_notify = Arc::new(Notify::new());
+    let invoker = Arc::new(FireAndForgetInvoker {
+        started: Arc::clone(&started),
+        started_notify: Arc::clone(&started_notify),
+        dropped: Arc::clone(&dropped),
+        dropped_notify: Arc::clone(&dropped_notify),
+    });
+
+    let bindings = vec![
+        ToolBinding {
+            mcp_name: "slow.hang".to_string(),
+            path_segments: vec!["tools".to_string(), "slow".to_string(), "hang".to_string()],
+            annotations: Some(read_only_annotations()),
+        },
+        ToolBinding {
+            mcp_name: "slow.wait_started".to_string(),
+            path_segments: vec![
+                "tools".to_string(),
+                "slow".to_string(),
+                "wait_started".to_string(),
+            ],
+            annotations: Some(read_only_annotations()),
+        },
+    ];
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::builder().timeout(Duration::from_secs(5)).build();
+
+    let start = std::time::Instant::now();
+    let out = executor
+        .execute(
+            "tools.slow.hang(); await tools.slow.wait_started(); return 'fast';",
+            &bindings,
+            invoker,
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    let elapsed = start.elapsed();
+
+    assert!(out.ok, "unawaited tool call failed: {:?}", out.error);
+    assert_eq!(out.result, json!("fast"));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "unawaited tool call stalled until deadline: {elapsed:?}"
+    );
+
+    let notified = dropped_notify.notified();
+    if !dropped.load(Ordering::SeqCst) {
+        tokio::time::timeout(Duration::from_secs(2), notified)
+            .await
+            .expect("background tool task should be aborted after script returns");
+    }
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[cfg(all(feature = "codemode", feature = "local"))]
+#[tokio::test]
+async fn quickjs_local_invocation_panic_returns_structured_internal_error() {
+    struct PanicInvoker;
+
+    impl ToolInvoker for PanicInvoker {
+        fn invoke<'a>(
+            &'a self,
+            _mcp_tool_name: &'a str,
+            _arguments: Option<Map<String, Value>>,
+        ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+            Box::pin(async move { panic!("local invoker panic") })
+        }
+    }
+
+    let out = QuickJsExecutor::new()
+        .execute(
+            "return await tools.math.add({ a: 20, b: 22 });",
+            &[add_binding()],
+            Arc::new(PanicInvoker),
+            &ExecutionConfig::default(),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.ok);
+    assert_eq!(out.error.expect("panic error").kind, ExecutionErrorKind::Internal);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_max_concurrent_executions_bounds_concurrency() {
+    run_compat(async {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+
+        let active_c = Arc::clone(&active);
+        let peak_c = Arc::clone(&peak);
+        let entered_c = Arc::clone(&entered);
+        let release_c = Arc::clone(&release);
+
+        let router: McpRouter<()> = McpRouter::new().nest(
+            "gate",
+            McpRouter::new().route(
+                "wait",
+                (bare_tool("wait", "Wait on gate").annotate(read_only_annotations()), move || {
+                    let active = Arc::clone(&active_c);
+                    let peak = Arc::clone(&peak_c);
+                    let entered = Arc::clone(&entered_c);
+                    let release = Arc::clone(&release_c);
+                    async move {
+                        let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(cur, Ordering::SeqCst);
+                        entered.notify_one();
+                        release.notified().await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        "done".to_string()
+                    }
+                }),
+            ),
+        );
+
+        let cfg = CodeModeConfig::builder()
+            .execution(ExecutionConfig::builder().max_concurrent_executions(1).build())
+            .build();
+        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        struct ObserveSecondCall {
+            inner: tokio::io::DuplexStream,
+            seen: Arc<AtomicUsize>,
+            notify: Arc<Notify>,
+        }
+
+        impl tokio::io::AsyncRead for ObserveSecondCall {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+                if result.is_ready()
+                    && buf.filled().windows(b"second-call".len()).any(|window| window == b"second-call")
+                {
+                    self.seen.store(1, Ordering::SeqCst);
+                    self.notify.notify_one();
+                }
+                result
+            }
+        }
+
+        impl tokio::io::AsyncWrite for ObserveSecondCall {
+            fn poll_write(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+                buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+
+            fn poll_flush(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+            }
+
+            fn poll_shutdown(
+                mut self: std::pin::Pin<&mut Self>,
+                cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let second_seen = Arc::new(AtomicUsize::new(0));
+        let second_notify = Arc::new(Notify::new());
+        let observed_io = ObserveSecondCall {
+            inner: server_io,
+            seen: Arc::clone(&second_seen),
+            notify: Arc::clone(&second_notify),
+        };
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(observed_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = Arc::new(().serve(client_io).await.expect("client"));
+
+        let call1 = {
+            let client = Arc::clone(&client);
+            spawn_task(async move {
+                client
+                    .call_tool(
+                        CallToolRequestParams::new("execute_code").with_arguments(
+                            serde_json::from_value(
+                                json!({ "code": "return await tools.gate.wait();" }),
+                            )
+                            .unwrap(),
+                        ),
+                    )
+                    .await
+                    .expect("call 1")
+            })
+        };
+
+        let mut call1 = call1;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call1 => {
+                    let result = result.expect("join 1 before gate");
+                    panic!("call 1 finished before entering the gate: {result:?}");
+                }
+                () = entered.notified() => {}
+            }
+        })
+        .await
+        .expect("call 1 did not enter the gate before the deadline");
+
+        // Launch execution #2; it must wait for #1 rather than running concurrently.
+        let mut call2 = {
+            let client = Arc::clone(&client);
+            spawn_task(async move {
+                client
+                    .call_tool(
+                        CallToolRequestParams::new("execute_code").with_arguments(
+                            serde_json::from_value(
+                                json!({ "code": "/* second-call */ return await tools.gate.wait();" }),
+                            )
+                            .unwrap(),
+                        ),
+                    )
+                    .await
+                    .expect("call 2")
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call2 => {
+                    let result = result.expect("join 2 before admission");
+                    panic!("call 2 finished before server admission: {result:?}");
+                }
+                () = second_notify.notified() => {}
+            }
+        })
+        .await
+        .expect("call 2 was not read by the server before the deadline");
+        assert_eq!(second_seen.load(Ordering::SeqCst), 1);
+        assert!(!call2.is_finished(), "call 2 must still be pending on the permit");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "concurrency limit 1 must not be exceeded");
+
+        // Release #1, then wait for #2 to enter and release #2.
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                result = &mut call2 => {
+                    let result = result.expect("join 2 before gate");
+                    panic!("call 2 finished before entering the gate: {result:?}");
+                }
+                () = entered.notified() => {}
+            }
+        })
+        .await
+        .expect("call 2 did not enter the gate before the deadline");
+        assert_eq!(peak.load(Ordering::SeqCst), 1, "peak concurrency must remain 1");
+        release.notify_one();
+
+        let res1 = call1.await.expect("join 1");
+        let res2 = call2.await.expect("join 2");
+        assert_ne!(res1.is_error, Some(true));
+        assert_ne!(res2.is_error, Some(true));
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+
+        let client = Arc::try_unwrap(client).expect("single client owner");
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_serialization_edge_cases_invalid_date_proto_depth_and_clobbered_prototypes() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+
+    // 1. Invalid Date -> null, valid Date -> ISO string.
+    let date_out = executor
+        .execute(
+            "return { invalid: new Date(NaN), epoch: new Date(0) };",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(date_out.ok, "Date serialization failed: {:?}", date_out.error);
+    assert_eq!(date_out.result, json!({ "invalid": null, "epoch": "1970-01-01T00:00:00.000Z" }));
+
+    // 2. Own "__proto__" property is preserved cleanly without mutating prototype chain.
+    let proto_out = executor
+        .execute(
+            r#"return JSON.parse('{"__proto__":{"polluted":1},"ok":true}');"#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(proto_out.ok, "__proto__ serialization failed: {:?}", proto_out.error);
+    assert_eq!(proto_out.result, json!({ "__proto__": { "polluted": 1 }, "ok": true }));
+
+    // 3. Clobbered prototype methods on BigInt / Set / Map / Array / Date / Number still serialize.
+    let clobber_out = executor
+        .execute(
+            r#"
+            BigInt.prototype.toString = () => { throw new Error("boom"); };
+            Set.prototype[Symbol.iterator] = () => { throw new Error("boom"); };
+            Map.prototype[Symbol.iterator] = () => { throw new Error("boom"); };
+            Array.prototype.push = () => { throw new Error("boom"); };
+            Array.prototype.join = () => { throw new Error("boom"); };
+            Date.prototype.getTime = () => { throw new Error("boom"); };
+            Number.isNaN = () => { throw new Error("boom"); };
+            console.log("safe", 123n);
+            return {
+                big: 42n,
+                set: new Set([1, 2]),
+                map: new Map([["k", "v"]]),
+                badDate: new Date(NaN),
+            };
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(clobber_out.ok, "Clobbered prototypes failed: {:?}", clobber_out.error);
+    assert_eq!(
+        clobber_out.result,
+        json!({
+            "big": "42n",
+            "set": [1, 2],
+            "map": { "k": "v" },
+            "badDate": null
+        })
+    );
+    assert_eq!(clobber_out.logs.len(), 1);
+    assert!(clobber_out.logs[0].message.contains("safe 123"));
+
+    // 4. Deep nesting (> 64 levels) terminates with "[MaxDepth]" instead of overflowing stack.
+    let depth_out = executor
+        .execute(
+            r#"
+            let root = {};
+            let cur = root;
+            for (let i = 0; i < 80; i++) {
+                cur.next = {};
+                cur = cur.next;
+            }
+            return root;
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(depth_out.ok, "Deep nesting serialization failed: {:?}", depth_out.error);
+    let serialized = depth_out.result.to_string();
+    assert!(
+        serialized.contains("[MaxDepth]"),
+        "expected [MaxDepth] sentinel in deeply nested output: {serialized}"
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_malformed_tool_args_do_not_consume_tool_call_quota() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::builder().max_tool_calls(1).build();
+    let bindings = vec![add_binding()];
+
+    let out = executor
+        .execute(
+            r#"
+            let caught = 0;
+            try { await tools.math.add(new Date()); } catch (_) { caught++; }
+            try { await tools.math.add([1, 2]); } catch (_) { caught++; }
+            const res = await tools.math.add({ a: 20, b: 22 });
+            return { caught, sum: res.sum };
+            "#,
+            &bindings,
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(out.ok, "Valid call after malformed calls should succeed: {:?}", out.error);
+    assert_eq!(out.result, json!({ "caught": 2, "sum": 42 }));
+    assert_eq!(out.tool_calls, 1);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_preprocesses_interpolation_edges_and_enforces_budget() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+    let out = executor
+        .execute(
+            r#"
+            const s = `${/'/.test(String.fromCharCode(39))}`;
+            const n: number = 1;
+            const x: number = 2;
+            const a = 1, b = 2, c = 0;
+            function f(value) { return value; }
+            return {
+                regex: s,
+                n,
+                nonNull: `${x!}`,
+                comparison: `${a < b > (c)}`,
+                generic: `${f<number>(c)}`,
+            };
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(out.ok, "interpolation preprocessing failed: {:?}", out.error);
+    assert_eq!(
+        out.result,
+        json!({ "regex": "true", "n": 1, "nonNull": "2", "comparison": "true", "generic": "0" })
+    );
+
+    let mut deeply_nested = "return 1;".to_string();
+    for _ in 0..40 {
+        deeply_nested = format!("return `outer ${{{deeply_nested}}}`;");
+    }
+    let limited = executor
+        .execute(&deeply_nested, &[], Arc::new(AddInvoker), &cfg, CancellationToken::new())
+        .await;
+    assert!(!limited.ok);
+    assert_eq!(limited.error.expect("budget error").kind, ExecutionErrorKind::StepLimit);
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    let cancelled_out =
+        executor.execute(&deeply_nested, &[], Arc::new(AddInvoker), &cfg, cancelled).await;
+    assert_eq!(
+        cancelled_out.error.expect("cancellation error").kind,
+        ExecutionErrorKind::Cancelled,
+        "cancelled requests must not spend work in preprocessing"
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_rejects_shadowed_global_root_namespace_and_classifies_oom() {
+    for bad_ns in ["console", "Promise", "globalThis", "JSON"] {
+        let cfg = CodeModeConfig::builder().namespace(bad_ns).build();
+        let err = McpRouter::<()>::new()
+            .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+            .try_into_codemode_with(|b| b.config(cfg))
+            .err()
+            .expect("expected validation error for shadowed global namespace");
+        match err {
+            RouterError::CodeModeValidation { errors } => {
+                assert!(
+                    errors
+                        .iter()
+                        .any(|e| matches!(e, ValidationError::InvalidRootNamespace { .. })),
+                    "expected InvalidRootNamespace for {bad_ns}, got: {errors:?}"
+                );
+            }
+            other => panic!("unexpected error for {bad_ns}: {other}"),
+        }
+    }
+
+    // Runtime OOM is classified as MemoryLimit, while `throw null` remains RuntimeError.
+    let executor = QuickJsExecutor::new();
+    let oom_cfg = ExecutionConfig::builder().memory_limit(2 * 1024 * 1024).build();
+    let oom_out = executor
+        .execute(
+            "const a = []; while (true) { a.push(new Array(1024).fill(1)); }",
+            &[],
+            Arc::new(AddInvoker),
+            &oom_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!oom_out.ok);
+    let oom_err = oom_out.error.expect("expected OOM error");
+    assert_eq!(
+        oom_err.kind,
+        ExecutionErrorKind::MemoryLimit,
+        "expected MemoryLimit, got: {oom_err:?}"
+    );
+
+    let throw_null = executor
+        .execute("throw null;", &[], Arc::new(AddInvoker), &oom_cfg, CancellationToken::new())
+        .await;
+    assert!(!throw_null.ok);
+    assert_eq!(throw_null.error.unwrap().kind, ExecutionErrorKind::RuntimeError);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_search_and_browse_group_normalization_collapse_and_limit_clamp() {
+    run_compat(async {
+        let router: McpRouter<()> = McpRouter::new()
+            .nest(
+                "github",
+                McpRouter::new().summary("GitHub tools").nest(
+                    "pr",
+                    McpRouter::new()
+                        .route("list", (bare_tool("list", "List pull requests"), ok_handler))
+                        .route("merge", (bare_tool("merge", "Merge pull request"), ok_handler)),
+                ),
+            )
+            .nest(
+                "chain",
+                McpRouter::new().description("Chain root detailed guide.").nest(
+                    "mid",
+                    McpRouter::new().nest(
+                        "leaf",
+                        McpRouter::new()
+                            .route("one", (bare_tool("one", "First leaf"), ok_handler))
+                            .route("two", (bare_tool("two", "Second leaf"), ok_handler)),
+                    ),
+                ),
+            );
+
+        let cm = router.try_into_codemode().expect("valid codemode");
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        // 1. BM25F group normalization accepts trailing `/`, `.**`, and case-insensitive root prefix.
+        for group in ["github/", "github.**", "TOOLS.github", "tools.", "github.*.lis*"] {
+            let res = client
+                .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                    serde_json::from_value(json!({ "group": group, "query": "pull" })).unwrap(),
+                ))
+                .await
+                .expect("search_tools");
+            let text = res.content[0].as_text().unwrap().text.as_str();
+            assert!(
+                text.contains("github.pr.list"),
+                "group `{group}` should match github.pr.list:\n{text}"
+            );
+        }
+
+        // 2. 3-level collapsed Inline browse preserves root group's description.
+        let chain_res = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(serde_json::from_value(json!({ "group": "chain" })).unwrap()),
+            )
+            .await
+            .expect("chain browse");
+        let chain_text = chain_res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            chain_text.contains("Chain root detailed guide."),
+            "3-level collapsed inline browse should preserve `chain` description:\n{chain_text}"
+        );
+
+        // 3. `limit: 0` in browse mode clamps to at least 1 instead of returning 0 entries.
+        let zero_limit = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(serde_json::from_value(json!({ "limit": 0 })).unwrap()),
+            )
+            .await
+            .expect("zero limit browse");
+        let zero_text = zero_limit.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            zero_text.contains("github") || zero_text.contains("chain"),
+            "limit: 0 should clamp to >= 1 entry:\n{zero_text}"
+        );
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[test]
+fn macro_doc_concat_has_no_extra_indentation_and_lifetime_bounded_generic_compiles() {
+    /// Summary line.
+    #[doc = concat!("Details: ", "v2")]
+    #[tool_fn]
+    async fn concat_doc_tool() -> String {
+        "ok".to_string()
+    }
+
+    let (spec, _) = tool!(concat_doc_tool);
+    assert_eq!(spec.tool.description.as_deref(), Some("Summary line.\nDetails: v2"));
+
+    trait Marker: Send + Sync + 'static {
+        fn tag(&self) -> &str;
+    }
+
+    trait LifetimeMarker<'a> {
+        fn lifetime_tag(&self) -> &str;
+    }
+
+    struct Svc;
+    impl Marker for Svc {
+        fn tag(&self) -> &str {
+            "svc"
+        }
+    }
+    impl<'a> LifetimeMarker<'a> for Svc {
+        fn lifetime_tag(&self) -> &str {
+            "lifetime svc"
+        }
+    }
+
+    #[tool_fn]
+    #[expect(clippy::needless_lifetimes, reason = "exercise borrowed-state generic lifetimes")]
+    async fn lifetime_generic<'a, S: Marker + 'static>(state: &'a S) -> String {
+        state.tag().to_string()
+    }
+
+    #[tool_fn]
+    async fn early_bound_spec<'a, S: Marker + 'static>(state: &'a S) -> String
+    where
+        (): 'a,
+    {
+        state.tag().to_string()
+    }
+
+    #[tool_fn]
+    async fn inline_lifetime_bound<'a, S: LifetimeMarker<'a> + Send + Sync + 'static>(
+        state: &'a S,
+    ) -> String {
+        state.lifetime_tag().to_string()
+    }
+
+    let spec_early = early_bound_spec_tool_spec::<Svc>();
+    assert_eq!(spec_early.tool.name.as_ref(), "early_bound_spec");
+    let spec_inline = inline_lifetime_bound_tool_spec::<Svc>();
+    assert_eq!(spec_inline.tool.name.as_ref(), "inline_lifetime_bound");
+
+    let router: McpRouter<()> = McpRouter::<Svc>::new()
+        .tool(tool!(lifetime_generic::<Svc>))
+        .tool(tool!(early_bound_spec::<Svc>))
+        .tool(tool!(inline_lifetime_bound::<Svc>))
+        .with_state(Svc);
+    assert_eq!(router.manifest().routes.len(), 3);
+    assert_eq!(router.manifest().routes[0].tool.name.as_ref(), "early_bound_spec");
+    assert_eq!(router.manifest().routes[1].tool.name.as_ref(), "inline_lifetime_bound");
+    assert_eq!(router.manifest().routes[2].tool.name.as_ref(), "lifetime_generic");
+}
+
+#[test]
+fn macro_sanitizes_and_merges_higher_ranked_lifetime_binders() {
+    trait OutlivesMarker<'a> {}
+    impl<'a> OutlivesMarker<'a> for () {}
+
+    trait Pair<'a, 'b> {}
+    impl<'a, 'b> Pair<'a, 'b> for () {}
+
+    #[tool_fn]
+    async fn outlives_binder<'a: 'b, 'b>(state: &'a ()) -> String
+    where
+        (): OutlivesMarker<'a>,
+    {
+        let _ = state;
+        "outlives".to_string()
+    }
+
+    #[tool_fn]
+    async fn existing_binder<'a>(state: &'a ()) -> String
+    where
+        (): for<'b> Pair<'a, 'b>,
+    {
+        let _ = state;
+        "existing".to_string()
+    }
+
+    let router: McpRouter<()> = McpRouter::<()>::new()
+        .tool(tool!(outlives_binder))
+        .tool(tool!(existing_binder))
+        .with_state(());
+    assert_eq!(router.manifest().routes.len(), 2);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn ts_gen_respects_custom_separator_and_nullable_composites() {
+    run_compat(async {
+    // 1. Separator::Underscore still emits nested TS namespaces matching runtime bindings.
+    let router: McpRouter<()> = McpRouter::new().separator(Separator::Underscore).nest(
+        "github",
+        McpRouter::new().nest(
+            "pr",
+            McpRouter::new().route("list", (bare_tool("list", "List pull requests"), ok_handler)),
+        ),
+    );
+    let cm = CodeMode::new(router.into_server());
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_task = spawn_server_task(async move {
+        let running = cm.serve(server_io).await.expect("serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client");
+
+    let res = client
+        .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+            serde_json::from_value(json!({ "query": "pull", "format": "detailed" })).unwrap(),
+        ))
+        .await
+        .expect("search_tools");
+    let text = res.content[0].as_text().unwrap().text.as_str();
+    assert!(
+        text.contains("namespace github") && text.contains("namespace pr"),
+        "expected nested github/pr namespaces under Separator::Underscore:\n{text}"
+    );
+
+    client.cancel().await.expect("cancel");
+    server_task.await.expect("join");
+
+    // 2. OpenAPI `nullable: true` on $ref, const, oneOf, anyOf, allOf emits `| null`.
+    let schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "ref_field": { "$ref": "#/$defs/Item", "nullable": true },
+            "const_field": { "const": "fixed", "nullable": true },
+            "one_of_field": { "oneOf": [{ "type": "string" }, { "type": "number" }], "nullable": true },
+            "any_of_field": { "anyOf": [{ "type": "boolean" }, { "type": "integer" }], "nullable": true },
+            "all_of_field": {
+                "allOf": [
+                    { "type": "object", "properties": { "a": { "type": "string" } } },
+                    { "type": "object", "properties": { "b": { "type": "number" } } }
+                ],
+                "nullable": true
+            }
+        },
+        "required": ["ref_field", "const_field", "one_of_field", "any_of_field", "all_of_field"],
+        "$defs": {
+            "Item": { "type": "string" }
+        }
+    }))
+    .unwrap();
+
+    let tool = Tool::new("ns.nullable_demo", "Nullable demo", Arc::new(schema));
+    let dts = generate_dts(&[&tool], &TsGenOptions::default());
+    assert!(dts.contains("ref_field: Item | null;"), "nullable $ref missing `| null`:\n{dts}");
+    assert!(
+        dts.contains("const_field: \"fixed\" | null;"),
+        "nullable const missing `| null`:\n{dts}"
+    );
+    assert!(
+        dts.contains("one_of_field: string | number | null;"),
+        "nullable oneOf missing `| null`:\n{dts}"
+    );
+    assert!(
+        dts.contains("any_of_field: boolean | number | null;"),
+        "nullable anyOf missing `| null`:\n{dts}"
+    );
+    assert!(
+        dts.contains("all_of_field: { a?: string } & { b?: number } | null;"),
+        "nullable allOf missing `| null`:\n{dts}"
+    );
+
+    }).await;
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_execute_meta_tool_annotations_reflect_policy_allowed_tools() {
+    run_compat(async {
+        let closed_read_only =
+            ToolAnnotations::new().read_only(true).destructive(false).open_world(false);
+        let open_destructive =
+            ToolAnnotations::new().read_only(false).destructive(true).open_world(true);
+
+        let router: McpRouter<()> = McpRouter::new()
+            .route(
+                "safe",
+                (bare_tool("safe", "Safe local read").annotate(closed_read_only), ok_handler),
+            )
+            .route(
+                "danger",
+                (
+                    bare_tool("danger", "Dangerous remote write").annotate(open_destructive),
+                    ok_handler,
+                ),
+            );
+
+        let cfg = CodeModeConfig::builder()
+            .execution(ExecutionConfig::builder().read_only_only(true).build())
+            .build();
+        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let listed = client.list_tools(None).await.expect("list_tools");
+        let exec_tool = listed
+            .tools
+            .iter()
+            .find(|t| t.name.as_ref() == "execute_code")
+            .expect("execute_code meta-tool");
+        let ann = exec_tool.annotations.as_ref().expect("execute_code annotations");
+        assert_eq!(ann.read_only_hint, Some(true));
+        assert_eq!(ann.destructive_hint, Some(false));
+        assert_eq!(ann.open_world_hint, Some(false));
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[test]
+fn router_overwrite_deduplicates_manifest_skips_empty_groups_and_rejects_control_separator() {
+    // 1. ConflictPolicy::Overwrite deduplicates colliding flattened names in manifest().
+    let router: McpRouter<()> = McpRouter::new()
+        .separator(Separator::Underscore)
+        .conflict_policy(ConflictPolicy::Overwrite)
+        .route("a_b", (bare_tool("a_b", "First"), ok_handler))
+        .nest("a", McpRouter::new().route("b", (bare_tool("b", "Second"), ok_handler)));
+    let manifest = router.manifest();
+    assert_eq!(manifest.routes.len(), 1, "overwritten flattened route should be deduplicated");
+    assert_eq!(manifest.routes[0].tool.description.as_deref(), Some("First"));
+
+    // 2. Empty described group is omitted from L0 server instructions.
+    let srv = McpRouter::<()>::new()
+        .nest(
+            "active",
+            McpRouter::new()
+                .summary("Active group")
+                .route("ping", (bare_tool("ping", "Ping"), ok_handler)),
+        )
+        .nest("empty", McpRouter::new().summary("Empty group"))
+        .into_server();
+    let instr = srv.get_info().instructions.unwrap_or_default();
+    assert!(instr.contains("active"), "non-empty group should appear:\n{instr}");
+    assert!(
+        !instr.contains("empty"),
+        "0-route group must be omitted from L0 instructions:\n{instr}"
+    );
+
+    // 3. Control characters in Separator::Custom are rejected.
+    for bad_sep in ["\0", "\n", "\t"] {
+        let err = McpRouter::<()>::new()
+            .separator(Separator::Custom(bad_sep))
+            .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+            .try_into_tool_router()
+            .unwrap_err();
+        assert!(
+            matches!(err, RouterError::InvalidSeparator { .. }),
+            "expected InvalidSeparator for {bad_sep:?}, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn oncelock_caches_tool_fn_and_meta_tool_schemas_by_arc_identity() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    struct PingInput {
+        msg: String,
+    }
+
+    #[derive(serde::Serialize, schemars::JsonSchema)]
+    struct PingOutput {
+        reply: String,
+    }
+
+    #[tool_fn(output = PingOutput)]
+    async fn cached_ping(Parameters(input): Parameters<PingInput>) -> String {
+        input.msg
+    }
+
+    let (spec_a, _) = tool!(cached_ping);
+    let (spec_b, _) = tool!(cached_ping);
+    assert!(
+        Arc::ptr_eq(&spec_a.tool.input_schema, &spec_b.tool.input_schema),
+        "non-generic #[tool_fn] input_schema should share one OnceLock Arc"
+    );
+    assert!(
+        Arc::ptr_eq(
+            spec_a.tool.output_schema.as_ref().expect("output_schema"),
+            spec_b.tool.output_schema.as_ref().expect("output_schema"),
+        ),
+        "non-generic #[tool_fn] output_schema should share one OnceLock Arc"
+    );
+
+    #[cfg(feature = "codemode")]
+    {
+        let cm_a = McpRouter::<()>::new()
+            .route("ping", (bare_tool("ping", "Ping"), ok_handler))
+            .try_into_codemode()
+            .expect("cm_a");
+        let cm_b = McpRouter::<()>::new()
+            .route("pong", (bare_tool("pong", "Pong"), ok_handler))
+            .try_into_codemode()
+            .expect("cm_b");
+
+        assert!(
+            Arc::ptr_eq(
+                &cm_a.catalog().search_meta_tool.input_schema,
+                &cm_b.catalog().search_meta_tool.input_schema,
+            ),
+            "search_tools meta-tool schema should share one OnceLock Arc across CodeMode instances"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &cm_a.catalog().execute_meta_tool.input_schema,
+                &cm_b.catalog().execute_meta_tool.input_schema,
+            ),
+            "execute_code meta-tool schema should share one OnceLock Arc across CodeMode instances"
+        );
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn catalog_render_all_dts_reflects_public_entry_mutations() {
+    let router = McpRouter::<()>::new()
+        .route("alpha", (bare_tool("alpha", "Unique alpha declaration"), ok_handler))
+        .route("beta", (bare_tool("beta", "Unique beta declaration"), ok_handler));
+    let config = CodeModeConfig::default();
+    let mut catalog = Catalog::from_manifest(&router.manifest(), &config, None);
+
+    let initial = catalog.render_all_dts(&config);
+    assert!(initial.contains("Unique alpha declaration"));
+    assert!(initial.contains("Unique beta declaration"));
+
+    catalog.entries.remove("alpha");
+    let updated = catalog.render_all_dts(&config);
+    assert!(!updated.contains("Unique alpha declaration"));
+    assert!(updated.contains("Unique beta declaration"));
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn codemode_fallible_builders_reject_excess_concurrency() {
+    let config = CodeModeConfig::builder()
+        .execution(
+            ExecutionConfig::builder()
+                .max_concurrent_executions(tokio::sync::Semaphore::MAX_PERMITS + 1)
+                .build(),
+        )
+        .build();
+
+    let router_error = McpRouter::<()>::new()
+        .try_into_codemode_with(|builder| builder.config(config.clone()))
+        .err()
+        .expect("router conversion must reject an invalid concurrency limit");
+    match router_error {
+        RouterError::CodeModeValidation { errors } => assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, ValidationError::InvalidConcurrencyLimit { .. })),
+            "unexpected validation errors: {errors:?}"
+        ),
+        other => panic!("unexpected router error: {other}"),
+    }
+
+    let server = McpRouter::<()>::new().into_server();
+    let builder_error = CodeMode::builder(server)
+        .config(config)
+        .try_build()
+        .err()
+        .expect("builder must reject an invalid concurrency limit");
+    match builder_error {
+        rmcp_router::codemode::CodeModeError::Validation(errors) => assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, ValidationError::InvalidConcurrencyLimit { .. })),
+            "unexpected validation errors: {errors:?}"
+        ),
+        other => panic!("unexpected builder error: {other}"),
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn stateful_codemode_and_try_build_validation() {
+    run_compat(async {
+        struct TenantState {
+            tenant: String,
+        }
+
+        #[tool_fn(annotations(read_only_hint = true))]
+        async fn whoami(state: &TenantState) -> String {
+            state.tenant.clone()
+        }
+
+        // 1. Stateful McpRouter<TenantState> compiles directly into CodeMode<TenantState>
+        //    without erasing state to `()`.
+        let cm = McpRouter::new()
+            .nest("org", McpRouter::new().tool(tool!(whoami)))
+            .into_codemode_with_state(TenantState { tenant: "acme".into() });
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve stateful codemode");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("execute_code").with_arguments(
+                    serde_json::from_value(json!({ "code": "return await tools.org.whoami();" }))
+                        .unwrap(),
+                ),
+            )
+            .await
+            .expect("execute_code");
+        let text = res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            text.contains("acme"),
+            "expected tenant state result, got:
+{text}"
+        );
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+
+        // 2. CodeModeBuilder::try_build fails fast on structural catalog errors.
+        let invalid_srv =
+            McpRouter::new().route("ping", (bare_tool("ping", "Ping"), ok_handler)).into_server();
+        let err = CodeMode::builder(invalid_srv)
+            .namespace("console")
+            .try_build()
+            .err()
+            .expect("try_build should reject shadowed global namespace");
+        assert!(
+            matches!(err, rmcp_router::codemode::CodeModeError::Validation(_)),
+            "expected CodeModeError::Validation, got: {err}"
+        );
+    })
+    .await;
 }

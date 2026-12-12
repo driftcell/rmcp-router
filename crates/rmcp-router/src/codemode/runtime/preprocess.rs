@@ -34,7 +34,37 @@ pub fn preprocess_code(input: &str, strip_ts: bool) -> String {
     if !strip_ts {
         return unfenced.to_string();
     }
-    strip_typescript_syntax(unfenced)
+    let Ok(work_budget) = preprocessing_work_budget(unfenced.len()) else {
+        return unfenced.to_string();
+    };
+    let mut work_budget = work_budget;
+    strip_typescript_syntax(unfenced, 0, &mut work_budget).unwrap_or_else(|_| unfenced.to_string())
+}
+
+#[cfg(feature = "quickjs")]
+pub(crate) fn try_preprocess_code(input: &str, strip_ts: bool) -> Result<String, String> {
+    let unfenced = strip_markdown_fence(input);
+    if !strip_ts {
+        return Ok(unfenced.to_string());
+    }
+    let mut work_budget = preprocessing_work_budget(unfenced.len())?;
+    strip_typescript_syntax(unfenced, 0, &mut work_budget)
+}
+
+const MAX_TEMPLATE_NESTING: usize = 32;
+
+fn preprocessing_work_budget(source_len: usize) -> Result<usize, String> {
+    source_len
+        .checked_mul(8)
+        .map(|budget| budget.max(4096))
+        .ok_or_else(|| "TypeScript preprocessing work budget overflowed".to_string())
+}
+
+fn consume_work(budget: &mut usize, amount: usize) -> Result<(), String> {
+    *budget = budget
+        .checked_sub(amount)
+        .ok_or_else(|| "TypeScript preprocessing exceeded its work budget".to_string())?;
+    Ok(())
 }
 
 /// Strips one outer Markdown code fence (for example, `` ```js\n...\n``` ``) if present.
@@ -106,7 +136,12 @@ fn is_ident_cont(b: u8) -> bool {
 }
 
 /// Tokenizes JS/TS source preserving byte spans for strings, template literals, comments, and regexes.
-fn tokenize(src: &str) -> Vec<Token> {
+fn tokenize(
+    src: &str,
+    template_depth: usize,
+    work_budget: &mut usize,
+) -> Result<Vec<Token>, String> {
+    consume_work(work_budget, src.len())?;
     let bytes = src.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -179,33 +214,9 @@ fn tokenize(src: &str) -> Vec<Token> {
             continue;
         }
 
-        // Template literal (consume balanced `${ ... }` conservatively)
+        // Template literal (properly handles strings, comments, and nested templates inside `${ ... }`)
         if b == b'`' {
-            i += 1;
-            let mut brace_depth = 0usize;
-            while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
-                    continue;
-                }
-                if brace_depth == 0 && bytes[i] == b'`' {
-                    i += 1;
-                    break;
-                }
-                if brace_depth == 0 && bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
-                    brace_depth = 1;
-                    i += 2;
-                    continue;
-                }
-                if brace_depth > 0 {
-                    if bytes[i] == b'{' {
-                        brace_depth += 1;
-                    } else if bytes[i] == b'}' {
-                        brace_depth -= 1;
-                    }
-                }
-                i += 1;
-            }
+            i = scan_template_literal(src, i, template_depth)?;
             tokens.push(Token { kind: TokKind::Template, start, end: i });
             prev_sig = Some((TokKind::Template, &src[start..i]));
             continue;
@@ -299,7 +310,189 @@ fn tokenize(src: &str) -> Vec<Token> {
         prev_sig = Some((TokKind::Punct, &src[start..i]));
     }
 
-    tokens
+    Ok(tokens)
+}
+
+/// Scans a template literal starting at `src[start] == b'`'` and returns the byte offset
+/// immediately after the closing backtick (or `src.len()` if unterminated).
+fn scan_template_literal(src: &str, start: usize, depth: usize) -> Result<usize, String> {
+    if depth > MAX_TEMPLATE_NESTING {
+        return Err("template literal nesting exceeds the preprocessing limit".to_string());
+    }
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(len);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            return Ok(i + 1);
+        }
+        if bytes[i] == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            i = scan_template_interpolation(src, i + 2, depth)?;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(len)
+}
+
+/// Scans a `${ ... }` template interpolation starting right after `${` and returns the byte
+/// offset immediately after its matching `}` (or `src.len()` if unterminated).
+fn scan_template_interpolation(src: &str, start: usize, depth: usize) -> Result<usize, String> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut brace_depth = 1usize;
+    let mut prev_sig: Option<(TokKind, &str)> = None;
+    while i < len && brace_depth > 0 {
+        let b = bytes[i];
+        // Line comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Regular-expression literal
+        if b == b'/' && can_start_regex(&prev_sig) {
+            let token_start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == b'[' {
+                    in_class = true;
+                } else if bytes[i] == b']' {
+                    in_class = false;
+                } else if bytes[i] == b'/' && !in_class {
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_alphabetic() {
+                        i += 1;
+                    }
+                    break;
+                } else if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    break;
+                }
+                i += 1;
+            }
+            prev_sig = Some((TokKind::Regex, &src[token_start..i]));
+            continue;
+        }
+        // Quoted string literal
+        if b == b'\'' || b == b'"' {
+            let token_start = i;
+            let quote = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_sig = Some((TokKind::String, &src[token_start..i]));
+            continue;
+        }
+        // Nested template literal
+        if b == b'`' {
+            let token_start = i;
+            i = scan_template_literal(src, i, depth + 1)?;
+            prev_sig = Some((TokKind::Template, &src[token_start..i]));
+            continue;
+        }
+        if is_ident_start(b) {
+            let token_start = i;
+            i += 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            prev_sig = Some((TokKind::Ident, &src[token_start..i]));
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let token_start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            prev_sig = Some((TokKind::Number, &src[token_start..i]));
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+        } else if b == b'}' {
+            brace_depth -= 1;
+        }
+        let token_start = i;
+        i += 1;
+        if i < len && matches!((b, bytes[i]), (b'+', b'+') | (b'-', b'-')) {
+            i += 1;
+        }
+        if !b.is_ascii_whitespace() {
+            prev_sig = Some((TokKind::Punct, &src[token_start..i]));
+        }
+    }
+    Ok(i)
+}
+
+/// Collects the inner byte spans `(expr_start, expr_end)` of every top-level `${ ... }`
+/// interpolation inside a template literal token `bytes[tpl_start..tpl_end]`.
+fn template_interpolation_spans(
+    src: &str,
+    tpl_start: usize,
+    tpl_end: usize,
+    depth: usize,
+    work_budget: &mut usize,
+) -> Result<Vec<(usize, usize)>, String> {
+    consume_work(work_budget, tpl_end.saturating_sub(tpl_start))?;
+    let bytes = src.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = tpl_start + 1;
+    while i < tpl_end {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(tpl_end);
+            continue;
+        }
+        if bytes[i] == b'`' {
+            break;
+        }
+        if bytes[i] == b'$' && i + 1 < tpl_end && bytes[i + 1] == b'{' {
+            let expr_start = i + 2;
+            let expression = &src[..tpl_end];
+            let after = scan_template_interpolation(expression, expr_start, depth)?;
+            let expr_end =
+                if after > expr_start && bytes[after - 1] == b'}' { after - 1 } else { after };
+            if expr_end > expr_start {
+                spans.push((expr_start, expr_end));
+            }
+            i = after;
+            continue;
+        }
+        i += 1;
+    }
+    Ok(spans)
 }
 
 fn can_start_regex(prev: &Option<(TokKind, &str)>) -> bool {
@@ -362,14 +555,46 @@ fn blank_range(out: &mut [u8], start: usize, end: usize) {
     }
 }
 
-fn strip_typescript_syntax(src: &str) -> String {
-    let tokens = tokenize(src);
+fn strip_typescript_syntax(
+    src: &str,
+    template_depth: usize,
+    work_budget: &mut usize,
+) -> Result<String, String> {
+    let tokens = tokenize(src, template_depth, work_budget)?;
     let mut out = src.as_bytes().to_vec();
     let n = tokens.len();
     let mut i = 0usize;
 
     while i < n {
         if is_trivia(&tokens[i]) {
+            i += 1;
+            continue;
+        }
+
+        // Recursively strip TypeScript syntax inside template literal `${ ... }` expressions.
+        if tokens[i].kind == TokKind::Template {
+            for (expr_start, expr_end) in template_interpolation_spans(
+                src,
+                tokens[i].start,
+                tokens[i].end,
+                template_depth,
+                work_budget,
+            )? {
+                if template_depth >= MAX_TEMPLATE_NESTING {
+                    return Err(
+                        "template literal nesting exceeds the preprocessing limit".to_string()
+                    );
+                }
+                let stripped = strip_typescript_syntax(
+                    &src[expr_start..expr_end],
+                    template_depth + 1,
+                    work_budget,
+                )?;
+                if stripped.len() == expr_end - expr_start {
+                    consume_work(work_budget, stripped.len())?;
+                    out[expr_start..expr_end].copy_from_slice(stripped.as_bytes());
+                }
+            }
             i += 1;
             continue;
         }
@@ -386,7 +611,7 @@ fn strip_typescript_syntax(src: &str) -> String {
             let kw_idx = if txt == "export" { next_sig(&tokens, i + 1).unwrap() } else { i };
             if let Some(name_idx) = next_sig(&tokens, kw_idx + 1)
                 && tokens[name_idx].kind == TokKind::Ident
-                && let Some(end_idx) = skip_interface_decl(&tokens, src, name_idx + 1)
+                && let Some(end_idx) = skip_interface_decl(&tokens, src, name_idx + 1, work_budget)?
             {
                 blank_range(&mut out, tokens[i].start, tokens[end_idx].end);
                 i = end_idx + 1;
@@ -403,11 +628,13 @@ fn strip_typescript_syntax(src: &str) -> String {
             let kw_idx = if txt == "export" { next_sig(&tokens, i + 1).unwrap() } else { i };
             if let Some(name_idx) = next_sig(&tokens, kw_idx + 1)
                 && tokens[name_idx].kind == TokKind::Ident
-                && let Some(after_name) = skip_optional_generics(&tokens, src, name_idx + 1)
+                && let Some(after_name) =
+                    skip_optional_generics(&tokens, src, name_idx + 1, work_budget)?
                 && next_sig(&tokens, after_name).is_some_and(|j| tokens[j].text(src) == "=")
             {
                 let eq_idx = next_sig(&tokens, after_name).unwrap();
-                let end_idx = scan_type_expr(&tokens, src, eq_idx + 1, TypeStop::Statement);
+                let end_idx =
+                    scan_type_expr(&tokens, src, eq_idx + 1, TypeStop::Statement, work_budget)?;
                 let blank_end = if end_idx < n && tokens[end_idx].text(src) == ";" {
                     tokens[end_idx].end
                 } else if end_idx > 0 {
@@ -429,11 +656,13 @@ fn strip_typescript_syntax(src: &str) -> String {
         //    `const x: Type = ...` or `const { a, b }: Type = ...`
         if matches!(txt, "const" | "let" | "var")
             && let Some(binding_start) = next_sig(&tokens, i + 1)
-            && let Some(after_binding) = skip_binding_pattern(&tokens, src, binding_start)
+            && let Some(after_binding) =
+                skip_binding_pattern(&tokens, src, binding_start, work_budget)?
             && let Some(colon_idx) = next_sig(&tokens, after_binding)
             && tokens[colon_idx].text(src) == ":"
         {
-            let end_idx = scan_type_expr(&tokens, src, colon_idx + 1, TypeStop::VarDecl);
+            let end_idx =
+                scan_type_expr(&tokens, src, colon_idx + 1, TypeStop::VarDecl, work_budget)?;
             if end_idx > colon_idx {
                 let end_byte = tokens[end_idx - 1].end;
                 blank_range(&mut out, tokens[colon_idx].start, end_byte);
@@ -460,7 +689,7 @@ fn strip_typescript_syntax(src: &str) -> String {
             }
             // Optional generic params `<T>`
             if tokens[cur].text(src) == "<"
-                && let Some(after_gen) = skip_balanced_angles(&tokens, src, cur)
+                && let Some(after_gen) = skip_balanced_angles(&tokens, src, cur, work_budget)?
             {
                 blank_range(&mut out, tokens[cur].start, tokens[after_gen - 1].end);
                 if let Some(n_idx) = next_sig(&tokens, after_gen) {
@@ -468,13 +697,20 @@ fn strip_typescript_syntax(src: &str) -> String {
                 }
             }
             if tokens[cur].text(src) == "("
-                && let Some(close_paren) = strip_param_list(&tokens, src, cur, &mut out)
+                && let Some(close_paren) =
+                    strip_param_list(&tokens, src, cur, &mut out, work_budget)?
             {
                 // Optional return type `: ReturnType` before `{`
                 if let Some(colon_idx) = next_sig(&tokens, close_paren + 1)
                     && tokens[colon_idx].text(src) == ":"
                 {
-                    let end_idx = scan_type_expr(&tokens, src, colon_idx + 1, TypeStop::ReturnType);
+                    let end_idx = scan_type_expr(
+                        &tokens,
+                        src,
+                        colon_idx + 1,
+                        TypeStop::ReturnType,
+                        work_budget,
+                    )?;
                     if end_idx > colon_idx {
                         blank_range(&mut out, tokens[colon_idx].start, tokens[end_idx - 1].end);
                     }
@@ -486,14 +722,20 @@ fn strip_typescript_syntax(src: &str) -> String {
 
         // 5. Arrow function parameter & return types: `(a: string, b?: number): number => ...`
         if txt == "("
-            && let Some(close_paren) = find_matching_delim(&tokens, src, i, "(", ")")
-            && is_arrow_after_paren(&tokens, src, close_paren)
+            && let Some(close_paren) = find_matching_delim(&tokens, src, i, "(", ")", work_budget)?
+            && is_arrow_after_paren(&tokens, src, close_paren, work_budget)?
         {
-            strip_param_list(&tokens, src, i, &mut out);
+            strip_param_list(&tokens, src, i, &mut out, work_budget)?;
             if let Some(colon_idx) = next_sig(&tokens, close_paren + 1)
                 && tokens[colon_idx].text(src) == ":"
             {
-                let end_idx = scan_type_expr(&tokens, src, colon_idx + 1, TypeStop::ArrowReturn);
+                let end_idx = scan_type_expr(
+                    &tokens,
+                    src,
+                    colon_idx + 1,
+                    TypeStop::ArrowReturn,
+                    work_budget,
+                )?;
                 if end_idx > colon_idx {
                     blank_range(&mut out, tokens[colon_idx].start, tokens[end_idx - 1].end);
                 }
@@ -508,7 +750,7 @@ fn strip_typescript_syntax(src: &str) -> String {
         {
             // Avoid `import { x as y }` — check if we are inside `{ ... } from`
             if !is_import_or_export_alias(&tokens, src, i) {
-                let end_idx = scan_type_expr(&tokens, src, i + 1, TypeStop::AsExpr);
+                let end_idx = scan_type_expr(&tokens, src, i + 1, TypeStop::AsExpr, work_budget)?;
                 if end_idx > i + 1 {
                     blank_range(&mut out, tokens[i].start, tokens[end_idx - 1].end);
                     i = end_idx;
@@ -520,7 +762,7 @@ fn strip_typescript_syntax(src: &str) -> String {
         // 7. Non-null assertion `expr!.prop`, `expr![0]`, `expr!()`, `expr!;`
         if txt == "!"
             && prev_sig(&tokens, i).is_some_and(|p| can_precede_non_null(&tokens[p], src))
-            && next_sig(&tokens, i + 1).is_some_and(|nx| can_follow_non_null(&tokens[nx], src))
+            && next_sig(&tokens, i + 1).is_none_or(|nx| can_follow_non_null(&tokens[nx], src))
         {
             blank_range(&mut out, tokens[i].start, tokens[i].end);
             i += 1;
@@ -529,13 +771,19 @@ fn strip_typescript_syntax(src: &str) -> String {
 
         // 8. Generic call type arguments: `fn<Type>(...)` / `new Map<string, number>()`
         if txt == "<"
-            && prev_sig(&tokens, i).is_some_and(|p| tokens[p].kind == TokKind::Ident)
-            && let Some(after_gen) = skip_balanced_angles(&tokens, src, i)
-            && next_sig(&tokens, after_gen).is_some_and(|nx| tokens[nx].text(src) == "(")
+            && let Some(previous) = prev_sig(&tokens, i)
+            && tokens[previous].kind == TokKind::Ident
+            && let Some(after_gen) = skip_balanced_angles(&tokens, src, i, work_budget)?
+            && let Some(after_angle) = next_sig(&tokens, after_gen)
+            && tokens[after_angle].text(src) == "("
         {
             // Ensure no `;` inside `<...>` so we never eat comparison expressions.
             let has_semi = tokens[i..after_gen].iter().any(|t| t.text(src) == ";");
-            if !has_semi {
+            let spaced_operators = tokens[previous].end < tokens[i].start
+                && tokens[after_gen - 1].end < tokens[after_angle].start;
+            let spaced_comparison = spaced_operators
+                && !has_unambiguous_type_arguments(&tokens[i + 1..after_gen - 1], src);
+            if !has_semi && !spaced_comparison {
                 blank_range(&mut out, tokens[i].start, tokens[after_gen - 1].end);
                 i = after_gen;
                 continue;
@@ -545,7 +793,34 @@ fn strip_typescript_syntax(src: &str) -> String {
         i += 1;
     }
 
-    String::from_utf8(out).unwrap_or_else(|_| src.to_string())
+    Ok(String::from_utf8(out).unwrap_or_else(|_| src.to_string()))
+}
+
+fn has_unambiguous_type_arguments(tokens: &[Token], src: &str) -> bool {
+    tokens.iter().any(|token| {
+        if token.text(src) == "," {
+            return true;
+        }
+        if token.kind != TokKind::Ident {
+            return false;
+        }
+        let text = token.text(src);
+        matches!(
+            text,
+            "any"
+                | "bigint"
+                | "boolean"
+                | "never"
+                | "null"
+                | "number"
+                | "object"
+                | "string"
+                | "symbol"
+                | "undefined"
+                | "unknown"
+                | "void"
+        ) || text.chars().next().is_some_and(char::is_uppercase)
+    })
 }
 
 fn is_statement_start(tokens: &[Token], src: &str, idx: usize) -> bool {
@@ -561,28 +836,53 @@ fn is_statement_start(tokens: &[Token], src: &str, idx: usize) -> bool {
     has_nl && !matches!(tokens[p].text(src), "(" | "[" | "," | "=" | ":" | "?" | "&&" | "||" | "+")
 }
 
-fn skip_interface_decl(tokens: &[Token], src: &str, mut idx: usize) -> Option<usize> {
+fn skip_interface_decl(
+    tokens: &[Token],
+    src: &str,
+    mut idx: usize,
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
     // Advance until `{` then match balanced `}`
     while idx < tokens.len() {
+        consume_work(work_budget, 1)?;
         if tokens[idx].text(src) == "{" {
-            return find_matching_delim(tokens, src, idx, "{", "}");
+            return find_matching_delim(tokens, src, idx, "{", "}", work_budget);
         }
         if tokens[idx].text(src) == ";" {
-            return None;
+            return Ok(None);
         }
         idx += 1;
     }
-    None
+    Ok(None)
 }
 
-fn skip_optional_generics(tokens: &[Token], src: &str, idx: usize) -> Option<usize> {
-    let s = next_sig(tokens, idx)?;
-    if tokens[s].text(src) == "<" { skip_balanced_angles(tokens, src, s) } else { Some(s) }
+fn skip_optional_generics(
+    tokens: &[Token],
+    src: &str,
+    idx: usize,
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
+    let Some(s) = next_sig(tokens, idx) else {
+        return Ok(None);
+    };
+    if tokens[s].text(src) == "<" {
+        skip_balanced_angles(tokens, src, s, work_budget)
+    } else {
+        Ok(Some(s))
+    }
 }
 
-fn skip_balanced_angles(tokens: &[Token], src: &str, open_idx: usize) -> Option<usize> {
-    if tokens.get(open_idx)?.text(src) != "<" {
-        return None;
+fn skip_balanced_angles(
+    tokens: &[Token],
+    src: &str,
+    open_idx: usize,
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
+    let Some(open) = tokens.get(open_idx) else {
+        return Ok(None);
+    };
+    if open.text(src) != "<" {
+        return Ok(None);
     }
     let mut depth = 0i32;
     let mut paren = 0i32;
@@ -590,6 +890,7 @@ fn skip_balanced_angles(tokens: &[Token], src: &str, open_idx: usize) -> Option<
     let mut bracket = 0i32;
     let mut i = open_idx;
     while i < tokens.len() {
+        consume_work(work_budget, 1)?;
         let t = tokens[i].text(src);
         match t {
             "(" => paren += 1,
@@ -602,24 +903,24 @@ fn skip_balanced_angles(tokens: &[Token], src: &str, open_idx: usize) -> Option<
             ">" if paren == 0 && brace == 0 && bracket == 0 => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(i + 1);
+                    return Ok(Some(i + 1));
                 }
             }
             ">>" if paren == 0 && brace == 0 && bracket == 0 => {
                 depth -= 2;
                 if depth <= 0 {
-                    return Some(i + 1);
+                    return Ok(Some(i + 1));
                 }
             }
-            "&&" | "||" | ";" if paren == 0 && brace == 0 && bracket == 0 => return None,
+            "&&" | "||" | ";" if paren == 0 && brace == 0 && bracket == 0 => return Ok(None),
             _ => {}
         }
         if paren < 0 || brace < 0 || bracket < 0 {
-            return None;
+            return Ok(None);
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
 fn find_matching_delim(
@@ -628,45 +929,61 @@ fn find_matching_delim(
     open_idx: usize,
     open: &str,
     close: &str,
-) -> Option<usize> {
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
     let mut depth = 0i32;
     let mut i = open_idx;
     while i < tokens.len() {
+        consume_work(work_budget, 1)?;
         let t = tokens[i].text(src);
         if t == open {
             depth += 1;
         } else if t == close {
             depth -= 1;
             if depth == 0 {
-                return Some(i);
+                return Ok(Some(i));
             }
         }
         i += 1;
     }
-    None
+    Ok(None)
 }
 
-fn skip_binding_pattern(tokens: &[Token], src: &str, start: usize) -> Option<usize> {
+fn skip_binding_pattern(
+    tokens: &[Token],
+    src: &str,
+    start: usize,
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
     match tokens[start].text(src) {
-        "{" => find_matching_delim(tokens, src, start, "{", "}").map(|end| end + 1),
-        "[" => find_matching_delim(tokens, src, start, "[", "]").map(|end| end + 1),
-        _ if tokens[start].kind == TokKind::Ident => Some(start + 1),
-        _ => None,
+        "{" => {
+            Ok(find_matching_delim(tokens, src, start, "{", "}", work_budget)?.map(|end| end + 1))
+        }
+        "[" => {
+            Ok(find_matching_delim(tokens, src, start, "[", "]", work_budget)?.map(|end| end + 1))
+        }
+        _ if tokens[start].kind == TokKind::Ident => Ok(Some(start + 1)),
+        _ => Ok(None),
     }
 }
 
-fn is_arrow_after_paren(tokens: &[Token], src: &str, close_paren: usize) -> bool {
+fn is_arrow_after_paren(
+    tokens: &[Token],
+    src: &str,
+    close_paren: usize,
+    work_budget: &mut usize,
+) -> Result<bool, String> {
     let Some(nx) = next_sig(tokens, close_paren + 1) else {
-        return false;
+        return Ok(false);
     };
     if tokens[nx].text(src) == "=>" {
-        return true;
+        return Ok(true);
     }
     if tokens[nx].text(src) == ":" {
-        let after_ret = scan_type_expr(tokens, src, nx + 1, TypeStop::ArrowReturn);
-        return next_sig(tokens, after_ret).is_some_and(|j| tokens[j].text(src) == "=>");
+        let after_ret = scan_type_expr(tokens, src, nx + 1, TypeStop::ArrowReturn, work_budget)?;
+        return Ok(next_sig(tokens, after_ret).is_some_and(|j| tokens[j].text(src) == "=>"));
     }
-    false
+    Ok(false)
 }
 
 /// Strips `: Type` and optional `?` on parameters inside `( ... )`. Returns index of matching `)`.
@@ -675,12 +992,17 @@ fn strip_param_list(
     src: &str,
     open_paren: usize,
     out: &mut [u8],
-) -> Option<usize> {
-    let close_paren = find_matching_delim(tokens, src, open_paren, "(", ")")?;
+    work_budget: &mut usize,
+) -> Result<Option<usize>, String> {
+    let Some(close_paren) = find_matching_delim(tokens, src, open_paren, "(", ")", work_budget)?
+    else {
+        return Ok(None);
+    };
     let mut i = open_paren + 1;
     let mut depth = 0i32;
 
     while i < close_paren {
+        consume_work(work_budget, 1)?;
         if is_trivia(&tokens[i]) {
             i += 1;
             continue;
@@ -690,7 +1012,7 @@ fn strip_param_list(
             // Handle destructuring parameter `{ a, b }: Type`
             if depth == 0 && matches!(t, "{" | "[") {
                 let close = if t == "{" { "}" } else { "]" };
-                if let Some(end_pat) = find_matching_delim(tokens, src, i, t, close) {
+                if let Some(end_pat) = find_matching_delim(tokens, src, i, t, close, work_budget)? {
                     if let Some(nx) = next_sig(tokens, end_pat + 1)
                         && nx < close_paren
                     {
@@ -700,7 +1022,13 @@ fn strip_param_list(
                                 && c < close_paren
                                 && tokens[c].text(src) == ":"
                             {
-                                let end_ty = scan_type_expr(tokens, src, c + 1, TypeStop::Param);
+                                let end_ty = scan_type_expr(
+                                    tokens,
+                                    src,
+                                    c + 1,
+                                    TypeStop::Param,
+                                    work_budget,
+                                )?;
                                 if end_ty > c {
                                     blank_range(out, tokens[c].start, tokens[end_ty - 1].end);
                                     i = end_ty;
@@ -708,7 +1036,8 @@ fn strip_param_list(
                                 }
                             }
                         } else if tokens[nx].text(src) == ":" {
-                            let end_ty = scan_type_expr(tokens, src, nx + 1, TypeStop::Param);
+                            let end_ty =
+                                scan_type_expr(tokens, src, nx + 1, TypeStop::Param, work_budget)?;
                             if end_ty > nx {
                                 blank_range(out, tokens[nx].start, tokens[end_ty - 1].end);
                                 i = end_ty;
@@ -745,7 +1074,7 @@ fn strip_param_list(
                     && c < close_paren
                     && tokens[c].text(src) == ":"
                 {
-                    let end_ty = scan_type_expr(tokens, src, c + 1, TypeStop::Param);
+                    let end_ty = scan_type_expr(tokens, src, c + 1, TypeStop::Param, work_budget)?;
                     if end_ty > c {
                         blank_range(out, tokens[c].start, tokens[end_ty - 1].end);
                         i = end_ty;
@@ -753,7 +1082,7 @@ fn strip_param_list(
                     }
                 }
             } else if tokens[nx].text(src) == ":" {
-                let end_ty = scan_type_expr(tokens, src, nx + 1, TypeStop::Param);
+                let end_ty = scan_type_expr(tokens, src, nx + 1, TypeStop::Param, work_budget)?;
                 if end_ty > nx {
                     blank_range(out, tokens[nx].start, tokens[end_ty - 1].end);
                     i = end_ty;
@@ -765,7 +1094,7 @@ fn strip_param_list(
         i += 1;
     }
 
-    Some(close_paren)
+    Ok(Some(close_paren))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -780,7 +1109,13 @@ enum TypeStop {
 
 /// Scans forward from the start of a TypeScript type expression and returns the index of the
 /// first token that terminates the type expression.
-fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> usize {
+fn scan_type_expr(
+    tokens: &[Token],
+    src: &str,
+    start: usize,
+    stop: TypeStop,
+    work_budget: &mut usize,
+) -> Result<usize, String> {
     let n = tokens.len();
     let mut i = start;
     let mut paren = 0i32;
@@ -790,6 +1125,7 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
     let mut saw_any = false;
 
     while i < n {
+        consume_work(work_budget, 1)?;
         let tok = &tokens[i];
         if tok.kind == TokKind::Whitespace || tok.kind == TokKind::Comment {
             i += 1;
@@ -803,7 +1139,7 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
                 if !continues
                     && matches!(stop, TypeStop::AsExpr | TypeStop::Statement | TypeStop::VarDecl)
                 {
-                    return i;
+                    return Ok(i);
                 }
             }
             i += 1;
@@ -851,12 +1187,12 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
                 ),
             };
             if should_stop {
-                return i;
+                return Ok(i);
             }
             // In `as Type`, a second consecutive identifier (like `as any as Foo` stops at `as`,
             // or `const x = y as Foo\nreturn x`) terminates if not a type combinator.
             if stop == TypeStop::AsExpr && saw_any && matches!(t, "as" | "satisfies") {
-                return i;
+                return Ok(i);
             }
         }
 
@@ -864,21 +1200,21 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
             "(" => paren += 1,
             ")" => {
                 if paren == 0 {
-                    return i;
+                    return Ok(i);
                 }
                 paren -= 1;
             }
             "{" => brace += 1,
             "}" => {
                 if brace == 0 {
-                    return i;
+                    return Ok(i);
                 }
                 brace -= 1;
             }
             "[" => bracket += 1,
             "]" => {
                 if bracket == 0 {
-                    return i;
+                    return Ok(i);
                 }
                 bracket -= 1;
             }
@@ -887,7 +1223,7 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
                 if angle > 0 {
                     angle -= 1;
                 } else {
-                    return i;
+                    return Ok(i);
                 }
             }
             ">>" => {
@@ -896,7 +1232,7 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
                 } else if angle == 1 {
                     angle = 0;
                 } else {
-                    return i;
+                    return Ok(i);
                 }
             }
             _ => {}
@@ -906,7 +1242,7 @@ fn scan_type_expr(tokens: &[Token], src: &str, start: usize, stop: TypeStop) -> 
         i += 1;
     }
 
-    i
+    Ok(i)
 }
 
 fn is_non_expression_keyword(text: &str) -> bool {
@@ -1059,6 +1395,56 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
         for source in cases {
             assert_eq!(preprocess_code(source, true), source);
         }
+    }
+
+    #[test]
+    fn handles_regex_non_null_and_comparisons_in_interpolations() {
+        let regex =
+            "const s = `${/'/.test(String.fromCharCode(39))}`; const n: number = 1; return n;";
+        let processed = preprocess_code(regex, true);
+        assert!(processed.contains("/'/"), "regex literal was changed: {processed}");
+        assert!(!processed.contains(": number"), "type annotation survived: {processed}");
+
+        let non_null = "const x: number = 1; return `${x!}`;";
+        let processed = preprocess_code(non_null, true);
+        assert!(!processed.contains("x!"), "non-null assertion survived: {processed}");
+        assert!(processed.contains("${x }"), "interpolation was not preserved: {processed}");
+
+        let comparison = "const s = `${a < b > (c)}`; const t = `${f<number>(c)}`;";
+        let processed = preprocess_code(comparison, true);
+        assert!(processed.contains("${a < b > (c)}"), "comparison was rewritten: {processed}");
+        assert!(!processed.contains("<number>"), "generic arguments survived: {processed}");
+
+        let spaced = "const map = new Map <string, number> ();";
+        let processed = preprocess_code(spaced, true);
+        assert!(!processed.contains("<string, number>"), "spaced generics survived: {processed}");
+
+        let postfix = "const s = `${a++ / 2}`; const n: number = 1;";
+        let processed = preprocess_code(postfix, true);
+        assert!(processed.contains("${a++ / 2}"), "postfix expression changed: {processed}");
+        assert!(
+            !processed.contains(": number"),
+            "postfix broke interpolation scanning: {processed}"
+        );
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn bounds_nested_template_preprocessing() {
+        let ordinary = "return `outer ${`inner ${1}`}`;";
+        assert!(try_preprocess_code(ordinary, true).is_ok());
+
+        let mut deeply_nested = "return 1;".to_string();
+        for _ in 0..=MAX_TEMPLATE_NESTING + 1 {
+            deeply_nested = format!("return `outer ${{{deeply_nested}}}`;");
+        }
+        assert!(try_preprocess_code(&deeply_nested, true).is_err());
+
+        let source = "((((a))))";
+        let mut token_budget = 1024;
+        let tokens = tokenize(source, 0, &mut token_budget).expect("tokenize");
+        let mut scan_budget = 2;
+        assert!(find_matching_delim(&tokens, source, 0, "(", ")", &mut scan_budget).is_err());
     }
 
     #[test]

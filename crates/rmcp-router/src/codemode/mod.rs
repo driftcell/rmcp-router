@@ -25,15 +25,64 @@ pub use config::{
 pub use error::{CodeModeError, ExecutionErrorKind, ValidationError};
 pub use handler::{CodeMode, CodeModeBuilder};
 pub use render::{AskamaRenderer, OutputRenderer, PlainTextRenderer};
+#[cfg(feature = "quickjs")]
+#[cfg_attr(docsrs, doc(cfg(feature = "quickjs")))]
+pub use runtime::QuickJsExecutor;
 pub use runtime::{
-    CodeExecutor, ConsoleLevel, ExecuteCodeParams, ExecuteOutput, QuickJsExecutor, ToolBinding,
-    ToolInvokeError, ToolInvoker,
+    CodeExecutor, ConsoleLevel, ExecuteCodeParams, ExecuteOutput, ToolBinding, ToolInvokeError,
+    ToolInvoker,
     preprocess::{preprocess_code, strip_markdown_fence},
 };
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
 pub use search::{Bm25fSearcher, IndexedTool, SearchHit, SearchQuery, Tokenizer, ToolSearcher};
 
 use crate::{McpRouter, RouterError, Separator};
+
+impl<S> McpRouter<S>
+where
+    S: rmcp::service::MaybeSend + Sync + 'static,
+{
+    /// Compiles this stateful router with `state` into a [`CodeMode<S>`] server.
+    ///
+    /// # Panics
+    /// Panics if the separator is not [`Separator::Dot`], route validation fails, or
+    /// Code Mode catalog validation fails.
+    pub fn into_codemode_with_state(self, state: S) -> CodeMode<S> {
+        self.try_into_codemode_with_state(state)
+            .unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+    }
+
+    /// Fallible variant of [`Self::into_codemode_with_state`].
+    pub fn try_into_codemode_with_state(self, state: S) -> Result<CodeMode<S>, RouterError> {
+        self.try_into_codemode_with_state_and(state, |b| b)
+    }
+
+    /// Compiles this stateful router with `state` and custom [`CodeModeBuilder<S>`]
+    /// configuration, validating the compiled catalog immediately.
+    pub fn try_into_codemode_with_state_and(
+        mut self,
+        state: S,
+        configure: impl FnOnce(CodeModeBuilder<S>) -> CodeModeBuilder<S>,
+    ) -> Result<CodeMode<S>, RouterError> {
+        if self.config.separator != Separator::Dot {
+            return Err(RouterError::IncompatibleSeparatorForCodeMode {
+                found: self.config.separator.as_str(),
+            });
+        }
+
+        let router_inject = self.config.inject_instructions;
+        self.config.inject_instructions = false;
+
+        let server = self.try_into_server_with_state(state)?;
+        let code_mode = configure(CodeMode::builder(server).inject_instructions(router_inject))
+            .try_build()
+            .map_err(|error| match error {
+                CodeModeError::Validation(errors) => RouterError::CodeModeValidation { errors },
+                other => RouterError::CodeModeBuild { message: other.to_string() },
+            })?;
+        Ok(code_mode)
+    }
+}
 
 impl McpRouter<()> {
     /// Compiles this stateless router into a built-in [`CodeMode`] server.
@@ -50,12 +99,12 @@ impl McpRouter<()> {
     /// Panics if the separator is not [`Separator::Dot`], route validation fails, or
     /// Code Mode catalog validation fails.
     pub fn into_codemode(self) -> CodeMode {
-        self.try_into_codemode().unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+        self.into_codemode_with_state(())
     }
 
     /// Fallible variant of [`Self::into_codemode`].
     pub fn try_into_codemode(self) -> Result<CodeMode, RouterError> {
-        self.try_into_codemode_with(|b| b)
+        self.try_into_codemode_with_state(())
     }
 
     /// Compiles this stateless router into a [`CodeMode`] server with custom
@@ -65,26 +114,9 @@ impl McpRouter<()> {
     /// injects the top-level group overview at most once (honoring [`Self::inject_instructions`]
     /// as the initial default for [`CodeModeBuilder::inject_instructions`]).
     pub fn try_into_codemode_with(
-        mut self,
-        configure: impl FnOnce(CodeModeBuilder) -> CodeModeBuilder,
+        self,
+        configure: impl FnOnce(CodeModeBuilder<()>) -> CodeModeBuilder<()>,
     ) -> Result<CodeMode, RouterError> {
-        if self.config.separator != Separator::Dot {
-            return Err(RouterError::IncompatibleSeparatorForCodeMode {
-                found: self.config.separator.as_str(),
-            });
-        }
-
-        let router_inject = self.config.inject_instructions;
-        self.config.inject_instructions = false;
-
-        let server = self.try_into_server()?;
-        let code_mode =
-            configure(CodeMode::builder(server).inject_instructions(router_inject)).build();
-        if !code_mode.catalog().validation_errors.is_empty() {
-            return Err(RouterError::CodeModeValidation {
-                errors: code_mode.catalog().validation_errors.clone(),
-            });
-        }
-        Ok(code_mode)
+        self.try_into_codemode_with_state_and((), configure)
     }
 }

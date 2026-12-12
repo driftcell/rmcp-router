@@ -25,6 +25,7 @@ pub struct McpServer<S = ()> {
     pub(crate) config: ServerConfig,
     pub(crate) manifest: Arc<RouterManifest>,
     pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
+    pub(crate) l0_instructions_injected: bool,
 }
 
 impl<S> Clone for McpServer<S> {
@@ -35,6 +36,7 @@ impl<S> Clone for McpServer<S> {
             config: self.config.clone(),
             manifest: Arc::clone(&self.manifest),
             fallback: self.fallback.as_ref().map(Arc::clone),
+            l0_instructions_injected: self.l0_instructions_injected,
         }
     }
 }
@@ -53,6 +55,14 @@ impl<S> McpServer<S> {
     /// Returns the read-only [`RouterManifest`] captured when this server was built.
     pub fn manifest(&self) -> &RouterManifest {
         &self.manifest
+    }
+
+    /// Wraps this server in a [`crate::codemode::CodeMode`] handler with default configuration.
+    #[cfg(feature = "codemode-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
+    #[must_use]
+    pub fn into_codemode(self) -> crate::codemode::CodeMode<S> {
+        crate::codemode::CodeMode::new(self)
     }
 }
 

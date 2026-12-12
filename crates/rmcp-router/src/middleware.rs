@@ -58,7 +58,7 @@ impl<S> Next<S> {
 /// ```rust
 /// use rmcp_router::{McpRouter, middleware};
 ///
-/// let router = McpRouter::stateless().layer(middleware::from_fn(|ctx, next| async move {
+/// let router = McpRouter::<()>::new().layer(middleware::from_fn(|ctx, next| async move {
 ///     let _tool_name = ctx.name.clone();
 ///     next.run(ctx).await
 /// }));

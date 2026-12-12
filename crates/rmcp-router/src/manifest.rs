@@ -58,6 +58,46 @@ pub(crate) fn effective_summary_from(
     description.and_then(summarize_description)
 }
 
+/// Finds the end byte offset of the first sentence in `normalized`, ignoring ASCII `.`/`!`/`?`
+/// inside dotted identifiers, version numbers, or inline code spans (such as `` `github.prs` ``).
+pub(crate) fn find_sentence_end(normalized: &str) -> usize {
+    let mut in_backtick = false;
+    let mut remaining_backticks = normalized.bytes().filter(|byte| *byte == b'`').count();
+    let mut iter = normalized.char_indices().peekable();
+    while let Some((index, ch)) = iter.next() {
+        if ch == '`' {
+            remaining_backticks -= 1;
+            if in_backtick {
+                in_backtick = false;
+            } else if remaining_backticks > 0 {
+                in_backtick = true;
+            }
+            continue;
+        }
+        if matches!(ch, '。' | '！' | '？') {
+            return index + ch.len_utf8();
+        }
+        if !in_backtick && matches!(ch, '.' | '!' | '?') {
+            if ch == '.' && is_abbreviation_dot(&normalized[..index]) {
+                continue;
+            }
+            match iter.peek() {
+                None => return index + ch.len_utf8(),
+                Some((_, next)) if next.is_whitespace() => return index + ch.len_utf8(),
+                Some((_, next)) if matches!(next, ')' | ']' | '"' | '\'') => {
+                    let after_punct = index + ch.len_utf8() + next.len_utf8();
+                    let rest = &normalized[after_punct..];
+                    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                        return after_punct;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    normalized.len()
+}
+
 /// Extracts the first non-empty line/sentence from a multi-line description, capped on a UTF-8 boundary.
 pub(crate) fn summarize_description(raw: &str) -> Option<String> {
     let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
@@ -65,13 +105,7 @@ pub(crate) fn summarize_description(raw: &str) -> Option<String> {
     if normalized.is_empty() {
         return None;
     }
-    let sentence_end = normalized
-        .char_indices()
-        .find_map(|(index, token)| {
-            matches!(token, '.' | '!' | '?' | '。' | '！' | '？')
-                .then_some(index + token.len_utf8())
-        })
-        .unwrap_or(normalized.len());
+    let sentence_end = find_sentence_end(&normalized);
     let sentence = &normalized[..sentence_end];
     if sentence.chars().count() <= MAX_DERIVED_SUMMARY_CHARS {
         Some(sentence.to_string())
@@ -136,4 +170,25 @@ impl fmt::Display for RouterManifest {
         }
         Ok(())
     }
+}
+
+fn is_abbreviation_dot(before_dot: &str) -> bool {
+    let bytes = before_dot.as_bytes();
+    // Dotted abbreviations like `e.g.`, `i.e.`, `u.s.` (ends with `.<single ascii letter>`).
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1].is_ascii_alphabetic()
+        && bytes[bytes.len() - 2] == b'.'
+    {
+        return true;
+    }
+    for abbr in ["etc", "vs", "eg", "ie", "mr", "mrs", "ms", "dr", "prof", "sr", "jr"] {
+        if let Some(start) = before_dot.len().checked_sub(abbr.len())
+            && let Some(suffix) = before_dot.get(start..)
+            && suffix.eq_ignore_ascii_case(abbr)
+            && before_dot[..start].chars().next_back().is_none_or(|c| !c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+    }
+    false
 }

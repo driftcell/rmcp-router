@@ -20,6 +20,15 @@ struct DocFields {
     len: [usize; 5],
 }
 
+/// Lightweight per-tool metadata retained after indexing so full `Tool` schemas
+/// and `search_keywords` can be dropped immediately after `Bm25fSearcher::build`.
+#[derive(Debug)]
+struct IndexedMeta {
+    mcp_name: String,
+    js_path: String,
+    group_segments: Vec<String>,
+}
+
 /// Pure-Rust fielded BM25F searcher with group filters and exact tool lookup.
 ///
 /// The index is immutable after construction. It weights five fields independently—names,
@@ -34,7 +43,7 @@ pub struct Bm25fSearcher {
     config: SearchConfig,
     root_namespace: String,
     tokenizer: Tokenizer,
-    entries: Vec<IndexedTool>,
+    entries: Vec<IndexedMeta>,
     docs: Vec<DocFields>,
     avgdl: [f64; 5],
     df: HashMap<String, usize>,
@@ -75,14 +84,17 @@ impl Bm25fSearcher {
         let tokenizer = Tokenizer::from_config(&config);
 
         let mut docs = Vec::with_capacity(entries.len());
+        let mut metas = Vec::with_capacity(entries.len());
         let mut total_len = [0usize; 5];
         let mut df: HashMap<String, usize> = HashMap::new();
         let mut exact_lookup = HashMap::new();
+        let root_dot = format!("{root_namespace}.");
 
-        for (idx, entry) in entries.iter().enumerate() {
-            exact_lookup.insert(entry.tool.name.to_string(), idx);
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let mcp_name = entry.tool.name.to_string();
+            exact_lookup.insert(mcp_name.clone(), idx);
             exact_lookup.insert(entry.js_path.clone(), idx);
-            if let Some(stripped) = entry.js_path.strip_prefix(&format!("{root_namespace}.")) {
+            if let Some(stripped) = entry.js_path.strip_prefix(&root_dot) {
                 exact_lookup.insert(stripped.to_string(), idx);
             }
 
@@ -103,9 +115,14 @@ impl Bm25fSearcher {
                 *df.entry(term.to_string()).or_insert(0) += 1;
             }
             docs.push(fields);
+            metas.push(IndexedMeta {
+                mcp_name,
+                js_path: entry.js_path,
+                group_segments: entry.group_segments,
+            });
         }
 
-        let n = entries.len().max(1) as f64;
+        let n = metas.len().max(1) as f64;
         let avgdl = [
             (total_len[0] as f64 / n).max(1.0),
             (total_len[1] as f64 / n).max(1.0),
@@ -114,24 +131,44 @@ impl Bm25fSearcher {
             (total_len[4] as f64 / n).max(1.0),
         ];
 
-        Self { config, root_namespace, tokenizer, entries, docs, avgdl, df, exact_lookup }
+        Self { config, root_namespace, tokenizer, entries: metas, docs, avgdl, df, exact_lookup }
     }
 
     fn normalize_group_prefix(&self, raw: &str) -> Vec<String> {
         let trimmed = raw.trim();
-        let without_root =
-            trimmed.strip_prefix(&format!("{}.", self.root_namespace)).unwrap_or(trimmed);
-        let without_glob =
-            without_root.trim_end_matches(".*").trim_end_matches('*').trim_end_matches('.');
-        if without_glob.is_empty() {
+        if trimmed.eq_ignore_ascii_case(&self.root_namespace) {
             return Vec::new();
         }
-        without_glob.split('.').filter(|s| !s.is_empty()).map(ToString::to_string).collect()
+        let root_dot = format!("{}.", self.root_namespace);
+        let without_root = if trimmed.len() >= root_dot.len()
+            && trimmed.is_char_boundary(root_dot.len())
+            && trimmed[..root_dot.len()].eq_ignore_ascii_case(&root_dot)
+        {
+            &trimmed[root_dot.len()..]
+        } else {
+            trimmed
+        };
+        let normalized = crate::codemode::config::normalize_group_key(without_root);
+        let cleaned = normalized.trim_matches('.');
+        if cleaned.is_empty() {
+            return Vec::new();
+        }
+        cleaned.split('.').filter(|s| !s.is_empty()).map(ToString::to_string).collect()
     }
 
-    fn matches_group(&self, entry: &IndexedTool, prefix: &[String]) -> bool {
+    fn matches_group(&self, entry: &IndexedMeta, prefix: &[String]) -> bool {
         if prefix.is_empty() {
             return true;
+        }
+        if prefix.iter().any(|seg| seg.contains('*')) {
+            let full_segs: Vec<String> = entry
+                .js_path
+                .strip_prefix(&format!("{}.", self.root_namespace))
+                .unwrap_or(&entry.js_path)
+                .split('.')
+                .map(ToString::to_string)
+                .collect();
+            return crate::codemode::browse::matches_glob_ci(&full_segs, prefix);
         }
         if entry.group_segments.len() < prefix.len() {
             return false;
@@ -197,7 +234,7 @@ impl ToolSearcher for Bm25fSearcher {
                 if let Some(idx) = resolved {
                     if seen.insert(idx) {
                         hits.push(SearchHit {
-                            mcp_name: self.entries[idx].tool.name.to_string(),
+                            mcp_name: self.entries[idx].mcp_name.clone(),
                             js_path: self.entries[idx].js_path.clone(),
                             score: 1.0,
                         });
@@ -260,7 +297,7 @@ impl ToolSearcher for Bm25fSearcher {
             let mut hits: Vec<SearchHit> = candidate_indices
                 .into_iter()
                 .map(|idx| SearchHit {
-                    mcp_name: self.entries[idx].tool.name.to_string(),
+                    mcp_name: self.entries[idx].mcp_name.clone(),
                     js_path: self.entries[idx].js_path.clone(),
                     score: 1.0,
                 })
@@ -290,7 +327,7 @@ impl ToolSearcher for Bm25fSearcher {
             .into_iter()
             .take(limit)
             .map(|(idx, score)| SearchHit {
-                mcp_name: self.entries[idx].tool.name.to_string(),
+                mcp_name: self.entries[idx].mcp_name.clone(),
                 js_path: self.entries[idx].js_path.clone(),
                 score,
             })

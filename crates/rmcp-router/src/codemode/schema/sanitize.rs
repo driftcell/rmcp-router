@@ -109,10 +109,46 @@ pub fn is_valid_js_identifier(ident: &str) -> bool {
     !is_reserved_word(ident)
 }
 
+/// Built-in global object names that must not be shadowed by a Code Mode root namespace.
+///
+/// NOTE: Kept strictly sorted in ASCII lexicographical order for `binary_search`.
+const SHADOWED_GLOBALS: &[&str] = &[
+    "Array",
+    "BigInt",
+    "Boolean",
+    "Date",
+    "Error",
+    "Function",
+    "Infinity",
+    "JSON",
+    "Map",
+    "Math",
+    "NaN",
+    "Number",
+    "Object",
+    "Promise",
+    "Proxy",
+    "Reflect",
+    "RegExp",
+    "Set",
+    "String",
+    "Symbol",
+    "WeakMap",
+    "WeakSet",
+    "console",
+    "globalThis",
+];
+
 /// Returns `true` if `word` is a JS/TS reserved keyword or prototype hazard key.
 #[must_use]
 pub fn is_reserved_word(word: &str) -> bool {
     RESERVED_WORDS.binary_search(&word).is_ok()
+}
+
+/// Returns `true` if `ident` would shadow a core JS runtime global (such as `console` or `Object`).
+#[must_use]
+pub(crate) fn is_shadowed_global(ident: &str) -> bool {
+    SHADOWED_GLOBALS.binary_search(&ident).is_ok()
 }
 
 /// Sanitizes an arbitrary namespace or function segment into a deterministic JS/TS identifier.

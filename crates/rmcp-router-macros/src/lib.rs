@@ -29,8 +29,6 @@ struct ToolFnAttribute {
     meta: Option<Expr>,
     exposure: Option<darling::util::PreservedStrExpr>,
     search_keywords: Option<Expr>,
-    #[allow(dead_code)]
-    local: bool,
 }
 
 #[derive(FromMeta, Default, Debug)]
@@ -138,13 +136,15 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
 
     let description_expr = match attribute.description {
         Some(desc) => Some(Expr::from(desc)),
-        None => fn_item.attrs.iter().try_fold(None, extract_doc_line)?,
+        None => extract_doc_description(&fn_item.attrs)?,
     };
     let description_tokens = match description_expr {
         Some(expr) => quote! { Some(#expr.into()) },
         None => quote! { None },
     };
 
+    let has_custom_input_schema = attribute.input_schema.is_some();
+    let has_custom_output_schema = attribute.output_schema.is_some();
     let input_schema_expr = if let Some(schema) = attribute.input_schema {
         schema
     } else if let Some(params_ty) = find_parameters_type_in_sig(&fn_item.sig) {
@@ -186,8 +186,6 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
     });
 
     let title_call = attribute.title.map(|t| quote! { .with_title(#t) }).unwrap_or_default();
-    let output_schema_call =
-        output_schema_expr.map(|s| quote! { .with_raw_output_schema(#s) }).unwrap_or_default();
     let annotations_call = attribute
         .annotations
         .map(|ann| {
@@ -223,13 +221,47 @@ fn expand_tool_fn(attr: TokenStream2, input: TokenStream2) -> syn::Result<TokenS
         .map(|kw| quote! { .with_search_keywords(#kw) })
         .unwrap_or_default();
 
+    let spec_generics = non_lifetime_generics(&fn_item.sig.generics);
+    let (spec_impl_generics, _, spec_where_clause) = spec_generics.split_for_impl();
+
+    // For non-generic tool functions whose schemas are purely type-derived, cache the generated
+    // `Arc<JsonObject>` in a process-wide `OnceLock` so repeated router builds share one schema.
+    let cached_input_schema_tokens = if spec_generics.params.is_empty() && !has_custom_input_schema
+    {
+        quote! {
+            {
+                static __RMCP_INPUT_SCHEMA: ::std::sync::OnceLock<
+                    ::std::sync::Arc<::rmcp::model::JsonObject>,
+                > = ::std::sync::OnceLock::new();
+                ::std::sync::Arc::clone(__RMCP_INPUT_SCHEMA.get_or_init(|| #input_schema_expr))
+            }
+        }
+    } else {
+        quote! { #input_schema_expr }
+    };
+
+    let output_schema_call = match output_schema_expr {
+        Some(s) if spec_generics.params.is_empty() && !has_custom_output_schema => {
+            quote! {
+                .with_raw_output_schema({
+                    static __RMCP_OUTPUT_SCHEMA: ::std::sync::OnceLock<
+                        ::std::sync::Arc<::rmcp::model::JsonObject>,
+                    > = ::std::sync::OnceLock::new();
+                    ::std::sync::Arc::clone(__RMCP_OUTPUT_SCHEMA.get_or_init(|| #s))
+                })
+            }
+        }
+        Some(s) => quote! { .with_raw_output_schema(#s) },
+        None => TokenStream2::new(),
+    };
+
     Ok(quote! {
         #[doc(hidden)]
-        #vis fn #spec_fn_ident() -> ::rmcp_router::ToolSpec {
+        #vis fn #spec_fn_ident #spec_impl_generics () -> ::rmcp_router::ToolSpec #spec_where_clause {
             let tool = ::rmcp::model::Tool::new_with_raw(
                 #name,
                 #description_tokens,
-                #input_schema_expr,
+                #cached_input_schema_tokens,
             )
             #title_call
             #output_schema_call
@@ -271,8 +303,11 @@ fn build_handler_wrapper(
         ReturnType::Type(_, ty) => quote! { #ty },
     };
 
+    let (impl_generics, _, where_clause) = fn_item.sig.generics.split_for_impl();
+
     // Detect leading `&State` (shared reference) vs `&mut State` (unsupported).
-    let borrowed_state_ty: Option<&Type> = if let Some(first) = typed_inputs.first() {
+    let borrowed_state_ref: Option<&syn::TypeReference> = if let Some(first) = typed_inputs.first()
+    {
         if let Type::Reference(type_ref) = &*first.ty {
             if type_ref.mutability.is_some() {
                 return Err(syn::Error::new_spanned(
@@ -281,7 +316,7 @@ fn build_handler_wrapper(
                      use interior mutability (such as Mutex or RwLock) for mutation",
                 ));
             }
-            Some(&*type_ref.elem)
+            Some(type_ref)
         } else {
             None
         }
@@ -289,17 +324,20 @@ fn build_handler_wrapper(
         None
     };
 
-    if is_async && let Some(state_ty) = borrowed_state_ty {
+    if is_async && let Some(state_ref) = borrowed_state_ref {
+        let state_ty = &*state_ref.elem;
         let rest_idents: Vec<syn::Ident> =
             (1..typed_inputs.len()).map(|idx| format_ident!("__rmcp_arg_{idx}")).collect();
         let rest_tys: Vec<&Type> = typed_inputs[1..].iter().map(|pt| &*pt.ty).collect();
+        let handler_generics = late_bound_handler_generics(&fn_item.sig.generics);
+        let (handler_impl_generics, _, handler_where_clause) = handler_generics.split_for_impl();
 
         return Ok(quote! {
             #[doc(hidden)]
-            #vis fn #handler_fn_ident(
+            #vis fn #handler_fn_ident #handler_impl_generics (
                 __rmcp_state: &#state_ty,
                 #(#rest_idents: #rest_tys,)*
-            ) -> ::rmcp_router::BoxFuture<'_, #ret_ty> {
+            ) -> ::rmcp_router::BoxFuture<'_, #ret_ty> #handler_where_clause {
                 ::std::boxed::Box::pin(#fn_ident(__rmcp_state, #(#rest_idents,)*))
             }
         });
@@ -312,18 +350,18 @@ fn build_handler_wrapper(
     if is_async {
         Ok(quote! {
             #[doc(hidden)]
-            #vis async fn #handler_fn_ident(
+            #vis async fn #handler_fn_ident #impl_generics (
                 #(#arg_idents: #arg_tys,)*
-            ) -> #ret_ty {
+            ) -> #ret_ty #where_clause {
                 #fn_ident(#(#arg_idents,)*).await
             }
         })
     } else {
         Ok(quote! {
             #[doc(hidden)]
-            #vis fn #handler_fn_ident(
+            #vis fn #handler_fn_ident #impl_generics (
                 #(#arg_idents: #arg_tys,)*
-            ) -> #ret_ty {
+            ) -> #ret_ty #where_clause {
                 #fn_ident(#(#arg_idents,)*)
             }
         })
@@ -358,39 +396,311 @@ fn wrap_option<T: ToTokens>(val: Option<T>) -> TokenStream2 {
     val.map(|v| quote! { Some(#v.into()) }).unwrap_or_else(|| quote! { None })
 }
 
-fn extract_doc_line(existing_docs: Option<Expr>, attr: &Attribute) -> syn::Result<Option<Expr>> {
-    if !attr.path().is_ident("doc") {
-        return Ok(existing_docs);
-    }
+fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
+    let stripped_lifetimes: std::collections::HashSet<String> = generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Lifetime(lt) => Some(lt.lifetime.ident.to_string()),
+            _ => None,
+        })
+        .collect();
 
-    let syn::Meta::NameValue(name_value) = &attr.meta else {
-        return Ok(existing_docs);
-    };
-
-    let value = &name_value.value;
-    let this_expr: Option<Expr> = match value {
-        Expr::Macro(_) => Some(value.clone()),
-        Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit_str), .. }) => {
-            let content = lit_str.value().trim().to_string();
-            if content.is_empty() {
-                return Ok(existing_docs);
+    let mut out = syn::Generics::default();
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Type(tp) => {
+                let mut cloned = tp.clone();
+                if !stripped_lifetimes.is_empty() {
+                    cloned.bounds = cloned
+                        .bounds
+                        .into_iter()
+                        .filter(|bound| match bound {
+                            syn::TypeParamBound::Lifetime(lt) => {
+                                !stripped_lifetimes.contains(&lt.ident.to_string())
+                            }
+                            other => {
+                                let s = other.to_token_stream().to_string();
+                                !stripped_lifetimes.iter().any(|lt| s.contains(&format!("'{lt}")))
+                            }
+                        })
+                        .collect();
+                }
+                out.params.push(syn::GenericParam::Type(cloned));
             }
-            Some(Expr::Lit(syn::ExprLit {
-                attrs: Vec::new(),
-                lit: syn::Lit::Str(syn::LitStr::new(&content, lit_str.span())),
-            }))
+            syn::GenericParam::Const(cp) => out.params.push(syn::GenericParam::Const(cp.clone())),
         }
-        _ => return Ok(existing_docs),
-    };
-
-    match (existing_docs, this_expr) {
-        (Some(existing), Some(this)) => {
-            syn::parse2::<Expr>(quote! { concat!(#existing, "\n", #this) }).map(Some)
-        }
-        (Some(existing), None) => Ok(Some(existing)),
-        (None, Some(this)) => Ok(Some(this)),
-        (None, None) => Ok(None),
     }
+    if let Some(wc) = &generics.where_clause {
+        let mut new_wc =
+            syn::WhereClause { where_token: wc.where_token, predicates: Punctuated::new() };
+        for pred in &wc.predicates {
+            match pred {
+                syn::WherePredicate::Lifetime(_) => {}
+                syn::WherePredicate::Type(pt) => {
+                    let mut cloned = pt.clone();
+                    if !stripped_lifetimes.is_empty() {
+                        // Drop predicates whose bounded type or bounds mention a stripped lifetime.
+                        let ty_str = cloned.bounded_ty.to_token_stream().to_string();
+                        if stripped_lifetimes.iter().any(|lt| ty_str.contains(&format!("'{lt}"))) {
+                            continue;
+                        }
+                        cloned.bounds = cloned
+                            .bounds
+                            .into_iter()
+                            .filter(|bound| match bound {
+                                syn::TypeParamBound::Lifetime(lt) => {
+                                    !stripped_lifetimes.contains(&lt.ident.to_string())
+                                }
+                                other => {
+                                    let s = other.to_token_stream().to_string();
+                                    !stripped_lifetimes
+                                        .iter()
+                                        .any(|lt| s.contains(&format!("'{lt}")))
+                                }
+                            })
+                            .collect();
+                        if cloned.bounds.is_empty() {
+                            continue;
+                        }
+                    }
+                    new_wc.predicates.push(syn::WherePredicate::Type(cloned));
+                }
+                other => new_wc.predicates.push(other.clone()),
+            }
+        }
+        if !new_wc.predicates.is_empty() {
+            out.where_clause = Some(new_wc);
+        }
+    }
+    out
+}
+
+fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
+    let lifetime_params: Vec<syn::LifetimeParam> = generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Lifetime(param) => Some(param.clone()),
+            _ => None,
+        })
+        .collect();
+    if lifetime_params.is_empty() {
+        return generics.clone();
+    }
+    let stripped_lifetimes: std::collections::HashSet<String> =
+        lifetime_params.iter().map(|param| param.lifetime.ident.to_string()).collect();
+
+    fn higher_ranked_lifetimes(params: &[syn::LifetimeParam]) -> syn::BoundLifetimes {
+        let lifetimes = params
+            .iter()
+            .cloned()
+            .map(|mut param| {
+                param.colon_token = None;
+                param.bounds = Punctuated::new();
+                syn::GenericParam::Lifetime(param)
+            })
+            .collect();
+        syn::BoundLifetimes {
+            for_token: Default::default(),
+            lt_token: Default::default(),
+            lifetimes,
+            gt_token: Default::default(),
+        }
+    }
+
+    fn extend_higher_ranked_lifetimes(
+        existing: &mut Option<syn::BoundLifetimes>,
+        params: &[syn::LifetimeParam],
+    ) {
+        let additional = higher_ranked_lifetimes(params);
+        let Some(existing) = existing else {
+            *existing = Some(additional);
+            return;
+        };
+        let bound_names: std::collections::HashSet<String> = existing
+            .lifetimes
+            .iter()
+            .filter_map(|param| match param {
+                syn::GenericParam::Lifetime(param) => Some(param.lifetime.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+        for param in additional.lifetimes {
+            let name = match &param {
+                syn::GenericParam::Lifetime(param) => param.lifetime.ident.to_string(),
+                _ => continue,
+            };
+            if !bound_names.contains(&name) {
+                existing.lifetimes.push(param);
+            }
+        }
+    }
+
+    fn mentions_lifetime(
+        tokens: &dyn ToTokens,
+        lifetimes: &std::collections::HashSet<String>,
+    ) -> bool {
+        let text = tokens.to_token_stream().to_string();
+        lifetimes.iter().any(|lifetime| text.contains(&format!("'{lifetime}")))
+    }
+
+    fn late_bound_param_bound(
+        bound: syn::TypeParamBound,
+        lifetime_params: &[syn::LifetimeParam],
+        stripped_lifetimes: &std::collections::HashSet<String>,
+    ) -> Option<syn::TypeParamBound> {
+        match bound {
+            syn::TypeParamBound::Lifetime(lifetime)
+                if stripped_lifetimes.contains(&lifetime.ident.to_string()) =>
+            {
+                None
+            }
+            syn::TypeParamBound::Trait(mut trait_bound)
+                if mentions_lifetime(&trait_bound, stripped_lifetimes) =>
+            {
+                extend_higher_ranked_lifetimes(&mut trait_bound.lifetimes, lifetime_params);
+                Some(syn::TypeParamBound::Trait(trait_bound))
+            }
+            other => Some(other),
+        }
+    }
+
+    let mut out = syn::Generics::default();
+    for param in &generics.params {
+        match param {
+            syn::GenericParam::Lifetime(_) => {}
+            syn::GenericParam::Type(param) => {
+                let mut cloned = param.clone();
+                cloned.bounds = cloned
+                    .bounds
+                    .into_iter()
+                    .filter_map(|bound| {
+                        late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                    })
+                    .collect();
+                out.params.push(syn::GenericParam::Type(cloned));
+            }
+            syn::GenericParam::Const(param) => {
+                out.params.push(syn::GenericParam::Const(param.clone()));
+            }
+        }
+    }
+
+    if let Some(where_clause) = &generics.where_clause {
+        let mut rewritten = syn::WhereClause {
+            where_token: where_clause.where_token,
+            predicates: Punctuated::new(),
+        };
+        for predicate in &where_clause.predicates {
+            match predicate {
+                syn::WherePredicate::Lifetime(_) => {}
+                syn::WherePredicate::Type(predicate) => {
+                    let mut cloned = predicate.clone();
+                    if mentions_lifetime(&cloned.bounded_ty, &stripped_lifetimes) {
+                        extend_higher_ranked_lifetimes(&mut cloned.lifetimes, &lifetime_params);
+                        rewritten.predicates.push(syn::WherePredicate::Type(cloned));
+                        continue;
+                    }
+                    cloned.bounds = cloned
+                        .bounds
+                        .into_iter()
+                        .filter_map(|bound| {
+                            late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                        })
+                        .collect();
+                    if !cloned.bounds.is_empty() {
+                        rewritten.predicates.push(syn::WherePredicate::Type(cloned));
+                    }
+                }
+                other => rewritten.predicates.push(other.clone()),
+            }
+        }
+        if !rewritten.predicates.is_empty() {
+            out.where_clause = Some(rewritten);
+        }
+    }
+    out
+}
+
+fn extract_doc_description(attrs: &[Attribute]) -> syn::Result<Option<Expr>> {
+    enum DocPart {
+        Line(String, proc_macro2::Span),
+        Macro(Box<Expr>),
+    }
+
+    let mut parts = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("doc") {
+            continue;
+        }
+        let syn::Meta::NameValue(name_value) = &attr.meta else {
+            continue;
+        };
+        match &name_value.value {
+            Expr::Macro(_) => parts.push(DocPart::Macro(Box::new(name_value.value.clone()))),
+            Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit_str), .. }) => {
+                let raw = lit_str.value();
+                // Strip only the single conventional space after `///` while preserving
+                // intentional indentation (e.g. bullet lists / code blocks) and blank lines.
+                let stripped = raw.strip_prefix(' ').unwrap_or(&raw).trim_end().to_string();
+                parts.push(DocPart::Line(stripped, lit_str.span()));
+            }
+            _ => {}
+        }
+    }
+
+    // Trim leading and trailing blank doc lines.
+    while matches!(parts.first(), Some(DocPart::Line(s, _)) if s.is_empty()) {
+        parts.remove(0);
+    }
+    while matches!(parts.last(), Some(DocPart::Line(s, _)) if s.is_empty()) {
+        parts.pop();
+    }
+
+    if parts.is_empty() {
+        return Ok(None);
+    }
+
+    // Fast path: all doc attributes are plain string literals.
+    if parts.iter().all(|p| matches!(p, DocPart::Line(_, _))) {
+        let span = match &parts[0] {
+            DocPart::Line(_, sp) => *sp,
+            DocPart::Macro(_) => unreachable!(),
+        };
+        let joined = parts
+            .into_iter()
+            .map(|p| match p {
+                DocPart::Line(s, _) => s,
+                DocPart::Macro(_) => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        return Ok(Some(Expr::Lit(syn::ExprLit {
+            attrs: Vec::new(),
+            lit: syn::Lit::Str(syn::LitStr::new(&joined, span)),
+        })));
+    }
+
+    // Mixed path (contains `#[doc = include_str!(...)]` or similar macro expressions).
+    let mut acc: Option<Expr> = None;
+    for part in parts {
+        let expr = match part {
+            DocPart::Macro(e) => *e,
+            DocPart::Line(s, sp) => Expr::Lit(syn::ExprLit {
+                attrs: Vec::new(),
+                lit: syn::Lit::Str(syn::LitStr::new(&s, sp)),
+            }),
+        };
+        acc = match acc {
+            Some(existing) => {
+                Some(syn::parse2::<Expr>(quote! { concat!(#existing, "\n", #expr) })?)
+            }
+            None => Some(expr),
+        };
+    }
+    Ok(acc)
 }
 
 fn find_parameters_type_in_sig(sig: &Signature) -> Option<Box<Type>> {

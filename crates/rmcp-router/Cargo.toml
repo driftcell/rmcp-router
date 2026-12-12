@@ -11,21 +11,22 @@ keywords.workspace = true
 categories.workspace = true
 
 [package.metadata.docs.rs]
-features = ["macros", "codemode", "codemode-zh"]
+all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = ["macros"]
 macros = ["dep:rmcp-router-macros"]
 local = ["rmcp/local"]
-codemode = [
+codemode-core = [
     "dep:askama",
-    "dep:rquickjs",
     "dep:schemars",
     "dep:tokio",
     "dep:tokio-util",
     "dep:unicode-normalization",
 ]
+quickjs = ["codemode-core", "dep:rquickjs"]
+codemode = ["codemode-core", "quickjs"]
 codemode-zh = ["codemode", "dep:jieba-rs"]
 
 [dependencies]
@@ -46,3 +47,23 @@ unicode-normalization = { workspace = true, optional = true }
 rmcp = { workspace = true, features = ["server", "macros", "schemars", "client", "transport-async-rw"] }
 schemars.workspace = true
 tokio = { workspace = true, features = ["full"] }
+
+[[example]]
+name = "basic_router"
+required-features = ["macros"]
+
+[[example]]
+name = "codemode_workspace"
+required-features = ["macros", "codemode"]
+
+[[example]]
+name = "codemode_zh_search"
+required-features = ["macros", "codemode-zh"]
+
+[[example]]
+name = "local_with_codemode"
+required-features = ["macros", "local", "codemode"]
+
+[[example]]
+name = "codemode_core_custom_executor"
+required-features = ["macros", "codemode-core"]

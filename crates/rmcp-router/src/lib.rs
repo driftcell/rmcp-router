@@ -45,8 +45,8 @@ pub mod server;
 /// Scoped state extractor for standalone tool handlers.
 pub mod state;
 
-#[cfg(feature = "codemode")]
-#[cfg_attr(docsrs, doc(cfg(feature = "codemode")))]
+#[cfg(feature = "codemode-core")]
+#[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
 pub mod codemode;
 
 pub use error::RouterError;

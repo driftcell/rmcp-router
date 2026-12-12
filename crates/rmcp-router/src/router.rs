@@ -173,6 +173,10 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
+        for entry in self.routes.values_mut() {
+            entry.route.attr.annotations =
+                merge_annotations(Some(&annotations), entry.route.attr.annotations.take());
+        }
         self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
         self
     }
@@ -274,22 +278,28 @@ impl<S> McpRouter<S> {
             })
             .collect();
 
-        let routes = self
-            .routes
-            .iter()
-            .map(|(segments, entry)| {
-                let path = segments.join(sep);
-                let mut tool = entry.route.attr.clone();
-                tool.name = Cow::Owned(path.clone());
-                RouteInfo {
-                    path,
-                    segments: segments.clone(),
-                    tool,
-                    exposure: entry.exposure,
-                    search_keywords: entry.search_keywords.clone(),
-                }
-            })
-            .collect();
+        let mut routes: Vec<RouteInfo> = Vec::with_capacity(self.routes.len());
+        let mut seen_flattened: HashMap<String, usize> = HashMap::new();
+        for (segments, entry) in &self.routes {
+            let path = segments.join(sep);
+            let mut tool = entry.route.attr.clone();
+            tool.name = Cow::Owned(path.clone());
+            let info = RouteInfo {
+                path: path.clone(),
+                segments: segments.clone(),
+                tool,
+                exposure: entry.exposure,
+                search_keywords: entry.search_keywords.clone(),
+            };
+            if self.config.conflict_policy == ConflictPolicy::Overwrite
+                && let Some(&existing_idx) = seen_flattened.get(&path)
+            {
+                routes[existing_idx] = info;
+            } else {
+                seen_flattened.insert(path, routes.len());
+                routes.push(info);
+            }
+        }
 
         RouterManifest { separator: self.config.separator, groups, routes }
     }
@@ -466,9 +476,10 @@ impl<S> McpRouter<S> {
             if meta.description.is_some() {
                 entry.description = meta.description;
             }
+            let incoming_ann = merge_annotations(root_ann.as_ref(), meta.default_annotations);
             entry.default_annotations =
-                merge_annotations(root_ann.as_ref(), meta.default_annotations);
-            entry.default_exposure = meta.default_exposure.or(root_exp);
+                merge_annotations(entry.default_annotations.as_ref(), incoming_ann);
+            entry.default_exposure = meta.default_exposure.or(entry.default_exposure).or(root_exp);
         }
 
         for (sub_path, mut entry) in sub.routes {
@@ -593,11 +604,12 @@ impl<S> McpRouter<S> {
         Ok(())
     }
 
-    pub(crate) fn build_server_config(&self) -> ServerConfig {
+    pub(crate) fn build_server_config(&self) -> (ServerConfig, bool) {
         let mut config = ServerConfig::default();
         config.capabilities = ServerCapabilities::builder().enable_tools().build();
         config.server_info = self.config.server_info.clone();
         config.instructions = self.config.base_instructions.clone();
+        let mut injected = false;
 
         if self.config.inject_instructions {
             let l0 = self.format_l0_instructions();
@@ -606,10 +618,11 @@ impl<S> McpRouter<S> {
                     Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{l0}"),
                     _ => l0,
                 });
+                injected = true;
             }
         }
 
-        config
+        (config, injected)
     }
 
     fn format_l0_instructions(&self) -> Option<String> {
@@ -617,7 +630,7 @@ impl<S> McpRouter<S> {
         let mut described_roots: Vec<(&Vec<String>, String)> = Vec::new();
 
         for (path, meta) in &self.groups {
-            if path.is_empty() {
+            if path.is_empty() || !self.routes.keys().any(|r| r.starts_with(path.as_slice())) {
                 continue;
             }
             let Some(summary) = meta.effective_summary() else {
@@ -793,6 +806,9 @@ where
     /// Fallible variant of [`Self::into_tool_router`].
     pub fn try_into_tool_router(self) -> Result<ToolRouter<S>, RouterError> {
         let sep = self.config.separator.as_str();
+        if sep.is_empty() || sep.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(RouterError::InvalidSeparator { separator: sep });
+        }
         let conflict_policy = self.config.conflict_policy;
         let mut out = ToolRouter::new();
         let mut seen: HashMap<String, ()> = HashMap::new();
@@ -827,7 +843,7 @@ where
     where
         S: Sync,
     {
-        let config = self.build_server_config();
+        let (config, l0_instructions_injected) = self.build_server_config();
         let manifest = Arc::new(self.manifest());
         let fallback = self.fallback.take();
         let router = self.try_into_tool_router()?;
@@ -837,16 +853,12 @@ where
             config,
             manifest,
             fallback,
+            l0_instructions_injected,
         })
     }
 }
 
 impl McpRouter<()> {
-    /// Creates an empty stateless [`McpRouter<()>`].
-    pub fn stateless() -> Self {
-        Self::new()
-    }
-
     /// Compiles this stateless router into a ready-to-serve [`McpServer<()>`].
     pub fn into_server(self) -> McpServer<()> {
         self.into_server_with_state(())
