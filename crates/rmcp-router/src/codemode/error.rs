@@ -30,6 +30,15 @@ pub enum CodeModeError {
     #[error("catalog validation failed with {} error(s): {}", .0.len(), format_validation_errors(.0))]
     Validation(Vec<ValidationError>),
 
+    /// Built-in Code Mode requires [`crate::Separator::Dot`] so tool paths map 1:1 to JS namespaces.
+    #[error(
+        "built-in Code Mode requires Separator::Dot (found separator '{found}') so tool paths map 1:1 to JS namespaces"
+    )]
+    IncompatibleSeparator {
+        /// Separator string configured on the source router.
+        found: &'static str,
+    },
+
     /// JSON Schema conversion failed in a custom schema flow.
     ///
     /// The built-in declaration generator reports unresolved references as validation diagnostics

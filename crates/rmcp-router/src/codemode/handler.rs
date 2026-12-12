@@ -705,11 +705,19 @@ pub struct CodeModeBuilder<S = ()> {
 
 impl<S> CodeModeBuilder<S> {
     /// Creates a new [`CodeModeBuilder`] wrapping `server`.
+    ///
+    /// Restores the underlying server's pre-L0 instructions when `McpRouter` had already
+    /// injected plain-MCP group hints, so `CodeMode` owns the single L0 group overview.
     #[must_use]
-    pub fn new(server: McpServer<S>) -> Self {
+    pub fn new(mut server: McpServer<S>) -> Self {
+        let inject_instructions = server.inject_instructions;
+        if server.l0_instructions_injected {
+            server.config.instructions = server.base_instructions.clone();
+            server.l0_instructions_injected = false;
+        }
         Self {
             inner: server,
-            config: CodeModeConfig::builder(),
+            config: CodeModeConfig::builder().inject_instructions(inject_instructions),
             custom_searcher: None,
             executor: None,
             renderer: None,
@@ -860,6 +868,11 @@ impl<S> CodeModeBuilder<S> {
     /// # Errors
     /// Returns [`CodeModeError::Validation`] if the compiled catalog contains any structural errors.
     pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
+        if self.inner.manifest().separator != crate::Separator::Dot {
+            return Err(CodeModeError::IncompatibleSeparator {
+                found: self.inner.manifest().separator.as_str(),
+            });
+        }
         let config = self.config.clone().build();
         let limit = config.execution.max_concurrent_executions;
         if limit > tokio::sync::Semaphore::MAX_PERMITS {

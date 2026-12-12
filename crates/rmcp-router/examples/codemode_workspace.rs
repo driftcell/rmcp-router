@@ -111,7 +111,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .instructions("Commerce operations server.")
         .tool(tool!(status))
         .nest("inventory", inventory)
-        .try_into_codemode_with_state_and(state, |b| b.config(config))?;
+        .into_server_with_state(state)
+        .codemode()
+        .config(config)
+        .try_build()?;
 
     let (server_io, client_io) = tokio::io::duplex(65536);
 

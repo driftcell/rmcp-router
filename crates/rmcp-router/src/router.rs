@@ -844,6 +844,8 @@ where
         S: Sync,
     {
         let (config, l0_instructions_injected) = self.build_server_config();
+        let base_instructions = self.config.base_instructions.clone();
+        let inject_instructions = self.config.inject_instructions;
         let manifest = Arc::new(self.manifest());
         let fallback = self.fallback.take();
         let router = self.try_into_tool_router()?;
@@ -851,6 +853,8 @@ where
             router: Arc::new(router),
             state: Arc::new(state),
             config,
+            base_instructions,
+            inject_instructions,
             manifest,
             fallback,
             l0_instructions_injected,

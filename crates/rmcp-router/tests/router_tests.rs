@@ -544,12 +544,15 @@ fn codemode_validates_synchronously_at_build_time() {
 
     let err = McpRouter::new()
         .route("sys.ping", tool!(ping))
-        .try_into_codemode_with(|b| b.namespace("123-invalid"))
+        .into_server()
+        .codemode()
+        .namespace("123-invalid")
+        .try_build()
         .err()
         .expect("invalid JS root namespace should fail at build time");
 
     match err {
-        RouterError::CodeModeValidation { errors } => {
+        rmcp_router::codemode::CodeModeError::Validation(errors) => {
             assert!(errors.iter().any(|e| matches!(
                 e,
                 ValidationError::InvalidRootNamespace { namespace } if namespace == "123-invalid"
@@ -841,8 +844,13 @@ async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() 
             .fallback(tool_not_available);
 
         // 1. Default `into_codemode()` must NOT duplicate group summaries
-        let cm =
-            router.clone().try_into_codemode_with(|b| b.browse_inline_limit(0)).expect("codemode");
+        let cm = router
+            .clone()
+            .into_server()
+            .codemode()
+            .browse_inline_limit(0)
+            .try_build()
+            .expect("codemode");
         let info = cm.get_info();
         let instr = info.instructions.expect("instructions");
         assert!(instr.contains("HDI base instructions"));
@@ -1791,11 +1799,14 @@ fn codemode_validates_meta_tool_name_collisions_and_empty_names() {
         .build();
     let err2 = McpRouter::<()>::new()
         .route("ping", (bare_tool("ping", "Ping"), ok_handler))
-        .try_into_codemode_with(|b| b.config(cfg))
+        .into_server()
+        .codemode()
+        .config(cfg)
+        .try_build()
         .err()
         .expect("expected validation error for duplicate meta-tool names");
     match err2 {
-        RouterError::CodeModeValidation { errors: errs } => {
+        rmcp_router::codemode::CodeModeError::Validation(errs) => {
             assert!(
                 errs.iter().any(|e| matches!(e, ValidationError::InvalidMetaToolName { .. })),
                 "expected InvalidMetaToolName, got: {errs:?}"
@@ -1848,7 +1859,7 @@ async fn codemode_policy_filters_search_browse_and_instructions_and_supports_glo
             .execution(ExecutionConfig::builder().read_only_only(true).build())
             .build();
 
-        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+        let cm = router.into_server().codemode().config(cfg).try_build().expect("valid codemode");
 
         // 1. L0 instructions must omit `admin` because all its tools are blocked by read_only_only.
         let info = cm.get_info();
@@ -2024,7 +2035,7 @@ async fn codemode_execute_timeout_cancels_inner_tool_context_token() {
         .execution(ExecutionConfig::builder().timeout(Duration::from_millis(80)).build())
         .build();
 
-    let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+    let cm = router.into_server().codemode().config(cfg).try_build().expect("valid codemode");
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let server_task = spawn_server_task(async move {
         let running = cm.serve(server_io).await.expect("serve");
@@ -2323,7 +2334,7 @@ async fn codemode_max_concurrent_executions_bounds_concurrency() {
         let cfg = CodeModeConfig::builder()
             .execution(ExecutionConfig::builder().max_concurrent_executions(1).build())
             .build();
-        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+        let cm = router.into_server().codemode().config(cfg).try_build().expect("valid codemode");
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         struct ObserveSecondCall {
@@ -2662,11 +2673,14 @@ async fn codemode_rejects_shadowed_global_root_namespace_and_classifies_oom() {
         let cfg = CodeModeConfig::builder().namespace(bad_ns).build();
         let err = McpRouter::<()>::new()
             .route("ping", (bare_tool("ping", "Ping"), ok_handler))
-            .try_into_codemode_with(|b| b.config(cfg))
+            .into_server()
+            .codemode()
+            .config(cfg)
+            .try_build()
             .err()
             .expect("expected validation error for shadowed global namespace");
         match err {
-            RouterError::CodeModeValidation { errors } => {
+            rmcp_router::codemode::CodeModeError::Validation(errors) => {
                 assert!(
                     errors
                         .iter()
@@ -2997,7 +3011,7 @@ async fn codemode_execute_meta_tool_annotations_reflect_policy_allowed_tools() {
         let cfg = CodeModeConfig::builder()
             .execution(ExecutionConfig::builder().read_only_only(true).build())
             .build();
-        let cm = router.try_into_codemode_with(|b| b.config(cfg)).expect("valid codemode");
+        let cm = router.into_server().codemode().config(cfg).try_build().expect("valid codemode");
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = spawn_server_task(async move {
@@ -3155,20 +3169,6 @@ fn codemode_fallible_builders_reject_excess_concurrency() {
         )
         .build();
 
-    let router_error = McpRouter::<()>::new()
-        .try_into_codemode_with(|builder| builder.config(config.clone()))
-        .err()
-        .expect("router conversion must reject an invalid concurrency limit");
-    match router_error {
-        RouterError::CodeModeValidation { errors } => assert!(
-            errors
-                .iter()
-                .any(|error| matches!(error, ValidationError::InvalidConcurrencyLimit { .. })),
-            "unexpected validation errors: {errors:?}"
-        ),
-        other => panic!("unexpected router error: {other}"),
-    }
-
     let server = McpRouter::<()>::new().into_server();
     let builder_error = CodeMode::builder(server)
         .config(config)
@@ -3203,7 +3203,8 @@ async fn stateful_codemode_and_try_build_validation() {
         //    without erasing state to `()`.
         let cm = McpRouter::new()
             .nest("org", McpRouter::new().tool(tool!(whoami)))
-            .into_codemode_with_state(TenantState { tenant: "acme".into() });
+            .into_server_with_state(TenantState { tenant: "acme".into() })
+            .into_codemode();
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = spawn_server_task(async move {

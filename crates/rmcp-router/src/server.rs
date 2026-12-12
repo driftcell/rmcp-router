@@ -23,6 +23,8 @@ pub struct McpServer<S = ()> {
     pub(crate) router: Arc<ToolRouter<S>>,
     pub(crate) state: Arc<S>,
     pub(crate) config: ServerConfig,
+    pub(crate) base_instructions: Option<String>,
+    pub(crate) inject_instructions: bool,
     pub(crate) manifest: Arc<RouterManifest>,
     pub(crate) fallback: Option<Arc<DynCallToolHandler<S>>>,
     pub(crate) l0_instructions_injected: bool,
@@ -34,6 +36,8 @@ impl<S> Clone for McpServer<S> {
             router: Arc::clone(&self.router),
             state: Arc::clone(&self.state),
             config: self.config.clone(),
+            base_instructions: self.base_instructions.clone(),
+            inject_instructions: self.inject_instructions,
             manifest: Arc::clone(&self.manifest),
             fallback: self.fallback.as_ref().map(Arc::clone),
             l0_instructions_injected: self.l0_instructions_injected,
@@ -57,12 +61,36 @@ impl<S> McpServer<S> {
         &self.manifest
     }
 
-    /// Wraps this server in a [`crate::codemode::CodeMode`] handler with default configuration.
+    /// Starts a [`crate::codemode::CodeModeBuilder`] wrapping this server.
+    ///
+    /// Automatically preserves the router's `inject_instructions` preference and replaces any
+    /// plain-MCP group overview with Code Mode's `search_tools`-aware overview once.
+    #[cfg(feature = "codemode-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
+    #[must_use]
+    pub fn codemode(self) -> crate::codemode::CodeModeBuilder<S> {
+        crate::codemode::CodeMode::builder(self)
+    }
+
+    /// Wraps this server in a [`crate::codemode::CodeMode`] handler with default configuration,
+    /// validating the separator and catalog synchronously.
+    ///
+    /// # Panics
+    /// Panics if the router separator is not [`crate::Separator::Dot`] or catalog validation fails.
     #[cfg(feature = "codemode-core")]
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     #[must_use]
     pub fn into_codemode(self) -> crate::codemode::CodeMode<S> {
-        crate::codemode::CodeMode::new(self)
+        self.try_into_codemode().unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+    }
+
+    /// Fallible variant of [`Self::into_codemode`].
+    #[cfg(feature = "codemode-core")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
+    pub fn try_into_codemode(
+        self,
+    ) -> Result<crate::codemode::CodeMode<S>, crate::codemode::CodeModeError> {
+        self.codemode().try_build()
     }
 }
 
