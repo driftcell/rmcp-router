@@ -517,6 +517,9 @@ impl<S> McpRouter<S> {
 
     /// Merges another router at the same namespace level.
     ///
+    /// Under [`ConflictPolicy::Overwrite`], an existing root fallback is retained for compatibility;
+    /// scoped fallbacks use the configured conflict policy.
+    ///
     /// # Panics
     /// Panics if any route conflicts under [`ConflictPolicy::Fail`].
     pub fn merge(self, other: McpRouter<S>) -> Self {
@@ -556,6 +559,12 @@ impl<S> McpRouter<S> {
         }
 
         for (fb_prefix, fb) in other.fallbacks {
+            if self.config.conflict_policy == ConflictPolicy::Overwrite
+                && fb_prefix.is_empty()
+                && self.fallbacks.contains_key(&fb_prefix)
+            {
+                continue;
+            }
             self.insert_fallback(fb_prefix, fb)?;
         }
 
@@ -656,9 +665,9 @@ impl<S> McpRouter<S> {
                     return false;
                 }
                 let flattened_path = path.join(sep);
-                flattened_path == flattened_prefix
-                    || flattened_path.starts_with(&prefix_with_sep)
-                    || flattened_prefix.starts_with(&format!("{flattened_path}{sep}"))
+                let path_with_sep = format!("{flattened_path}{sep}");
+                prefix_with_sep.starts_with(&path_with_sep)
+                    || path_with_sep.starts_with(&prefix_with_sep)
             });
             if let Some(path) = conflict {
                 return Err(RouterError::AmbiguousFallback {

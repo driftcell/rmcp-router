@@ -3356,12 +3356,11 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             matches!(merge_err, RouterError::DuplicateFallback { ref prefix } if prefix.is_empty())
         );
 
-        // Under ConflictPolicy::Overwrite, later fallback replaces earlier one cleanly.
+        // Overwrite keeps the receiving root fallback for backward compatibility.
         let overwritten = McpRouter::<()>::new()
             .conflict_policy(ConflictPolicy::Overwrite)
             .fallback(root_fb)
             .try_merge(McpRouter::new().fallback(deep_fb));
-        assert!(overwritten.is_ok());
 
         let child_hits = Arc::new(AtomicUsize::new(0));
         let parent_hits = Arc::new(AtomicUsize::new(0));
@@ -3372,10 +3371,10 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .with_state(ChildState { label: "v1" })
             .nest("v2", deep);
 
-        let server = McpRouter::new()
+        let server = overwritten
+            .expect("root fallback merge should succeed")
             .route("health.ping", tool!(ping))
             .nest("child", child)
-            .fallback(root_fb)
             .layer(middleware::from_fn_with_state(Arc::clone(&parent_hits), count_hits))
             .into_server();
 
@@ -3470,6 +3469,22 @@ fn scoped_fallback_rejects_ambiguous_flattened_namespaces() {
             "unexpected reverse-overlap error for {separator:?}: {err}"
         );
     }
+
+    let err = McpRouter::new()
+        .separator(Separator::Custom("__"))
+        .nest("foo", McpRouter::new().fallback(ok_handler))
+        .nest("foo_", McpRouter::new().fallback(ok_handler))
+        .try_into_server()
+        .err()
+        .expect("separator-qualified fallback prefixes must not overlap");
+    assert!(
+        matches!(
+            &err,
+            RouterError::AmbiguousFallback { prefix, conflicting_path, .. }
+                if prefix == "foo" && conflicting_path == "foo_"
+        ),
+        "unexpected qualified-prefix error: {err}"
+    );
 
     let valid = McpRouter::new()
         .separator(Separator::Underscore)
