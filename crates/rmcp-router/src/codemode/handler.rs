@@ -705,16 +705,9 @@ pub struct CodeModeBuilder<S = ()> {
 
 impl<S> CodeModeBuilder<S> {
     /// Creates a new [`CodeModeBuilder`] wrapping `server`.
-    ///
-    /// Restores the underlying server's pre-L0 instructions when `McpRouter` had already
-    /// injected plain-MCP group hints, so `CodeMode` owns the single L0 group overview.
     #[must_use]
-    pub fn new(mut server: McpServer<S>) -> Self {
+    pub fn new(server: McpServer<S>) -> Self {
         let inject_instructions = server.inject_instructions;
-        if server.l0_instructions_injected {
-            server.config.instructions = server.base_instructions.clone();
-            server.l0_instructions_injected = false;
-        }
         Self {
             inner: server,
             config: CodeModeConfig::builder().inject_instructions(inject_instructions),
@@ -831,8 +824,13 @@ impl<S> CodeModeBuilder<S> {
     /// Validation errors are recorded in [`Catalog::validation_errors`] rather than returned;
     /// prefer [`Self::try_build`] to fail fast on structural catalog problems.
     #[must_use]
-    pub fn build(self) -> CodeMode<S> {
-        let config = Arc::new(self.config.build());
+    pub fn build(mut self) -> CodeMode<S> {
+        let config = self.config.build();
+        if config.meta_tools.append_server_instructions && self.inner.l0_instructions_injected {
+            self.inner.config.instructions = self.inner.base_instructions.clone();
+            self.inner.l0_instructions_injected = false;
+        }
+        let config = Arc::new(config);
         let catalog =
             Arc::new(Catalog::from_manifest(self.inner.manifest(), &config, self.custom_searcher));
         let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
@@ -865,10 +863,14 @@ impl<S> CodeModeBuilder<S> {
 
     /// Compiles the [`Catalog`] synchronously and validates it immediately.
     ///
+    /// Custom executors may opt into non-[`Dot`](crate::Separator::Dot) MCP tool names.
+    ///
     /// # Errors
-    /// Returns [`CodeModeError::Validation`] if the compiled catalog contains any structural errors.
+    /// Returns [`CodeModeError::IncompatibleSeparator`] if the default executor is selected with
+    /// a non-dot separator, or [`CodeModeError::Validation`] if the configuration or compiled
+    /// catalog contains structural errors.
     pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
-        if self.inner.manifest().separator != crate::Separator::Dot {
+        if self.executor.is_none() && self.inner.manifest().separator != crate::Separator::Dot {
             return Err(CodeModeError::IncompatibleSeparator {
                 found: self.inner.manifest().separator.as_str(),
             });

@@ -866,6 +866,17 @@ async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() 
             "only first sentence derived for L0"
         );
 
+        let mut meta_tools = MetaToolsConfig::default();
+        meta_tools.append_server_instructions = false;
+        let cm_without_usage_note =
+            router.clone().into_server().codemode().meta_tools(meta_tools).build();
+        let instr_without_usage_note =
+            cm_without_usage_note.get_info().instructions.expect("instructions");
+        assert!(instr_without_usage_note.contains("HDI base instructions"));
+        assert!(instr_without_usage_note.contains("Available tool groups:"));
+        assert_eq!(instr_without_usage_note.matches("Document search and retrieval").count(), 1);
+        assert!(!instr_without_usage_note.contains("Code Mode is enabled"));
+
         // 2. Respects `router.inject_instructions(false)`
         let cm_no_inject = router.clone().inject_instructions(false).into_codemode();
         let instr_no_inject = cm_no_inject.get_info().instructions.expect("instructions");
@@ -2917,7 +2928,10 @@ async fn ts_gen_respects_custom_separator_and_nullable_composites() {
             McpRouter::new().route("list", (bare_tool("list", "List pull requests"), ok_handler)),
         ),
     );
-    let cm = CodeMode::new(router.into_server());
+    let cm = CodeMode::builder(router.into_server())
+        .executor(QuickJsExecutor::new())
+        .try_build()
+        .expect("custom executors retain checked non-dot construction");
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let server_task = spawn_server_task(async move {
         let running = cm.serve(server_io).await.expect("serve");
@@ -3169,8 +3183,9 @@ fn codemode_fallible_builders_reject_excess_concurrency() {
         )
         .build();
 
-    let server = McpRouter::<()>::new().into_server();
+    let server = McpRouter::<()>::new().separator(Separator::Underscore).into_server();
     let builder_error = CodeMode::builder(server)
+        .executor(QuickJsExecutor::new())
         .config(config)
         .try_build()
         .err()
