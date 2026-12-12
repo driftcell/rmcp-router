@@ -36,7 +36,7 @@ pub use runtime::{
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
 pub use search::{Bm25fSearcher, IndexedTool, SearchHit, SearchQuery, Tokenizer, ToolSearcher};
 
-use crate::{McpRouter, RouterError};
+use crate::{McpRouter, RouterError, Separator};
 
 impl McpRouter<()> {
     /// Compiles this stateless router into a built-in [`CodeMode`] server with default settings.
@@ -61,11 +61,13 @@ impl McpRouter<()> {
 
     /// Fallible variant of [`Self::into_codemode`].
     pub fn try_into_codemode(self) -> Result<CodeMode, RouterError> {
+        if self.config.separator != Separator::Dot {
+            return Err(RouterError::IncompatibleSeparatorForCodeMode {
+                found: self.config.separator.as_str(),
+            });
+        }
         let server = self.try_into_server()?;
         server.try_into_codemode().map_err(|error| match error {
-            CodeModeError::IncompatibleSeparator { found } => {
-                RouterError::IncompatibleSeparatorForCodeMode { found }
-            }
             CodeModeError::Validation(errors) => RouterError::CodeModeValidation { errors },
             other => RouterError::CodeModeBuild { message: other.to_string() },
         })

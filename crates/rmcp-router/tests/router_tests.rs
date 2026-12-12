@@ -1870,7 +1870,13 @@ async fn codemode_policy_filters_search_browse_and_instructions_and_supports_glo
             .execution(ExecutionConfig::builder().read_only_only(true).build())
             .build();
 
-        let cm = router.into_server().codemode().config(cfg).try_build().expect("valid codemode");
+        let cm = router
+            .clone()
+            .into_server()
+            .codemode()
+            .config(cfg.clone())
+            .try_build()
+            .expect("valid codemode");
 
         // 1. L0 instructions must omit `admin` because all its tools are blocked by read_only_only.
         let info = cm.get_info();
@@ -1880,6 +1886,16 @@ async fn codemode_policy_filters_search_browse_and_instructions_and_supports_glo
             !instr.contains("`admin`"),
             "blocked group `admin` should be hidden from instructions: {instr}"
         );
+
+        let mut meta_tools = MetaToolsConfig::default();
+        meta_tools.append_server_instructions = false;
+        let cm_plain_instructions =
+            router.into_server().codemode().config(cfg).meta_tools(meta_tools).build();
+        let plain_instr = cm_plain_instructions.get_info().instructions.unwrap_or_default();
+        assert!(plain_instr.contains("Available tool groups:"));
+        assert!(plain_instr.contains("`github`"), "available group missing: {plain_instr}");
+        assert!(!plain_instr.contains("`admin`"), "blocked group leaked: {plain_instr}");
+        assert!(!plain_instr.contains("Code Mode is enabled"));
 
         // 2. End-to-end search_tools tests via duplex transport.
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -2929,9 +2945,8 @@ async fn ts_gen_respects_custom_separator_and_nullable_composites() {
         ),
     );
     let cm = CodeMode::builder(router.into_server())
-        .executor(QuickJsExecutor::new())
         .try_build()
-        .expect("custom executors retain checked non-dot construction");
+        .expect("checked construction supports non-dot MCP names");
     let (server_io, client_io) = tokio::io::duplex(64 * 1024);
     let server_task = spawn_server_task(async move {
         let running = cm.serve(server_io).await.expect("serve");
@@ -3185,7 +3200,6 @@ fn codemode_fallible_builders_reject_excess_concurrency() {
 
     let server = McpRouter::<()>::new().separator(Separator::Underscore).into_server();
     let builder_error = CodeMode::builder(server)
-        .executor(QuickJsExecutor::new())
         .config(config)
         .try_build()
         .err()
