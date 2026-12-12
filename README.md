@@ -23,6 +23,7 @@ Axum-style hierarchical tool routing, zero-clone borrowed state, typed middlewar
 | `codemode` | no | Convenience bundle enabling `codemode-core` + `quickjs`. |
 | `codemode-zh` | no | Enables `codemode` plus Jieba Chinese word segmentation (`jieba-rs`) for Han text in BM25F search (Kana and Hangul continue using overlapping bigrams). |
 | `local` | no | Enables `!Send` handlers and state via `rmcp/local` (fully composable with `codemode` and `codemode-zh`). |
+| `tracing` | no | Emits structured `tracing` events for tool dispatch, `search_tools`, `browse`, and `execute_code` outcomes (zero overhead when disabled). |
 
 ## Quick Start
 

@@ -215,6 +215,15 @@ impl<S> CodeMode<S> {
                 self.render_search_outcome(outcome, SearchFormat::Concise)
             }
             BrowseOutcome::Level(view) => {
+                #[cfg(feature = "tracing")]
+                tracing::debug!(
+                    target: "rmcp_router::codemode",
+                    prefix = view.prefix.as_deref().unwrap_or(""),
+                    subgroups = view.subgroups.len(),
+                    tools = view.tools.len(),
+                    total_tools = view.total_tools,
+                    "browse_tools completed"
+                );
                 let rendered_text = self
                     .renderer
                     .render_browse(&view)
@@ -249,6 +258,15 @@ impl<S> CodeMode<S> {
         outcome: SearchOutcome,
         format: SearchFormat,
     ) -> Result<CallToolResponse, McpError> {
+        #[cfg(feature = "tracing")]
+        tracing::debug!(
+            target: "rmcp_router::codemode",
+            matched = outcome.hits.len(),
+            total_matched = outcome.total_matched,
+            group = outcome.resolved_group.as_deref().unwrap_or(""),
+            format = ?format,
+            "search_tools completed"
+        );
         let available_groups = self.catalog.available_groups.clone();
         let rendered_text = match format {
             SearchFormat::Concise => {
@@ -405,6 +423,35 @@ impl<S> CodeMode<S> {
             )
             .await;
         drop(exec_cancel_guard);
+
+        #[cfg(feature = "tracing")]
+        {
+            if output.ok {
+                tracing::info!(
+                    target: "rmcp_router::codemode",
+                    ok = true,
+                    tool_calls = output.tool_calls,
+                    duration_ms = output.duration_ms,
+                    logs_truncated = output.logs_truncated,
+                    "execute_code succeeded"
+                );
+            } else {
+                let error_kind = output
+                    .error
+                    .as_ref()
+                    .map(|e| e.kind.to_string())
+                    .unwrap_or_else(|| "unknown".to_string());
+                tracing::warn!(
+                    target: "rmcp_router::codemode",
+                    ok = false,
+                    tool_calls = output.tool_calls,
+                    duration_ms = output.duration_ms,
+                    logs_truncated = output.logs_truncated,
+                    error_kind = %error_kind,
+                    "execute_code failed"
+                );
+            }
+        }
 
         let rendered = self
             .renderer
@@ -748,22 +795,22 @@ impl<S> CodeModeBuilder<S> {
 
     /// Installs a custom search backend instead of the built-in BM25F index.
     #[must_use]
-    pub fn searcher(mut self, searcher: Arc<dyn ToolSearcher>) -> Self {
-        self.custom_searcher = Some(searcher);
+    pub fn searcher(mut self, searcher: impl ToolSearcher + 'static) -> Self {
+        self.custom_searcher = Some(Arc::new(searcher));
         self
     }
 
     /// Installs a custom execution backend instead of the default QuickJS executor.
     #[must_use]
-    pub fn executor(mut self, executor: Arc<dyn CodeExecutor>) -> Self {
-        self.executor = Some(executor);
+    pub fn executor(mut self, executor: impl CodeExecutor + 'static) -> Self {
+        self.executor = Some(Arc::new(executor));
         self
     }
 
     /// Installs a custom output renderer instead of [`AskamaRenderer`].
     #[must_use]
-    pub fn renderer(mut self, renderer: Arc<dyn OutputRenderer>) -> Self {
-        self.renderer = Some(renderer);
+    pub fn renderer(mut self, renderer: impl OutputRenderer + 'static) -> Self {
+        self.renderer = Some(Arc::new(renderer));
         self
     }
 

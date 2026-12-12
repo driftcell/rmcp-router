@@ -75,13 +75,24 @@ where
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
+        #[cfg(feature = "tracing")]
+        let tool_name = request.name.clone();
         let ctx = ToolCallContext::new(self.state.as_ref(), request, context);
         if self.router.get(ctx.name()).is_none()
             && let Some(fallback) = &self.fallback
         {
+            #[cfg(feature = "tracing")]
+            tracing::debug!(target: "rmcp_router::server", tool = %tool_name, fallback = true, "dispatching tool to fallback");
             return (fallback)(ctx).await;
         }
-        self.router.call(ctx).await
+        #[cfg(feature = "tracing")]
+        tracing::debug!(target: "rmcp_router::server", tool = %tool_name, fallback = false, "dispatching tool");
+        let res = self.router.call(ctx).await;
+        #[cfg(feature = "tracing")]
+        if let Err(ref err) = res {
+            tracing::warn!(target: "rmcp_router::server", tool = %tool_name, error = %err, "tool call failed");
+        }
+        res
     }
 
     fn list_tools(

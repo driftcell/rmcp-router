@@ -1463,4 +1463,50 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
             assert_eq!(preprocess_code(js_in, true), js_in, "input: {js_in}");
         }
     }
+
+    #[test]
+    fn fuzz_preprocess_never_panics_and_is_idempotent() {
+        const FRAGS: &[&str] = &[
+            "const x: number = 1;\n",
+            "let s: Array<string | null> = ['a', \"b\"];\n",
+            "`hello ${ (a as number) + (b satisfies Record<string, any>) } 世界 🚀`\n",
+            "interface Foo { a: number; b?: { c: string } }\n",
+            "type Bar<T> = T | undefined;\n",
+            "// comment with `backticks` and : type\n",
+            "/* block /* nested? */ comment */\n",
+            "```ts\n",
+            "```\n",
+            "return x ? y : z;\n",
+            "const { a, b }: { a: number; b: string } = obj!;\n",
+            "function f<T extends string>(x: T): Promise<T> { return Promise.resolve(x); }\n",
+            "${",
+            "}",
+            "`",
+            "'",
+            "\"",
+            "\\",
+            "中文标识符: string",
+            "non-ascii • — …",
+        ];
+
+        let mut seed: u64 = 0x5EED_CAFE_1234_5678;
+        let next = |s: &mut u64| -> usize {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            (*s as usize) % FRAGS.len()
+        };
+
+        for case in 0..500 {
+            let len = 1 + (case % 14);
+            let mut input = String::new();
+            for _ in 0..len {
+                input.push_str(FRAGS[next(&mut seed)]);
+            }
+            let once = preprocess_code(&input, true);
+            let twice = preprocess_code(&once, true);
+            assert!(once.is_char_boundary(once.len()));
+            assert_eq!(twice, preprocess_code(&twice, true), "non-idempotent on case {case}");
+        }
+    }
 }

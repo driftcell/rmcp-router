@@ -150,6 +150,14 @@ pub struct ExecuteError {
     pub stack: Option<String>,
 }
 
+impl ExecuteError {
+    /// Creates an [`ExecuteError`] with no stack trace.
+    #[must_use]
+    pub fn new(kind: ExecutionErrorKind, message: impl Into<String>) -> Self {
+        Self { kind, message: message.into(), stack: None }
+    }
+}
+
 /// Complete outcome of a single `execute_code` invocation.
 ///
 /// This is a value rather than a `Result`: a script that fails normally has `ok == false`,
@@ -173,6 +181,36 @@ pub struct ExecuteOutput {
     pub duration_ms: u64,
     /// Number of MCP tool invocations attempted during this run.
     pub tool_calls: usize,
+}
+
+impl ExecuteOutput {
+    /// Creates a successful [`ExecuteOutput`] with empty logs and zero counters.
+    #[must_use]
+    pub fn success(result: Value) -> Self {
+        Self {
+            ok: true,
+            result,
+            error: None,
+            logs: Vec::new(),
+            logs_truncated: false,
+            duration_ms: 0,
+            tool_calls: 0,
+        }
+    }
+
+    /// Creates a failed [`ExecuteOutput`] carrying `error`, empty logs, and zero counters.
+    #[must_use]
+    pub fn failure(error: ExecuteError) -> Self {
+        Self {
+            ok: false,
+            result: Value::Null,
+            error: Some(error),
+            logs: Vec::new(),
+            logs_truncated: false,
+            duration_ms: 0,
+            tool_calls: 0,
+        }
+    }
 }
 
 /// Metadata binding an authorized MCP tool into the JavaScript namespace tree.
@@ -283,6 +321,19 @@ pub trait CodeExecutor {
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput>;
+}
+
+impl<T: CodeExecutor + ?Sized> CodeExecutor for Arc<T> {
+    fn execute<'a>(
+        &'a self,
+        code: &'a str,
+        bindings: &'a [ToolBinding],
+        invoker: Arc<dyn ToolInvoker>,
+        config: &'a ExecutionConfig,
+        cancel: CancellationToken,
+    ) -> crate::BoxFuture<'a, ExecuteOutput> {
+        (**self).execute(code, bindings, invoker, config, cancel)
+    }
 }
 
 #[cfg(not(feature = "quickjs"))]

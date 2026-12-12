@@ -168,6 +168,29 @@ pub trait OutputRenderer: Send + Sync {
     ) -> Result<String, CodeModeError>;
 }
 
+impl<T: OutputRenderer + ?Sized> OutputRenderer for std::sync::Arc<T> {
+    fn render_search_concise(&self, view: &SearchConciseView) -> Result<String, CodeModeError> {
+        (**self).render_search_concise(view)
+    }
+
+    fn render_search_detailed(&self, view: &SearchDetailedView) -> Result<String, CodeModeError> {
+        (**self).render_search_detailed(view)
+    }
+
+    fn render_browse(&self, view: &BrowseToolsView) -> Result<String, CodeModeError> {
+        (**self).render_browse(view)
+    }
+
+    fn render_execute(
+        &self,
+        output: &ExecuteOutput,
+        execute_tool_name: &str,
+        config: &RenderConfig,
+    ) -> Result<String, CodeModeError> {
+        (**self).render_execute(output, execute_tool_name, config)
+    }
+}
+
 /// Formats `result` as JSON and enforces [`RenderConfig::max_result_bytes`] on a valid UTF-8 boundary.
 pub(crate) fn format_result_json(result: &serde_json::Value, config: &RenderConfig) -> String {
     let json = if config.pretty_json_result {

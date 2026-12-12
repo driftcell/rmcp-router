@@ -29,8 +29,8 @@ pub use render::{AskamaRenderer, OutputRenderer, PlainTextRenderer};
 #[cfg_attr(docsrs, doc(cfg(feature = "quickjs")))]
 pub use runtime::QuickJsExecutor;
 pub use runtime::{
-    CodeExecutor, ConsoleLevel, ExecuteCodeParams, ExecuteOutput, ToolBinding, ToolInvokeError,
-    ToolInvoker,
+    CodeExecutor, ConsoleEntry, ConsoleLevel, ExecuteCodeParams, ExecuteError, ExecuteOutput,
+    ToolBinding, ToolInvokeError, ToolInvoker,
     preprocess::{preprocess_code, strip_markdown_fence},
 };
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};

@@ -1010,3 +1010,95 @@ fn fingerprint_value(
     }
     StructuralFingerprint { hash: hasher.finish(), acyclic }
 }
+
+#[cfg(test)]
+mod fuzz_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use rmcp::model::Tool;
+    use serde_json::{Map, Value, json};
+
+    fn random_schema(seed: &mut u64, depth: usize) -> Value {
+        let mut next = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+
+        if depth == 0 {
+            return match next() % 6 {
+                0 => json!({ "type": "string" }),
+                1 => json!({ "type": "integer" }),
+                2 => json!({ "type": ["string", "null"] }),
+                3 => json!({ "enum": ["a", 1, true, null] }),
+                4 => json!({ "$ref": "#/$defs/Node" }),
+                _ => json!({ "$ref": "#/$defs/Weird~1Key~0Name" }),
+            };
+        }
+
+        match next() % 6 {
+            0 => {
+                let mut props = Map::new();
+                let keys = ["normal", "kebab-key", "class", "123num", "quote\"key", "中文键"];
+                for k in keys.iter().take(1 + (next() as usize % keys.len())) {
+                    props.insert((*k).to_string(), random_schema(seed, depth - 1));
+                }
+                json!({
+                    "type": "object",
+                    "properties": props,
+                    "required": ["normal", "kebab-key"]
+                })
+            }
+            1 => json!({ "type": "array", "items": random_schema(seed, depth - 1) }),
+            2 => json!({ "anyOf": [random_schema(seed, depth - 1), { "type": "null" }] }),
+            3 => {
+                json!({ "oneOf": [random_schema(seed, depth - 1), random_schema(seed, depth - 1)] })
+            }
+            4 => {
+                json!({ "allOf": [random_schema(seed, depth - 1), random_schema(seed, depth - 1)] })
+            }
+            _ => {
+                json!({ "type": "object", "additionalProperties": random_schema(seed, depth - 1) })
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_generate_dts_handles_cyclic_and_weird_schemas_without_panicking() {
+        let mut seed: u64 = 0xDEAD_BEEF_9001_CAFE;
+        let opts = TsGenOptions::default();
+
+        for i in 0..200 {
+            let mut schema = random_schema(&mut seed, 3);
+            if let Value::Object(ref mut obj) = schema {
+                obj.insert(
+                    "$defs".to_string(),
+                    json!({
+                        "Node": {
+                            "type": "object",
+                            "properties": {
+                                "next": { "$ref": "#/$defs/Node" },
+                                "value": random_schema(&mut seed, 1)
+                            }
+                        },
+                        "Weird/Key~Name": {
+                            "type": "object",
+                            "properties": {
+                                "selfRef": { "$ref": "#/$defs/Weird~1Key~0Name" }
+                            }
+                        }
+                    }),
+                );
+            }
+            let input_schema = match schema {
+                Value::Object(map) => Arc::new(map),
+                _ => Arc::new(Map::new()),
+            };
+            let tool = Tool::new(format!("fuzz.group.op_{i}"), "Fuzz op", input_schema);
+            let dts = generate_dts(&[&tool], &opts);
+            assert!(dts.contains(&format!("op_{i}")), "missing tool declaration for case {i}");
+        }
+    }
+}
