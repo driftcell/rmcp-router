@@ -125,6 +125,13 @@ let server = router.into_server();
 // so group overviews are injected once.
 #[cfg(feature = "codemode")]
 let codemode_server = router.try_into_codemode()?;
+
+// Or chain `.codemode()` on any `McpServer<S>` for custom config or stateful `CodeMode<S>`:
+#[cfg(feature = "codemode")]
+let custom_codemode = router
+    .into_server()
+    .codemode()
+    .try_build()?;
 ```
 
 ## Runnable Examples

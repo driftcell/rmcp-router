@@ -1,7 +1,7 @@
 //! Configuration types and builders for catalogs, discovery, execution, and rendering.
 //!
 //! Most applications configure Code Mode fluently through [`CodeModeBuilder`](crate::codemode::CodeModeBuilder)
-//! via [`crate::McpRouter::try_into_codemode_with`] rather than constructing [`CodeModeConfig`]
+//! via [`crate::McpServer::codemode`] rather than constructing [`CodeModeConfig`]
 //! field by field.
 //!
 //! # Exposure and precedence

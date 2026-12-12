@@ -488,23 +488,7 @@ impl<S> CodeMode<S> {
 
     fn group_overview_note(&self) -> String {
         let search = &self.config.meta_tools.search_tool_name;
-        let browsable_groups: Vec<&[String]> = self
-            .catalog
-            .entries
-            .values()
-            .filter(|entry| entry_is_browsable(entry, &self.config))
-            .map(|entry| entry.group_segments.as_slice())
-            .collect();
-        let roots: Vec<(&str, &str)> = root_most_group_descriptions(&self.catalog.group_summaries)
-            .into_iter()
-            .filter(|(prefix, _)| {
-                let prefix_segs: Vec<&str> = prefix.split('.').filter(|s| !s.is_empty()).collect();
-                browsable_groups.iter().any(|group_segs| {
-                    group_segs.len() >= prefix_segs.len()
-                        && group_segs.iter().zip(prefix_segs.iter()).all(|(a, b)| a.as_str() == *b)
-                })
-            })
-            .collect();
+        let roots = browsable_root_group_descriptions(&self.catalog, &self.config);
         let mut lines = Vec::new();
 
         if !roots.is_empty() {
@@ -586,6 +570,44 @@ impl<S> CodeMode<S> {
         result.instructions = self.apply_code_mode_instructions(result.instructions);
         result
     }
+}
+
+fn browsable_root_group_descriptions<'a>(
+    catalog: &'a Catalog,
+    config: &CodeModeConfig,
+) -> Vec<(&'a str, &'a str)> {
+    let browsable_groups: Vec<&[String]> = catalog
+        .entries
+        .values()
+        .filter(|entry| entry_is_browsable(entry, config))
+        .map(|entry| entry.group_segments.as_slice())
+        .collect();
+    root_most_group_descriptions(&catalog.group_summaries)
+        .into_iter()
+        .filter(|(prefix, _)| {
+            let prefix_segs: Vec<&str> = prefix.split('.').filter(|s| !s.is_empty()).collect();
+            browsable_groups.iter().any(|group_segs| {
+                group_segs.len() >= prefix_segs.len()
+                    && group_segs.iter().zip(prefix_segs.iter()).all(|(a, b)| a.as_str() == *b)
+            })
+        })
+        .collect()
+}
+
+fn plain_group_overview_note(catalog: &Catalog, config: &CodeModeConfig) -> Option<String> {
+    let roots = browsable_root_group_descriptions(catalog, config);
+    if roots.is_empty() {
+        return None;
+    }
+    let total = roots.len();
+    let mut lines = vec!["Available tool groups:".to_string()];
+    lines.extend(
+        roots.into_iter().take(12).map(|(prefix, summary)| format!("- `{prefix}`: {summary}")),
+    );
+    if total > 12 {
+        lines.push(format!("- ...and {} more groups", total - 12));
+    }
+    Some(lines.join("\n"))
 }
 
 struct ServerHandlerInvoker<S> {
@@ -707,9 +729,10 @@ impl<S> CodeModeBuilder<S> {
     /// Creates a new [`CodeModeBuilder`] wrapping `server`.
     #[must_use]
     pub fn new(server: McpServer<S>) -> Self {
+        let inject_instructions = server.inject_instructions;
         Self {
             inner: server,
-            config: CodeModeConfig::builder(),
+            config: CodeModeConfig::builder().inject_instructions(inject_instructions),
             custom_searcher: None,
             executor: None,
             renderer: None,
@@ -823,10 +846,29 @@ impl<S> CodeModeBuilder<S> {
     /// Validation errors are recorded in [`Catalog::validation_errors`] rather than returned;
     /// prefer [`Self::try_build`] to fail fast on structural catalog problems.
     #[must_use]
-    pub fn build(self) -> CodeMode<S> {
-        let config = Arc::new(self.config.build());
+    pub fn build(mut self) -> CodeMode<S> {
+        let config = self.config.build();
+        let had_router_overview = self.inner.l0_instructions_injected;
+        if had_router_overview {
+            self.inner.config.instructions = self.inner.base_instructions.clone();
+            self.inner.l0_instructions_injected = false;
+        }
+        let config = Arc::new(config);
         let catalog =
             Arc::new(Catalog::from_manifest(self.inner.manifest(), &config, self.custom_searcher));
+        if had_router_overview
+            && !config.meta_tools.append_server_instructions
+            && config.inject_instructions
+            && let Some(overview) = plain_group_overview_note(&catalog, &config)
+        {
+            self.inner.config.instructions = Some(match self.inner.config.instructions.take() {
+                Some(existing) if !existing.trim().is_empty() => {
+                    format!("{existing}\n\n{overview}")
+                }
+                _ => overview,
+            });
+            self.inner.l0_instructions_injected = true;
+        }
         let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
             Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
         });
@@ -858,7 +900,8 @@ impl<S> CodeModeBuilder<S> {
     /// Compiles the [`Catalog`] synchronously and validates it immediately.
     ///
     /// # Errors
-    /// Returns [`CodeModeError::Validation`] if the compiled catalog contains any structural errors.
+    /// Returns [`CodeModeError::Validation`] if the configuration or compiled catalog contains
+    /// structural errors.
     pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
         let config = self.config.clone().build();
         let limit = config.execution.max_concurrent_executions;
