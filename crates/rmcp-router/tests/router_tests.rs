@@ -3346,21 +3346,14 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             matches!(dup_err, RouterError::DuplicateFallback { ref prefix } if prefix == "dup")
         );
 
-        // Duplicate root fallback on merge under ConflictPolicy::Fail returns DuplicateFallback.
-        let merge_err = McpRouter::<()>::new()
-            .fallback(root_fb)
-            .try_merge(McpRouter::new().fallback(deep_fb))
-            .err()
-            .expect("duplicate merged root fallback should fail");
-        assert!(
-            matches!(merge_err, RouterError::DuplicateFallback { ref prefix } if prefix.is_empty())
-        );
-
-        // Overwrite keeps the receiving root fallback for backward compatibility.
+        // Merging root fallbacks keeps the receiving handler under either conflict policy.
+        let merged =
+            McpRouter::<()>::new().fallback(root_fb).try_merge(McpRouter::new().fallback(deep_fb));
         let overwritten = McpRouter::<()>::new()
             .conflict_policy(ConflictPolicy::Overwrite)
             .fallback(root_fb)
             .try_merge(McpRouter::new().fallback(deep_fb));
+        assert!(overwritten.is_ok());
 
         let child_hits = Arc::new(AtomicUsize::new(0));
         let parent_hits = Arc::new(AtomicUsize::new(0));
@@ -3371,7 +3364,7 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
             .with_state(ChildState { label: "v1" })
             .nest("v2", deep);
 
-        let server = overwritten
+        let server = merged
             .expect("root fallback merge should succeed")
             .route("health.ping", tool!(ping))
             .nest("child", child)

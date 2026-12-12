@@ -517,8 +517,8 @@ impl<S> McpRouter<S> {
 
     /// Merges another router at the same namespace level.
     ///
-    /// Under [`ConflictPolicy::Overwrite`], an existing root fallback is retained for compatibility;
-    /// scoped fallbacks use the configured conflict policy.
+    /// An existing root fallback is retained for compatibility; scoped fallbacks use the configured
+    /// conflict policy.
     ///
     /// # Panics
     /// Panics if any route conflicts under [`ConflictPolicy::Fail`].
@@ -559,10 +559,7 @@ impl<S> McpRouter<S> {
         }
 
         for (fb_prefix, fb) in other.fallbacks {
-            if self.config.conflict_policy == ConflictPolicy::Overwrite
-                && fb_prefix.is_empty()
-                && self.fallbacks.contains_key(&fb_prefix)
-            {
+            if fb_prefix.is_empty() && self.fallbacks.contains_key(&fb_prefix) {
                 continue;
             }
             self.insert_fallback(fb_prefix, fb)?;
