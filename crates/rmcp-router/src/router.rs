@@ -506,12 +506,7 @@ impl<S> McpRouter<S> {
 
     /// Fallible variant of [`Self::merge`].
     pub fn try_merge(mut self, other: McpRouter<S>) -> Result<Self, RouterError> {
-        let other_root_ann =
-            other.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let other_root_exp = other.groups.get(&Vec::new()).and_then(|g| g.default_exposure);
-
         for (group_path, meta) in other.groups {
-            let is_root = group_path.is_empty();
             let entry = self.groups.entry(group_path).or_default();
             if entry.summary.is_none() {
                 entry.summary = meta.summary;
@@ -519,33 +514,15 @@ impl<S> McpRouter<S> {
             if entry.description.is_none() {
                 entry.description = meta.description;
             }
-            if is_root {
-                if entry.default_annotations.is_none() {
-                    entry.default_annotations = meta.default_annotations;
-                }
-                if entry.default_exposure.is_none() {
-                    entry.default_exposure = meta.default_exposure;
-                }
-            } else {
-                let effective_ann =
-                    merge_annotations(other_root_ann.as_ref(), meta.default_annotations);
-                if entry.default_annotations.is_none() {
-                    entry.default_annotations = effective_ann;
-                }
-                if entry.default_exposure.is_none() {
-                    entry.default_exposure = meta.default_exposure.or(other_root_exp);
-                }
+            if entry.default_annotations.is_none() {
+                entry.default_annotations = meta.default_annotations;
+            }
+            if entry.default_exposure.is_none() {
+                entry.default_exposure = meta.default_exposure;
             }
         }
 
-        for (path, mut entry) in other.routes {
-            if let Some(ref ann) = other_root_ann {
-                entry.route.attr.annotations =
-                    merge_annotations(Some(ann), entry.route.attr.annotations);
-            }
-            if entry.exposure.is_none() {
-                entry.exposure = other_root_exp;
-            }
+        for (path, entry) in other.routes {
             self.insert_route(path, entry)?;
         }
 

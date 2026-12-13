@@ -219,15 +219,16 @@ fn build_level(
     group_descriptions: &BTreeMap<String, String>,
     config: &CodeModeConfig,
 ) -> BrowseToolsView {
-    let mut children: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
+    let mut children: BTreeMap<Vec<String>, Vec<&CatalogEntry>> = BTreeMap::new();
     let mut direct = Vec::new();
 
     for entry in matched {
         let segments = tool_segments(entry);
         if segments.len() == prefix.len() {
             direct.push(*entry);
-        } else if let Some(segment) = segments.get(prefix.len()) {
-            children.entry(segment.clone()).or_default().push(*entry);
+        } else if segments.len() > prefix.len() {
+            let child_prefix = segments[..=prefix.len()].to_vec();
+            children.entry(child_prefix).or_default().push(*entry);
         }
     }
 
@@ -239,9 +240,7 @@ fn build_level(
         let path = segments.join(".");
         if qualify_root { format!("{root}.{path}") } else { path }
     };
-    for (segment, members) in children {
-        let mut child_prefix = prefix.clone();
-        child_prefix.push(segment);
+    for (child_prefix, members) in children {
         for entry in &members {
             if tool_segments(entry).len() == child_prefix.len() {
                 direct.push(*entry);
@@ -506,6 +505,29 @@ mod tests {
         let view = level(browse(entries.iter(), Some("a.b.c"), None, &empty, &empty, &disabled));
         assert_eq!(view.total_tools, 1);
         assert_eq!(view.tools[0].name, "a.b.c");
+    }
+
+    #[test]
+    fn mixed_case_sibling_subgroups_keep_their_own_paths_and_metadata() {
+        let entries = [
+            entry("Foo.x.a", "A"),
+            entry("Foo.x.c", "C"),
+            entry("foo.y.b", "B"),
+            entry("foo.y.d", "D"),
+        ];
+        let summaries = BTreeMap::from([
+            ("Foo.x".to_string(), "Upper branch".to_string()),
+            ("foo.y".to_string(), "Lower branch".to_string()),
+        ]);
+        let empty = BTreeMap::new();
+        let config = no_inline_config();
+
+        let view = level(browse(entries.iter(), Some("foo"), None, &summaries, &empty, &config));
+        let upper = view.subgroups.iter().find(|group| group.path == "Foo.x").expect("Foo.x");
+        let lower = view.subgroups.iter().find(|group| group.path == "foo.y").expect("foo.y");
+        assert_eq!(upper.summary.as_deref(), Some("Upper branch"));
+        assert_eq!(lower.summary.as_deref(), Some("Lower branch"));
+        assert!(!view.subgroups.iter().any(|group| group.path == "Foo.y"));
     }
 
     #[test]

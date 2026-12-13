@@ -97,7 +97,7 @@ fn segment_with_overlay<'a>(
         let matched_len = domain_index.get(&ch).and_then(|bucket| {
             bucket
                 .iter()
-                .find(|word| word.len() > jieba_len && run[i..].starts_with(word.as_str()))
+                .find(|word| word.len() >= jieba_len && run[i..].starts_with(word.as_str()))
                 .map(String::len)
         });
 
@@ -173,6 +173,12 @@ mod tests {
         let idx = seg.index("查询高校编号信息");
         assert!(idx.contains(&"高校编号"), "expected domain word in index tokens: {idx:?}");
         assert!(idx.contains(&"高校"), "expected sub-word in index tokens: {idx:?}");
+    }
+
+    #[test]
+    fn equal_length_domain_word_wins_over_baseline_token() {
+        let seg = Segmenter::new(&["数据库".into(), "库".into()]);
+        assert_eq!(seg.query("数据库"), vec!["数据库"]);
     }
 
     #[test]

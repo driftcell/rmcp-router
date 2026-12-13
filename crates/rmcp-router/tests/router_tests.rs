@@ -1234,6 +1234,41 @@ fn try_nest_preserves_existing_group_defaults_when_merging_prefix() {
 }
 
 #[test]
+fn merge_preserves_child_precedence_and_declared_group_defaults() {
+    let source: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(ToolAnnotations::new().read_only(true))
+        .nest(
+            "db",
+            McpRouter::new()
+                .exposure(Exposure::DIRECT)
+                .annotations(ToolAnnotations::new().read_only(false))
+                .route("op", (bare_tool("op", "Database operation"), ok_handler)),
+        );
+    let merged = McpRouter::new().merge(source).manifest();
+    let route = merged.routes.iter().find(|route| route.path == "db.op").expect("db.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(false));
+
+    let destination = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .exposure(Exposure::DIRECT)
+            .annotations(read_only_annotations())
+            .route("admin.op", (bare_tool("op", "Database operation"), ok_handler)),
+    );
+    let incoming: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(ToolAnnotations::new().read_only(false))
+        .nest("db.admin", McpRouter::new().summary("Administrative operations"));
+    let merged = destination.merge(incoming).manifest();
+    let route =
+        merged.routes.iter().find(|route| route.path == "db.admin.op").expect("db.admin.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+}
+
+#[test]
 fn separator_custom_empty_or_whitespace_is_rejected() {
     let empty_err = McpRouter::<()>::new()
         .separator(Separator::Custom(""))
