@@ -625,7 +625,6 @@ impl HybridSearcher {
         &self,
         query: &str,
         stage1: &[(usize, f64)],
-        limit: usize,
     ) -> Result<Option<Vec<(usize, f64)>>, CodeModeError> {
         let Some(reranker) = &self.reranker else {
             return Ok(None);
@@ -640,8 +639,7 @@ impl HybridSearcher {
         let candidates = &stage1[..cand_count];
         let docs: Vec<&str> =
             candidates.iter().map(|(doc_idx, _)| self.documents[*doc_idx].as_str()).collect();
-        let top_n = limit.min(cand_count);
-        let fut = reranker.rerank(query, &docs, top_n);
+        let fut = reranker.rerank(query, &docs, cand_count);
         let raw_res = match self.config.query_timeout {
             Some(dur) => match tokio::time::timeout(dur, fut).await {
                 Ok(res) => res,
@@ -818,7 +816,7 @@ impl AsyncToolSearcher for HybridSearcher {
             let stage1_len = stage1.len();
 
             let (final_ranked, total_matched) =
-                match self.rerank_candidates(trimmed_q, &stage1, limit).await? {
+                match self.rerank_candidates(trimmed_q, &stage1).await? {
                     Some(reranked) => {
                         let accepted = reranked.len();
                         (reranked.into_iter().take(limit).collect::<Vec<_>>(), accepted)

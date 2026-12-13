@@ -4915,11 +4915,10 @@ mod hybrid_retrieval_tests {
                 top_n: usize,
             ) -> rmcp_router::BoxFuture<'a, Result<Vec<RerankResult>, CodeModeError>> {
                 self.calls.lock().unwrap().push((documents.len(), top_n));
-                let accepted = usize::from(!documents.is_empty());
-                Box::pin(std::future::ready(Ok(vec![
-                    RerankResult { index: 0, score: 1.0 };
-                    accepted
-                ])))
+                let results = (0..documents.len().min(top_n))
+                    .map(|index| RerankResult { index, score: 1.0 })
+                    .collect();
+                Box::pin(std::future::ready(Ok(results)))
             }
         }
 
@@ -4951,11 +4950,11 @@ mod hybrid_retrieval_tests {
                 })
                 .await
                 .expect("search");
-            assert_eq!(outcome.hits.len(), 1);
-            assert_eq!(outcome.total_matched, 1);
+            assert_eq!(outcome.hits.len(), limit.min(2));
+            assert_eq!(outcome.total_matched, 2);
         }
         let recorded = calls.lock().unwrap();
-        assert_eq!(recorded.as_slice(), &[(2, 2), (2, 1), (2, 2)]);
+        assert_eq!(recorded.as_slice(), &[(2, 2), (2, 2), (2, 2)]);
     }
 
     #[test]
