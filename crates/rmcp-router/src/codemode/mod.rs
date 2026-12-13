@@ -1,9 +1,10 @@
-//! Built-in Code Mode runtime: BM25F tool search, grouped progressive-disclosure browsing,
-//! TypeScript `.d.ts` generation, Askama templates, and sandboxed `rquickjs` execution.
+//! Built-in Code Mode runtime: BM25F and optional two-stage hybrid (vector + reranker) tool
+//! search, grouped progressive-disclosure browsing, TypeScript `.d.ts` generation, Askama
+//! templates, and sandboxed `rquickjs` execution.
 //!
 //! Enabled via `codemode` (or `codemode-core` for custom executors without `rquickjs`, plus
 //! optional `search-zh` / `codemode-zh` for Jieba Chinese segmentation). Compiles its [`Catalog`]
-//! synchronously from [`crate::RouterManifest`] so [`crate::Exposure`], group summaries, and group
+//! from [`crate::RouterManifest`] so [`crate::Exposure`], group summaries, and group
 //! descriptions flow directly from [`crate::McpRouter`] without polluting `Tool._meta`.
 
 pub mod browse;
@@ -35,7 +36,12 @@ pub use runtime::{
     preprocess::{preprocess_code, strip_markdown_fence},
 };
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
-pub use search::{Bm25fSearcher, IndexedTool, SearchHit, SearchQuery, Tokenizer, ToolSearcher};
+pub use search::{
+    AsyncToolSearcher, Bm25fSearcher, EmbedPurpose, Embedder, HybridSearchConfig,
+    HybridSearchConfigBuilder, HybridSearcher, IndexedTool, RerankResult, Reranker, SearchHit,
+    SearchOutcome, SearchQuery, SyncToolSearcherAdapter, Tokenizer, ToolSearcher,
+    format_tool_document,
+};
 
 use rmcp::service::MaybeSend;
 

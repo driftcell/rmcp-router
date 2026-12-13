@@ -134,6 +134,57 @@ impl Bm25fSearcher {
         Self { config, root_namespace, tokenizer, entries: metas, docs, avgdl, df, exact_lookup }
     }
 
+    pub(crate) fn clamped_limit(&self, limit: Option<usize>) -> usize {
+        let max_limit = self.config.max_limit.max(1);
+        limit.unwrap_or(self.config.default_limit).clamp(1, max_limit)
+    }
+
+    pub(crate) fn filter_candidates(&self, group: Option<&str>) -> (Option<String>, Vec<usize>) {
+        let group_prefix = group.map(|g| self.normalize_group_prefix(g)).unwrap_or_default();
+        let resolved_group =
+            if group_prefix.is_empty() { None } else { Some(group_prefix.join(".")) };
+        let candidate_indices: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| self.matches_group(entry, &group_prefix))
+            .map(|(idx, _)| idx)
+            .collect();
+        (resolved_group, candidate_indices)
+    }
+
+    pub(crate) fn score_candidates(
+        &self,
+        candidate_indices: &[usize],
+        trimmed_query: &str,
+    ) -> Vec<(usize, f64)> {
+        let query_terms = self.tokenizer.tokenize_query(trimmed_query);
+        if query_terms.is_empty() {
+            return Vec::new();
+        }
+        let mut scored: Vec<(usize, f64)> = candidate_indices
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let s = self.score_doc(idx, &query_terms);
+                (s > 0.0).then_some((idx, s))
+            })
+            .collect();
+        scored.sort_by(|(idx_a, sa), (idx_b, sb)| {
+            sb.total_cmp(sa)
+                .then_with(|| self.entries[*idx_a].js_path.cmp(&self.entries[*idx_b].js_path))
+        });
+        scored
+    }
+
+    pub(crate) fn entry_mcp_name(&self, idx: usize) -> &str {
+        &self.entries[idx].mcp_name
+    }
+
+    pub(crate) fn entry_js_path(&self, idx: usize) -> &str {
+        &self.entries[idx].js_path
+    }
+
     fn normalize_group_prefix(&self, raw: &str) -> Vec<String> {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case(&self.root_namespace) {
@@ -214,8 +265,7 @@ impl Bm25fSearcher {
 
 impl ToolSearcher for Bm25fSearcher {
     fn search(&self, query: &SearchQuery) -> SearchOutcome {
-        let max_limit = self.config.max_limit.max(1);
-        let limit = query.limit.unwrap_or(self.config.default_limit).clamp(1, max_limit);
+        let limit = self.clamped_limit(query.limit);
 
         // 1. Exact tool lookup mode (`tools: [...]`).
         if let Some(exact_names) = &query.tools
@@ -267,33 +317,12 @@ impl ToolSearcher for Bm25fSearcher {
             effective_query.clear();
         }
 
-        let group_prefix =
-            effective_group.as_deref().map(|g| self.normalize_group_prefix(g)).unwrap_or_default();
-
-        let resolved_group =
-            if group_prefix.is_empty() { None } else { Some(group_prefix.join(".")) };
-
-        let candidate_indices: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| self.matches_group(entry, &group_prefix))
-            .map(|(idx, _)| idx)
-            .collect();
-
-        let query_terms = self.tokenizer.tokenize_query(&effective_query);
+        let (resolved_group, candidate_indices) =
+            self.filter_candidates(effective_group.as_deref());
         let has_explicit_query = !effective_query.trim().is_empty();
 
-        // 3. Pure browse mode (no keyword query terms).
-        if query_terms.is_empty() {
-            if has_explicit_query {
-                return SearchOutcome {
-                    hits: Vec::new(),
-                    total_matched: 0,
-                    not_found: Vec::new(),
-                    resolved_group,
-                };
-            }
+        // 3. Pure browse mode (no keyword query).
+        if !has_explicit_query {
             let mut hits: Vec<SearchHit> = candidate_indices
                 .into_iter()
                 .map(|idx| SearchHit {
@@ -309,19 +338,7 @@ impl ToolSearcher for Bm25fSearcher {
         }
 
         // 4. BM25F ranked retrieval within candidate set.
-        let mut scored: Vec<(usize, f64)> = candidate_indices
-            .into_iter()
-            .filter_map(|idx| {
-                let s = self.score_doc(idx, &query_terms);
-                (s > 0.0).then_some((idx, s))
-            })
-            .collect();
-
-        scored.sort_by(|(idx_a, sa), (idx_b, sb)| {
-            sb.total_cmp(sa)
-                .then_with(|| self.entries[*idx_a].js_path.cmp(&self.entries[*idx_b].js_path))
-        });
-
+        let scored = self.score_candidates(&candidate_indices, &effective_query);
         let total_matched = scored.len();
         let hits = scored
             .into_iter()

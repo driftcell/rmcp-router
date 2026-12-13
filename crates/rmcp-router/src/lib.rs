@@ -33,6 +33,10 @@
 //! templates, and sandboxed `rquickjs` `execute_code`) with zero external Code Mode crate
 //! dependencies. Enable `search-zh` (or the `codemode-zh` bundle) to add Jieba Chinese
 //! segmentation, including on `codemode-core` with custom executors and no `rquickjs` dependency.
+//!
+//! For semantic tool discovery, plug any embedding or cross-encoder reranking backend into
+//! `CodeModeBuilder` via `codemode::Embedder`, `codemode::Reranker`, and
+//! `codemode::HybridSearchConfig`, then finalize with `CodeModeBuilder::try_build_async`.
 
 /// Router validation and compilation error types.
 pub mod error;

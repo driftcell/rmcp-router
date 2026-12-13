@@ -70,3 +70,7 @@ required-features = ["macros", "local", "codemode"]
 [[example]]
 name = "codemode_core_custom_executor"
 required-features = ["macros", "codemode-core"]
+
+[[example]]
+name = "codemode_hybrid_search"
+required-features = ["macros", "codemode"]

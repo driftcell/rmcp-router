@@ -138,6 +138,23 @@ let custom_codemode = router
     .try_into_server()?
     .codemode()
     .try_build()?;
+
+// Optional two-stage hybrid retrieval (BM25F + dense vector RRF + optional Reranker):
+// Implement `codemode::Embedder` and/or `codemode::Reranker` around your model client,
+// then finalize asynchronously with `.try_build_async().await?`:
+#[cfg(feature = "codemode")]
+let hybrid_codemode = router
+    .try_into_server()?
+    .codemode()
+    .embedder(my_embedder)
+    .reranker(my_reranker)
+    .hybrid_search(
+        rmcp_router::codemode::HybridSearchConfig::builder()
+            .min_vector_similarity(0.25)
+            .build(),
+    )
+    .try_build_async()
+    .await?;
 ```
 
 ## Runnable Examples
@@ -153,6 +170,9 @@ cargo run --package rmcp-router --features codemode --example codemode_workspace
 
 # Chinese BM25F + Jieba domain-phrase search
 cargo run --package rmcp-router --features codemode-zh --example codemode_zh_search
+
+# Two-stage hybrid retrieval (BM25F + dense vector RRF + Reranker)
+cargo run --package rmcp-router --features codemode --example codemode_hybrid_search
 
 # !Send Rc<RefCell<_>> state under `local` coexisting with QuickJS Code Mode
 cargo run --package rmcp-router --features local,codemode --example local_with_codemode
