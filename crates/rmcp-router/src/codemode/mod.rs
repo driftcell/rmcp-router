@@ -19,8 +19,9 @@ pub mod search;
 pub use catalog::{Catalog, CatalogEntry, ValidationReport};
 pub use config::{
     Bm25fWeights, Bm25fWeightsBuilder, CodeModeConfig, CodeModeConfigBuilder, DEFAULT_STOP_WORDS,
-    ExecutionConfig, ExecutionConfigBuilder, Exposure, MetaToolsConfig, RenderConfig, SearchConfig,
-    SearchConfigBuilder,
+    DEFAULT_ZH_STOP_WORDS, ExecutionConfig, ExecutionConfigBuilder, Exposure, MetaToolsConfig,
+    MetaToolsConfigBuilder, RenderConfig, RenderConfigBuilder, SearchConfig, SearchConfigBuilder,
+    SearchFormat,
 };
 pub use error::{CodeModeError, ExecutionErrorKind, ValidationError};
 pub use handler::{CodeMode, CodeModeBuilder};
@@ -36,38 +37,51 @@ pub use runtime::{
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
 pub use search::{Bm25fSearcher, IndexedTool, SearchHit, SearchQuery, Tokenizer, ToolSearcher};
 
+use rmcp::service::MaybeSend;
+
 use crate::McpRouter;
 
-impl McpRouter<()> {
-    /// Compiles this stateless router into a built-in [`CodeMode`] server with default settings.
+impl<S> McpRouter<S>
+where
+    S: MaybeSend + Sync + 'static,
+{
+    /// Compiles this stateful router into a built-in [`CodeMode<S>`] server with default settings.
     ///
-    /// For custom Code Mode configuration or stateful `CodeMode<S>`, build an [`crate::McpServer`]
-    /// first and chain [`crate::McpServer::codemode`]:
+    /// For custom Code Mode configuration, build an [`crate::McpServer`] first and chain
+    /// [`crate::McpServer::codemode`]:
     ///
     /// ```rust,ignore
     /// let codemode = router
     ///     .try_into_server_with_state(state)?
     ///     .codemode()
-    ///     .config(cfg)
+    ///     .execution(exec_cfg)
     ///     .try_build()?;
     /// ```
     ///
     /// # Panics
-    /// Panics if the separator is not [`crate::Separator::Dot`], route validation fails, or
-    /// Code Mode catalog validation fails.
+    /// Panics if route validation or Code Mode catalog validation fails.
+    pub fn into_codemode_with_state(self, state: S) -> CodeMode<S> {
+        self.try_into_codemode_with_state(state)
+            .unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+    }
+
+    /// Fallible variant of [`Self::into_codemode_with_state`].
+    pub fn try_into_codemode_with_state(self, state: S) -> Result<CodeMode<S>, CodeModeError> {
+        self.try_into_server_with_state(state)?.try_into_codemode()
+    }
+}
+
+impl McpRouter<()> {
+    /// Compiles this stateless router into a built-in [`CodeMode`] server with default settings.
+    ///
+    /// # Panics
+    /// Panics if route validation or Code Mode catalog validation fails.
     pub fn into_codemode(self) -> CodeMode {
         self.try_into_codemode().unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
     }
 
     /// Fallible variant of [`Self::into_codemode`].
     pub fn try_into_codemode(self) -> Result<CodeMode, CodeModeError> {
-        if self.config.separator != crate::Separator::Dot {
-            return Err(CodeModeError::Router(
-                crate::RouterError::IncompatibleSeparatorForCodeMode {
-                    found: self.config.separator.as_str(),
-                },
-            ));
-        }
         self.try_into_server()?.try_into_codemode()
     }
 }

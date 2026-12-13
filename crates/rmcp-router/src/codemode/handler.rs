@@ -14,7 +14,12 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, OnceLock};
 
-use rmcp::handler::server::ServerHandler;
+use rmcp::handler::server::{
+    ServerHandler,
+    common::schema_for_empty_input,
+    router::tool::ToolRoute,
+    tool::{DynCallToolHandler, ToolCallContext},
+};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
     ErrorData as McpError, InitializeRequestParams, InitializeResult, ListToolsResult,
@@ -58,6 +63,7 @@ pub struct CodeMode<S = ()> {
     renderer: Arc<dyn OutputRenderer>,
     exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
     cached_instructions_suffix: Arc<OnceLock<String>>,
+    tool_call_layer: Option<Arc<DynCallToolHandler<S>>>,
 }
 
 impl<S> Clone for CodeMode<S> {
@@ -70,6 +76,7 @@ impl<S> Clone for CodeMode<S> {
             renderer: Arc::clone(&self.renderer),
             exec_semaphore: self.exec_semaphore.as_ref().map(Arc::clone),
             cached_instructions_suffix: Arc::clone(&self.cached_instructions_suffix),
+            tool_call_layer: self.tool_call_layer.as_ref().map(Arc::clone),
         }
     }
 }
@@ -104,12 +111,17 @@ fn trace_execute_output(output: &crate::codemode::runtime::ExecuteOutput) {
 }
 
 impl<S> CodeMode<S> {
-    /// Wraps `server` with [`CodeModeConfig::default`] and the default executor.
+    /// Wraps `server` with [`CodeModeConfig::default`] and the default executor, validating
+    /// the compiled catalog synchronously.
     ///
-    /// Does not fail on catalog validation issues; call [`Self::validate`] or use
-    /// [`CodeModeBuilder::try_build`] for eager validation.
+    /// # Panics
+    /// Panics if catalog validation fails. Use [`CodeModeBuilder::try_build`] for fallible
+    /// construction, or [`Catalog::from_manifest`] to inspect all validation errors directly.
     #[must_use]
-    pub fn new(server: McpServer<S>) -> Self {
+    pub fn new(server: McpServer<S>) -> Self
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         Self::builder(server).build()
     }
 
@@ -712,6 +724,11 @@ fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
     blocks.iter().filter_map(extract_single_text).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(not(feature = "local"))]
+type CodeModeLayer<S> = Box<dyn FnOnce(ToolRoute<S>) -> ToolRoute<S> + Send + Sync>;
+#[cfg(feature = "local")]
+type CodeModeLayer<S> = Box<dyn FnOnce(ToolRoute<S>) -> ToolRoute<S>>;
+
 /// Fluent builder for [`CodeMode`].
 ///
 /// Group summaries, descriptions, and per-route [`Exposure`] policies are read directly from
@@ -723,6 +740,7 @@ pub struct CodeModeBuilder<S = ()> {
     custom_searcher: Option<Arc<dyn ToolSearcher>>,
     executor: Option<Arc<dyn CodeExecutor>>,
     renderer: Option<Arc<dyn OutputRenderer>>,
+    layers: Vec<CodeModeLayer<S>>,
 }
 
 impl<S> CodeModeBuilder<S> {
@@ -736,6 +754,7 @@ impl<S> CodeModeBuilder<S> {
             custom_searcher: None,
             executor: None,
             renderer: None,
+            layers: Vec::new(),
         }
     }
 
@@ -841,13 +860,69 @@ impl<S> CodeModeBuilder<S> {
         self
     }
 
-    /// Compiles the [`Catalog`] synchronously from [`McpServer::manifest`] and returns [`CodeMode`].
+    /// Wraps every MCP `tools/call` entering this [`CodeMode`] server — including
+    /// `search_tools`, `execute_code`, direct tools, and fallback requests — with an
+    /// Axum-style middleware layer.
     ///
-    /// Validation errors are recorded in [`Catalog::validation_errors`] rather than returned;
-    /// prefer [`Self::try_build`] to fail fast on structural catalog problems.
+    /// Pairs with [`crate::middleware::from_fn`] and [`crate::middleware::from_fn_with_state`].
+    /// Tools invoked from inside `execute_code` still run [`crate::McpRouter::layer`]
+    /// middleware without re-entering this outer layer.
+    #[cfg(not(feature = "local"))]
     #[must_use]
-    pub fn build(mut self) -> CodeMode<S> {
+    pub fn layer<F>(mut self, wrapper: F) -> Self
+    where
+        S: MaybeSend + Sync + 'static,
+        F: FnMut(ToolRoute<S>) -> ToolRoute<S> + Send + Sync + 'static,
+    {
+        self.layers.push(Box::new(wrapper));
+        self
+    }
+
+    /// Wraps every MCP `tools/call` with a thread-local Axum-style middleware layer.
+    #[cfg(feature = "local")]
+    #[must_use]
+    pub fn layer<F>(mut self, wrapper: F) -> Self
+    where
+        S: MaybeSend + Sync + 'static,
+        F: FnMut(ToolRoute<S>) -> ToolRoute<S> + 'static,
+    {
+        self.layers.push(Box::new(wrapper));
+        self
+    }
+
+    /// Compiles and validates the [`Catalog`] synchronously from [`McpServer::manifest`],
+    /// returning [`CodeMode`].
+    ///
+    /// # Panics
+    /// Panics if the configuration or compiled catalog contains validation errors.
+    /// Use [`Self::try_build`] for fallible construction.
+    #[must_use]
+    pub fn build(self) -> CodeMode<S>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
+        self.try_build().unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+    }
+
+    /// Compiles the [`Catalog`] synchronously and validates it immediately.
+    ///
+    /// # Errors
+    /// Returns [`CodeModeError::Validation`] if the configuration or compiled catalog contains
+    /// structural errors.
+    pub fn try_build(mut self) -> Result<CodeMode<S>, CodeModeError>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         let config = self.config.build();
+        let limit = config.execution.max_concurrent_executions;
+        if limit > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(CodeModeError::Validation(vec![
+                ValidationError::InvalidConcurrencyLimit {
+                    limit,
+                    maximum: tokio::sync::Semaphore::MAX_PERMITS,
+                },
+            ]));
+        }
         let had_router_overview = self.inner.l0_instructions_injected;
         if had_router_overview {
             self.inner.config.instructions = self.inner.base_instructions.clone();
@@ -870,9 +945,7 @@ impl<S> CodeModeBuilder<S> {
             self.inner.l0_instructions_injected = true;
         }
         let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
-            let permits =
-                config.execution.max_concurrent_executions.min(tokio::sync::Semaphore::MAX_PERMITS);
-            Arc::new(tokio::sync::Semaphore::new(permits))
+            Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
         });
         let executor_owns_permits = self.executor.is_none() && cfg!(feature = "quickjs");
         let executor: Arc<dyn CodeExecutor> = self.executor.unwrap_or_else(|| {
@@ -889,7 +962,7 @@ impl<S> CodeModeBuilder<S> {
         let renderer: Arc<dyn OutputRenderer> =
             self.renderer.unwrap_or_else(|| Arc::new(AskamaRenderer));
 
-        CodeMode {
+        let mut code_mode = CodeMode {
             inner: Arc::new(self.inner),
             config,
             catalog,
@@ -897,27 +970,31 @@ impl<S> CodeModeBuilder<S> {
             renderer,
             exec_semaphore: if executor_owns_permits { None } else { exec_semaphore },
             cached_instructions_suffix: Arc::new(OnceLock::new()),
-        }
-    }
-
-    /// Compiles the [`Catalog`] synchronously and validates it immediately.
-    ///
-    /// # Errors
-    /// Returns [`CodeModeError::Validation`] if the configuration or compiled catalog contains
-    /// structural errors.
-    pub fn try_build(self) -> Result<CodeMode<S>, CodeModeError> {
-        let config = self.config.clone().build();
-        let limit = config.execution.max_concurrent_executions;
-        if limit > tokio::sync::Semaphore::MAX_PERMITS {
-            return Err(CodeModeError::Validation(vec![
-                ValidationError::InvalidConcurrencyLimit {
-                    limit,
-                    maximum: tokio::sync::Semaphore::MAX_PERMITS,
-                },
-            ]));
-        }
-        let code_mode = self.build();
+            tool_call_layer: None,
+        };
         code_mode.validate()?;
+
+        if !self.layers.is_empty() {
+            let base = code_mode.clone();
+            let mut route = ToolRoute::new_dyn(
+                Tool::new("__codemode", "", schema_for_empty_input()),
+                move |ctx: ToolCallContext<'_, S>| {
+                    let cm = base.clone();
+                    Box::pin(async move {
+                        let mut req = CallToolRequestParams::new(ctx.name);
+                        req.arguments = ctx.arguments;
+                        req.input_responses = ctx.input_responses;
+                        req.request_state = ctx.request_state;
+                        cm.dispatch_call_tool(req, ctx.request_context).await
+                    })
+                },
+            );
+            for layer in self.layers {
+                route = layer(route);
+            }
+            code_mode.tool_call_layer = Some(route.call);
+        }
+
         Ok(code_mode)
     }
 }
@@ -964,23 +1041,11 @@ fn non_direct_tool_message(config: &CodeModeConfig, entry: &CatalogEntry) -> Str
     }
 }
 
-impl<S> ServerHandler for CodeMode<S>
+impl<S> CodeMode<S>
 where
     S: MaybeSend + Sync + 'static,
 {
-    fn get_info(&self) -> ServerConfig {
-        self.apply_code_mode_info(self.inner.get_info())
-    }
-
-    async fn list_tools(
-        &self,
-        _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.catalog.listed_tools().to_vec()))
-    }
-
-    async fn call_tool(
+    async fn dispatch_call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
@@ -1007,6 +1072,35 @@ where
         }
 
         self.inner.call_tool(request, context).await
+    }
+}
+
+impl<S> ServerHandler for CodeMode<S>
+where
+    S: MaybeSend + Sync + 'static,
+{
+    fn get_info(&self) -> ServerConfig {
+        self.apply_code_mode_info(self.inner.get_info())
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, McpError> {
+        Ok(ListToolsResult::with_all_items(self.catalog.listed_tools().to_vec()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, McpError> {
+        if let Some(ref layer) = self.tool_call_layer {
+            let ctx = ToolCallContext::new(self.inner.state.as_ref(), request, context);
+            return (layer)(ctx).await;
+        }
+        self.dispatch_call_tool(request, context).await
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {

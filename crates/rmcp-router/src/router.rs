@@ -28,7 +28,7 @@ const MAX_L0_INSTRUCTIONS_GROUPS: usize = 12;
 /// Separator used when flattening logical path segments into MCP tool names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Separator {
-    /// Dot-separated names (e.g. `github.pr.create`). Required for built-in Code Mode.
+    /// Dot-separated names (e.g. `github.pr.create`). Default separator for hierarchical tool names.
     #[default]
     Dot,
     /// Underscore-separated names (e.g. `github_pr_create`). Compatible with strict legacy clients.
@@ -79,8 +79,10 @@ pub(crate) struct RouteEntry<S> {
     pub(crate) route: ToolRoute<S>,
     pub(crate) exposure: Option<Exposure>,
     pub(crate) search_keywords: Vec<String>,
-    // Composition freezes the resolved policy on existing routes, including an absent policy.
-    policy_pinned: bool,
+    // Exclusive upper bound on ancestor group length this route may inherit from per axis.
+    // `None` = unrestricted; `Some(0)` = frozen; `Some(1)` = root group only; etc.
+    exposure_inherit_limit: Option<usize>,
+    annotations_inherit_limit: Option<usize>,
 }
 
 impl<S> Clone for RouteEntry<S> {
@@ -89,7 +91,8 @@ impl<S> Clone for RouteEntry<S> {
             route: self.route.clone(),
             exposure: self.exposure,
             search_keywords: self.search_keywords.clone(),
-            policy_pinned: self.policy_pinned,
+            exposure_inherit_limit: self.exposure_inherit_limit,
+            annotations_inherit_limit: self.annotations_inherit_limit,
         }
     }
 }
@@ -176,7 +179,7 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
-        self.unpin_route_policies();
+        self.allow_root_annotations_inheritance();
         self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
         self
     }
@@ -185,7 +188,7 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool exposure (`#[tool_fn(exposure = ...)]`) and closer child groups take precedence.
     pub fn exposure(mut self, exposure: Exposure) -> Self {
-        self.unpin_route_policies();
+        self.allow_root_exposure_inheritance();
         self.groups.entry(Vec::new()).or_default().default_exposure = Some(exposure);
         self
     }
@@ -280,8 +283,11 @@ impl<S> McpRouter<S> {
             let path = segments.join(sep);
             let mut tool = entry.route.attr.clone();
             tool.name = Cow::Owned(path.clone());
-            tool.annotations =
-                self.resolve_route_annotations(segments, tool.annotations, entry.policy_pinned);
+            tool.annotations = self.resolve_route_annotations(
+                segments,
+                tool.annotations,
+                entry.annotations_inherit_limit,
+            );
             let info = RouteInfo {
                 path: path.clone(),
                 segments: segments.clone(),
@@ -289,7 +295,7 @@ impl<S> McpRouter<S> {
                 exposure: self.resolve_route_exposure(
                     segments,
                     entry.exposure,
-                    entry.policy_pinned,
+                    entry.exposure_inherit_limit,
                 ),
                 search_keywords: entry.search_keywords.clone(),
             };
@@ -312,6 +318,11 @@ impl<S> McpRouter<S> {
     /// Apply common authentication, audit, or rate-limiting middleware after all [`Self::nest`]
     /// and [`Self::merge`] calls so it covers routes and scoped fallbacks added during composition.
     /// A root fallback is not a middleware layer for more specific fallbacks.
+    ///
+    /// When wrapped in Code Mode, this middleware wraps business tool calls (both direct MCP
+    /// calls and calls made from inside `execute_code`). To also intercept the `search_tools`
+    /// and `execute_code` meta-tools themselves, attach middleware on
+    /// `CodeModeBuilder::layer`.
     ///
     /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`] or
     /// [`crate::middleware::from_fn_with_state`].
@@ -388,7 +399,8 @@ impl<S> McpRouter<S> {
                 route: normalized.route,
                 exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
-                policy_pinned: false,
+                exposure_inherit_limit: None,
+                annotations_inherit_limit: None,
             },
         )?;
         Ok(self)
@@ -421,7 +433,8 @@ impl<S> McpRouter<S> {
                 route: normalized.route,
                 exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
-                policy_pinned: false,
+                exposure_inherit_limit: None,
+                annotations_inherit_limit: None,
             },
         )?;
         Ok(self)
@@ -474,7 +487,7 @@ impl<S> McpRouter<S> {
         mut sub: McpRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
-        sub.unpin_route_policies();
+        sub.shift_inherit_limits_for_nest(prefix_segs.len());
         let occupied = self.groups.contains_key(&prefix_segs)
             || self.routes.keys().any(|path| path.starts_with(&prefix_segs));
         if occupied {
@@ -585,7 +598,8 @@ impl<S> McpRouter<S> {
                     route,
                     exposure: None,
                     search_keywords: Vec::new(),
-                    policy_pinned: false,
+                    exposure_inherit_limit: None,
+                    annotations_inherit_limit: None,
                 },
             )?;
         }
@@ -619,14 +633,21 @@ impl<S> McpRouter<S> {
         &self,
         route_path: &[String],
         explicit: Option<Exposure>,
-        policy_pinned: bool,
+        inherit_limit: Option<usize>,
     ) -> Option<Exposure> {
-        if policy_pinned {
-            return explicit;
-        }
         explicit.or_else(|| {
             let parent = &route_path[..route_path.len().saturating_sub(1)];
-            self.resolve_group_exposure(parent)
+            let max_len = match inherit_limit {
+                None => parent.len() + 1,
+                Some(limit) => limit.min(parent.len() + 1),
+            };
+            for len in (0..max_len).rev() {
+                if let Some(exp) = self.groups.get(&parent[..len]).and_then(|g| g.default_exposure)
+                {
+                    return Some(exp);
+                }
+            }
+            None
         })
     }
 
@@ -634,19 +655,48 @@ impl<S> McpRouter<S> {
         &self,
         route_path: &[String],
         leaf: Option<ToolAnnotations>,
-        policy_pinned: bool,
+        inherit_limit: Option<usize>,
     ) -> Option<ToolAnnotations> {
-        if policy_pinned {
-            return leaf;
-        }
         let parent = &route_path[..route_path.len().saturating_sub(1)];
-        let group_ann = self.resolve_group_annotations(parent);
-        merge_annotations(group_ann.as_ref(), leaf)
+        let max_len = match inherit_limit {
+            None => parent.len() + 1,
+            Some(limit) => limit.min(parent.len() + 1),
+        };
+        let mut acc: Option<ToolAnnotations> = None;
+        for len in 0..max_len {
+            if let Some(ann) =
+                self.groups.get(&parent[..len]).and_then(|g| g.default_annotations.clone())
+            {
+                acc = merge_annotations(acc.as_ref(), Some(ann));
+            }
+        }
+        merge_annotations(acc.as_ref(), leaf)
     }
 
-    fn unpin_route_policies(&mut self) {
+    fn allow_root_exposure_inheritance(&mut self) {
         for entry in self.routes.values_mut() {
-            entry.policy_pinned = false;
+            if entry.exposure_inherit_limit == Some(0) {
+                entry.exposure_inherit_limit = Some(1);
+            }
+        }
+    }
+
+    fn allow_root_annotations_inheritance(&mut self) {
+        for entry in self.routes.values_mut() {
+            if entry.annotations_inherit_limit == Some(0) {
+                entry.annotations_inherit_limit = Some(1);
+            }
+        }
+    }
+
+    fn shift_inherit_limits_for_nest(&mut self, prefix_len: usize) {
+        for entry in self.routes.values_mut() {
+            if let Some(limit) = entry.exposure_inherit_limit {
+                entry.exposure_inherit_limit = Some(prefix_len + limit.max(1));
+            }
+            if let Some(limit) = entry.annotations_inherit_limit {
+                entry.annotations_inherit_limit = Some(prefix_len + limit.max(1));
+            }
         }
     }
 
@@ -658,11 +708,11 @@ impl<S> McpRouter<S> {
             .map(|(path, entry)| {
                 (
                     path.clone(),
-                    self.resolve_route_exposure(path, entry.exposure, entry.policy_pinned),
+                    self.resolve_route_exposure(path, entry.exposure, entry.exposure_inherit_limit),
                     self.resolve_route_annotations(
                         path,
                         entry.route.attr.annotations.clone(),
-                        entry.policy_pinned,
+                        entry.annotations_inherit_limit,
                     ),
                 )
             })
@@ -671,7 +721,8 @@ impl<S> McpRouter<S> {
             let entry = self.routes.get_mut(&path).expect("route was collected from this map");
             entry.exposure = exposure;
             entry.route.attr.annotations = annotations;
-            entry.policy_pinned = true;
+            entry.exposure_inherit_limit = Some(0);
+            entry.annotations_inherit_limit = Some(0);
         }
     }
 
@@ -831,7 +882,8 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
-                        policy_pinned: entry.policy_pinned,
+                        exposure_inherit_limit: entry.exposure_inherit_limit,
+                        annotations_inherit_limit: entry.annotations_inherit_limit,
                     },
                 )
             })
@@ -899,7 +951,8 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
-                        policy_pinned: entry.policy_pinned,
+                        exposure_inherit_limit: entry.exposure_inherit_limit,
+                        annotations_inherit_limit: entry.annotations_inherit_limit,
                     },
                 )
             })
@@ -953,21 +1006,23 @@ where
         let mut seen: HashMap<String, ()> = HashMap::new();
 
         let groups = self.groups;
-        let resolve_ann = |route_path: &[String], leaf: Option<ToolAnnotations>, pinned: bool| {
-            if pinned {
-                return leaf;
-            }
-            let parent = &route_path[..route_path.len().saturating_sub(1)];
-            let mut acc: Option<ToolAnnotations> = None;
-            for len in 0..=parent.len() {
-                if let Some(ann) =
-                    groups.get(&parent[..len]).and_then(|g| g.default_annotations.clone())
-                {
-                    acc = merge_annotations(acc.as_ref(), Some(ann));
+        let resolve_ann =
+            |route_path: &[String], leaf: Option<ToolAnnotations>, inherit_limit: Option<usize>| {
+                let parent = &route_path[..route_path.len().saturating_sub(1)];
+                let max_len = match inherit_limit {
+                    None => parent.len() + 1,
+                    Some(limit) => limit.min(parent.len() + 1),
+                };
+                let mut acc: Option<ToolAnnotations> = None;
+                for len in 0..max_len {
+                    if let Some(ann) =
+                        groups.get(&parent[..len]).and_then(|g| g.default_annotations.clone())
+                    {
+                        acc = merge_annotations(acc.as_ref(), Some(ann));
+                    }
                 }
-            }
-            merge_annotations(acc.as_ref(), leaf)
-        };
+                merge_annotations(acc.as_ref(), leaf)
+            };
 
         for (segments, mut entry) in self.routes {
             let full_name = segments.join(sep);
@@ -979,8 +1034,11 @@ where
             }
             seen.insert(full_name.clone(), ());
             entry.route.attr.name = Cow::Owned(full_name);
-            entry.route.attr.annotations =
-                resolve_ann(&segments, entry.route.attr.annotations.take(), entry.policy_pinned);
+            entry.route.attr.annotations = resolve_ann(
+                &segments,
+                entry.route.attr.annotations.take(),
+                entry.annotations_inherit_limit,
+            );
             out.add_route(entry.route);
         }
 

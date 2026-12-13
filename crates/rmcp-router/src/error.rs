@@ -64,11 +64,4 @@ pub enum RouterError {
         /// The invalid separator string.
         separator: &'static str,
     },
-
-    /// Built-in Code Mode requires [`crate::Separator::Dot`].
-    #[error("codemode requires `Separator::Dot`, found `{found}`")]
-    IncompatibleSeparatorForCodeMode {
-        /// The separator string configured on the router.
-        found: &'static str,
-    },
 }
