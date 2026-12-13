@@ -1328,6 +1328,48 @@ fn composition_preserves_existing_and_imported_route_policies() {
 }
 
 #[test]
+fn composition_pinning_allows_later_outer_defaults() {
+    let sub: McpRouter<()> = McpRouter::new()
+        .route("op", (bare_tool("op", "Operation"), ok_handler))
+        .merge(McpRouter::new());
+    let outer = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .annotations(read_only_annotations())
+        .nest("svc", sub)
+        .manifest();
+    let route = outer.routes.iter().find(|route| route.path == "svc.op").expect("svc.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+
+    let manifest = McpRouter::<()>::new()
+        .route("op", (bare_tool("op", "Operation"), ok_handler))
+        .merge(McpRouter::new())
+        .exposure(Exposure::HIDDEN)
+        .annotations(read_only_annotations())
+        .manifest();
+    assert_eq!(route_exposure(&manifest, "op"), Some(Exposure::HIDDEN));
+    assert_eq!(
+        manifest.routes[0].tool.annotations.as_ref().and_then(|ann| ann.read_only_hint),
+        Some(true)
+    );
+}
+
+#[test]
+fn merge_does_not_grant_destination_policy_to_unconfigured_imports() {
+    let destination = McpRouter::new().nest(
+        "db",
+        McpRouter::new().exposure(Exposure::DIRECT).annotations(read_only_annotations()),
+    );
+    let incoming: McpRouter<()> =
+        McpRouter::new().route("db.imported", (bare_tool("imported", "Imported"), ok_handler));
+    let manifest = destination.merge(incoming).manifest();
+    let imported =
+        manifest.routes.iter().find(|route| route.path == "db.imported").expect("imported");
+    assert_eq!(imported.exposure, None);
+    assert!(imported.tool.annotations.is_none());
+}
+
+#[test]
 fn merge_combines_group_annotation_defaults_per_field() {
     let destination: McpRouter<()> = McpRouter::new()
         .nest("db", McpRouter::new().annotations(ToolAnnotations::new().idempotent(true)));
@@ -3841,7 +3883,7 @@ fn audit_verified_router_order_independence_and_macro_lifetime_tokens() {
             .summary("GitHub tools")
             .route("list", (bare_tool("list", "List"), ok_handler)),
     );
-    let manifest_c = McpRouter::new().exposure(Exposure::DIRECT).merge(other).manifest();
+    let manifest_c = McpRouter::new().merge(other).exposure(Exposure::DIRECT).manifest();
     assert_eq!(manifest_c.groups[0].default_exposure, Some(Exposure::DIRECT));
     assert_eq!(route_exposure(&manifest_c, "github.list"), Some(Exposure::DIRECT));
 

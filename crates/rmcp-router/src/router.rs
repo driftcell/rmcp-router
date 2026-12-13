@@ -176,6 +176,7 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
+        self.unpin_route_policies();
         self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
         self
     }
@@ -184,6 +185,7 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool exposure (`#[tool_fn(exposure = ...)]`) and closer child groups take precedence.
     pub fn exposure(mut self, exposure: Exposure) -> Self {
+        self.unpin_route_policies();
         self.groups.entry(Vec::new()).or_default().default_exposure = Some(exposure);
         self
     }
@@ -469,13 +471,14 @@ impl<S> McpRouter<S> {
     pub fn try_nest(
         mut self,
         prefix: impl AsRef<str>,
-        sub: McpRouter<S>,
+        mut sub: McpRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
+        sub.unpin_route_policies();
         let occupied = self.groups.contains_key(&prefix_segs)
             || self.routes.keys().any(|path| path.starts_with(&prefix_segs));
         if occupied {
-            self.materialize_route_policies(&prefix_segs, true);
+            self.materialize_route_policies(&prefix_segs);
         }
 
         for (sub_group_path, meta) in sub.groups {
@@ -521,8 +524,8 @@ impl<S> McpRouter<S> {
 
     /// Fallible variant of [`Self::merge`].
     pub fn try_merge(mut self, mut other: McpRouter<S>) -> Result<Self, RouterError> {
-        self.materialize_route_policies(&[], true);
-        other.materialize_route_policies(&[], false);
+        self.materialize_route_policies(&[]);
+        other.materialize_route_policies(&[]);
         for (group_path, meta) in other.groups {
             let entry = self.groups.entry(group_path).or_default();
             if entry.summary.is_none() {
@@ -641,7 +644,13 @@ impl<S> McpRouter<S> {
         merge_annotations(group_ann.as_ref(), leaf)
     }
 
-    fn materialize_route_policies(&mut self, prefix: &[String], pin: bool) {
+    fn unpin_route_policies(&mut self) {
+        for entry in self.routes.values_mut() {
+            entry.policy_pinned = false;
+        }
+    }
+
+    fn materialize_route_policies(&mut self, prefix: &[String]) {
         let resolved: Vec<_> = self
             .routes
             .iter()
@@ -662,7 +671,7 @@ impl<S> McpRouter<S> {
             let entry = self.routes.get_mut(&path).expect("route was collected from this map");
             entry.exposure = exposure;
             entry.route.attr.annotations = annotations;
-            entry.policy_pinned |= pin;
+            entry.policy_pinned = true;
         }
     }
 
