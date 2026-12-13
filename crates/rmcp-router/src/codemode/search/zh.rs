@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -74,10 +74,9 @@ fn segment_with_overlay<'a>(
     jieba: &Jieba,
     search_mode: bool,
 ) -> Vec<&'a str> {
-    // Baseline Jieba segmentation gives the byte length of the dictionary token at each start
-    // offset so a shorter domain keyword (e.g. "数据") never splits a longer valid compound
-    // (e.g. "数据库").
-    let mut baseline_lens: HashMap<usize, usize> = HashMap::new();
+    // Baseline spans also protect token interiors, so a shorter keyword such as "库" cannot split
+    // the longer dictionary token "数据库" merely because its offset is not a token start.
+    let mut baseline_lens: BTreeMap<usize, usize> = BTreeMap::new();
     let mut offset = 0usize;
     for token in jieba.cut(run, true) {
         baseline_lens.insert(offset, token.word.len());
@@ -93,7 +92,11 @@ fn segment_with_overlay<'a>(
             Some(ch) => ch,
             None => break,
         };
-        let jieba_len = baseline_lens.get(&i).copied().unwrap_or(0);
+        let jieba_len = baseline_lens
+            .range(..=i)
+            .next_back()
+            .and_then(|(start, len)| (i < *start + *len).then_some(*len))
+            .unwrap_or(0);
         let matched_len = domain_index.get(&ch).and_then(|bucket| {
             bucket
                 .iter()
@@ -178,6 +181,12 @@ mod tests {
     #[test]
     fn equal_length_domain_word_wins_over_baseline_token() {
         let seg = Segmenter::new(&["数据库".into(), "库".into()]);
+        assert_eq!(seg.query("数据库"), vec!["数据库"]);
+    }
+
+    #[test]
+    fn shorter_domain_word_cannot_split_baseline_token_interior() {
+        let seg = Segmenter::new(&["库".into()]);
         assert_eq!(seg.query("数据库"), vec!["数据库"]);
     }
 

@@ -1180,6 +1180,10 @@ fn bare_tool(name: &str, desc: &str) -> Tool {
     )
 }
 
+fn route_exposure(manifest: &rmcp_router::RouterManifest, path: &str) -> Option<Exposure> {
+    manifest.routes.iter().find(|route| route.path == path).and_then(|route| route.exposure)
+}
+
 fn read_only_annotations() -> ToolAnnotations {
     ToolAnnotations::new().read_only(true).destructive(false)
 }
@@ -1231,6 +1235,9 @@ fn try_nest_preserves_existing_group_defaults_when_merging_prefix() {
     assert_eq!(list_route.tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
     assert_eq!(list_route.exposure, Some(Exposure::ALL));
     assert!(manifest.groups.iter().any(|g| g.path == "github" && g.summary.is_some()));
+    let get_route = manifest.routes.iter().find(|r| r.tool.name.as_ref() == "github.get").unwrap();
+    assert_eq!(get_route.exposure, Some(Exposure::ALL));
+    assert_eq!(get_route.tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
 }
 
 #[test]
@@ -1266,6 +1273,85 @@ fn merge_preserves_child_precedence_and_declared_group_defaults() {
         merged.routes.iter().find(|route| route.path == "db.admin.op").expect("db.admin.op");
     assert_eq!(route.exposure, Some(Exposure::DIRECT));
     assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+}
+
+#[test]
+fn composition_preserves_existing_and_imported_route_policies() {
+    let imported: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .route("imported", (bare_tool("imported", "Imported"), ok_handler));
+    let merged = McpRouter::new()
+        .route("existing", (bare_tool("existing", "Existing"), ok_handler))
+        .merge(imported)
+        .manifest();
+    assert_eq!(route_exposure(&merged, "existing"), None);
+    assert_eq!(route_exposure(&merged, "imported"), Some(Exposure::DIRECT));
+
+    let receiver: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .route("receiver", (bare_tool("receiver", "Receiver"), ok_handler));
+    let incoming: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .route("incoming", (bare_tool("incoming", "Incoming"), ok_handler));
+    let merged = receiver.merge(incoming).manifest();
+    assert_eq!(route_exposure(&merged, "receiver"), Some(Exposure::DIRECT));
+    assert_eq!(route_exposure(&merged, "incoming"), Some(Exposure::HIDDEN));
+
+    let receiver: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .route("db.existing", (bare_tool("existing", "Existing"), ok_handler));
+    let incoming = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .exposure(Exposure::DIRECT)
+            .route("imported", (bare_tool("imported", "Imported"), ok_handler)),
+    );
+    let merged = receiver.merge(incoming).manifest();
+    assert_eq!(route_exposure(&merged, "db.existing"), Some(Exposure::HIDDEN));
+    assert_eq!(route_exposure(&merged, "db.imported"), Some(Exposure::DIRECT));
+
+    let first: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(read_only_annotations())
+        .route("list", (bare_tool("list", "List"), ok_handler));
+    let second: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .annotations(ToolAnnotations::new().read_only(false))
+        .route("get", (bare_tool("get", "Get"), ok_handler));
+    let nested = McpRouter::new().nest("svc", first).nest("svc", second).manifest();
+    let list = nested.routes.iter().find(|route| route.path == "svc.list").expect("svc.list");
+    let get = nested.routes.iter().find(|route| route.path == "svc.get").expect("svc.get");
+    assert_eq!(list.exposure, Some(Exposure::HIDDEN));
+    assert_eq!(list.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+    assert_eq!(get.exposure, Some(Exposure::DIRECT));
+    assert_eq!(get.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(false));
+}
+
+#[test]
+fn merge_combines_group_annotation_defaults_per_field() {
+    let destination: McpRouter<()> = McpRouter::new()
+        .nest("db", McpRouter::new().annotations(ToolAnnotations::new().idempotent(true)));
+    let incoming = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .annotations(read_only_annotations())
+            .route("imported", (bare_tool("imported", "Imported"), ok_handler)),
+    );
+    let manifest = destination
+        .merge(incoming)
+        .route("db.future", (bare_tool("future", "Future"), ok_handler))
+        .manifest();
+    let group = manifest.groups.iter().find(|group| group.path == "db").expect("db group");
+    let defaults = group.default_annotations.as_ref().expect("group annotations");
+    assert_eq!(defaults.idempotent_hint, Some(true));
+    assert_eq!(defaults.read_only_hint, Some(true));
+    let imported =
+        manifest.routes.iter().find(|route| route.path == "db.imported").expect("imported");
+    assert_eq!(imported.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+    let future = manifest.routes.iter().find(|route| route.path == "db.future").expect("future");
+    let annotations = future.tool.annotations.as_ref().expect("future annotations");
+    assert_eq!(annotations.idempotent_hint, Some(true));
+    assert_eq!(annotations.read_only_hint, Some(true));
 }
 
 #[test]
@@ -3757,6 +3843,7 @@ fn audit_verified_router_order_independence_and_macro_lifetime_tokens() {
     );
     let manifest_c = McpRouter::new().exposure(Exposure::DIRECT).merge(other).manifest();
     assert_eq!(manifest_c.groups[0].default_exposure, Some(Exposure::DIRECT));
+    assert_eq!(route_exposure(&manifest_c, "github.list"), Some(Exposure::DIRECT));
 
     // 2. Proc-macro lifetime detection must not confuse `'a` with `'ab`.
     trait RefState<'x> {
