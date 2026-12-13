@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/driftcell/rmcp-router/compare/v0.9.0...v0.10.0) - 2026-12-13
+
+### Added
+
+- *(codemode)* [**breaking**] add vector-only recall and backend validation
+- *(codemode)* [**breaking**] add hybrid retrieval and reranking
+
 ## [0.9.0](https://github.com/driftcell/rmcp-router/compare/v0.8.0...v0.9.0) - 2026-12-13
 
 ### Added
