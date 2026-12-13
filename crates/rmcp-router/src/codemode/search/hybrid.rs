@@ -1,4 +1,5 @@
-//! Two-stage hybrid tool retrieval: in-memory BM25F + dense vector RRF recall with optional
+//! Two-stage hybrid and pure-vector tool retrieval: in-memory BM25F + dense vector RRF recall
+//! (or pure cosine-similarity vector recall via [`RecallMode::VectorOnly`]) with optional
 //! second-stage reranking.
 //!
 //! This module provides thin, dependency-free traits ([`Embedder`] and [`Reranker`]) so
@@ -9,14 +10,16 @@
 //!
 //! 1. **Fast-path bypass**: exact tool lookups (`tools: [...]`), group globs (`github.*`), and
 //!    blank browse queries delegate directly to [`Bm25fSearcher`] with zero model calls.
-//! 2. **Stage 1 (Hybrid recall)**: filters candidates by `group`, scores them with BM25F and
-//!    pre-normalized dense vector cosine similarity, and merges both rankings with Reciprocal
-//!    Rank Fusion (RRF).
-//! 3. **Stage 2 (Optional reranking)**: sends the top `stage1_candidates` documents to
+//! 2. **Stage 1 (Recall)**: filters candidates by `group`, then runs either:
+//!    - [`RecallMode::Hybrid`] (default): scores candidates with BM25F and pre-normalized dense
+//!      vector cosine similarity and merges both rankings with Reciprocal Rank Fusion (RRF).
+//!    - [`RecallMode::VectorOnly`]: skips BM25F scoring and returns raw cosine similarity scores
+//!      directly.
+//! 3. **Stage 2 (Optional reranking)**: sends up to `stage1_candidates` documents to
 //!    [`Reranker::rerank`] and truncates to the requested `limit`.
-//! 4. **Resilient fallback**: when [`HybridSearchConfig::fallback_to_bm25_on_error`] is enabled
-//!    (the default), live [`Embedder`] or [`Reranker`] errors and timeouts degrade cleanly to
-//!    BM25F / Stage-1 ordering instead of failing `search_tools`.
+//! 4. **Resilient fallback**: when [`HybridSearchConfig::fallback_on_error`] is enabled
+//!    (the default), live [`Embedder`] failures degrade to BM25F lexical recall and live
+//!    [`Reranker`] failures degrade to Stage-1 ordering instead of failing `search_tools`.
 //!
 //! # Quick start
 //!
@@ -74,6 +77,7 @@
 //! let tool = Tool::new("list_invoices", "Fetch monthly invoices", std::sync::Arc::new(JsonObject::new()));
 //! let router = McpRouter::new().route("billing.list_invoices", (tool, || async { "ok".to_string() }));
 //!
+//! // Hybrid BM25F + dense vector RRF + reranker:
 //! let codemode = router
 //!     .try_into_server()?
 //!     .codemode()
@@ -85,7 +89,7 @@
 //!             .stage1_candidates(30)
 //!             .max_document_chars(2000)
 //!             .query_timeout(Some(Duration::from_secs(5)))
-//!             .fallback_to_bm25_on_error(true)
+//!             .fallback_on_error(true)
 //!             .build(),
 //!     )
 //!     .try_build_async()
@@ -95,6 +99,8 @@
 //! # }
 //! ```
 //!
+//! For pure embedding-only retrieval without BM25F lexical fusion, pass
+//! [`HybridSearchConfig::vector_only()`] (or `.vector_only()` on [`HybridSearchConfigBuilder`]).
 //! When using only a [`Reranker`] (BM25F Stage 1 → Reranker Stage 2) without an [`Embedder`],
 //! synchronous [`CodeModeBuilder::try_build`](crate::codemode::CodeModeBuilder::try_build) also
 //! works directly. See `examples/codemode_hybrid_search.rs` for a full end-to-end MCP session.
@@ -171,6 +177,28 @@ impl<T: Embedder + ?Sized> Embedder for Arc<T> {
     }
 }
 
+#[cfg(not(feature = "local"))]
+impl<T: Embedder + ?Sized> Embedder for Box<T> {
+    fn embed<'a>(
+        &'a self,
+        purpose: EmbedPurpose,
+        texts: &'a [&'a str],
+    ) -> crate::BoxFuture<'a, Result<Vec<Vec<f32>>, CodeModeError>> {
+        (**self).embed(purpose, texts)
+    }
+}
+
+#[cfg(feature = "local")]
+impl<T: Embedder + ?Sized> Embedder for Box<T> {
+    fn embed<'a>(
+        &'a self,
+        purpose: EmbedPurpose,
+        texts: &'a [&'a str],
+    ) -> crate::BoxFuture<'a, Result<Vec<Vec<f32>>, CodeModeError>> {
+        (**self).embed(purpose, texts)
+    }
+}
+
 /// A single reranked candidate returned by [`Reranker::rerank`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RerankResult {
@@ -228,31 +256,95 @@ impl<T: Reranker + ?Sized> Reranker for Arc<T> {
     }
 }
 
-/// Configuration for two-stage hybrid retrieval ([`HybridSearcher`]).
+#[cfg(not(feature = "local"))]
+impl<T: Reranker + ?Sized> Reranker for Box<T> {
+    fn rerank<'a>(
+        &'a self,
+        query: &'a str,
+        documents: &'a [&'a str],
+        top_n: usize,
+    ) -> crate::BoxFuture<'a, Result<Vec<RerankResult>, CodeModeError>> {
+        (**self).rerank(query, documents, top_n)
+    }
+}
+
+#[cfg(feature = "local")]
+impl<T: Reranker + ?Sized> Reranker for Box<T> {
+    fn rerank<'a>(
+        &'a self,
+        query: &'a str,
+        documents: &'a [&'a str],
+        top_n: usize,
+    ) -> crate::BoxFuture<'a, Result<Vec<RerankResult>, CodeModeError>> {
+        (**self).rerank(query, documents, top_n)
+    }
+}
+
+/// Stage-1 candidate recall strategy for [`HybridSearcher`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RecallMode {
+    /// Reciprocal Rank Fusion (RRF) combining BM25F lexical recall and dense vector recall.
+    Hybrid {
+        /// Reciprocal Rank Fusion smoothing constant `k` (default `60.0`, must be `>= 1.0`).
+        rrf_k: f64,
+        /// Relative weight of the BM25F lexical ranking in RRF fusion (default `1.0`).
+        bm25_weight: f64,
+        /// Relative weight of the dense vector ranking in RRF fusion (default `1.0`).
+        vector_weight: f64,
+    },
+    /// Pure dense vector recall (cosine similarity) without BM25F lexical fusion.
+    ///
+    /// Skips BM25F scoring on normal queries and returns raw cosine similarity scores directly
+    /// (unless a [`Reranker`] rescores them). Exact tool lookups (`tools: [...]`), group globs
+    /// (`github.*`), and blank browse queries still use the fast-path catalog index with zero
+    /// embedding calls.
+    VectorOnly,
+}
+
+impl RecallMode {
+    /// Default hybrid RRF recall (`rrf_k = 60.0`, `bm25_weight = 1.0`, `vector_weight = 1.0`).
+    #[must_use]
+    pub const fn hybrid() -> Self {
+        Self::Hybrid { rrf_k: 60.0, bm25_weight: 1.0, vector_weight: 1.0 }
+    }
+}
+
+impl Default for RecallMode {
+    fn default() -> Self {
+        Self::hybrid()
+    }
+}
+
+/// Configuration for two-stage hybrid or pure-vector retrieval ([`HybridSearcher`]).
 ///
-/// Defaults use Reciprocal Rank Fusion (`rrf_k = 60.0`, equal BM25F and vector weights `1.0`),
-/// a cosine similarity floor of `0.0`, `30` Stage-1 candidates for reranking, batch size `64`
-/// during startup indexing, a `5s` per-stage query timeout, and automatic fallback to BM25F /
-/// Stage-1 results when live model calls fail.
+/// Defaults use [`RecallMode::Hybrid`] (`rrf_k = 60.0`, equal BM25F and vector weights `1.0`),
+/// a cosine similarity floor of `0.0`, `30` Stage-1 candidates, batch size `64` during startup
+/// indexing, a `5s` per-stage query timeout, `2000`-character document truncation, and automatic
+/// fallback when live model calls fail.
+///
+/// For pure dense vector retrieval without BM25F fusion, use [`HybridSearchConfig::vector_only()`]
+/// or [`HybridSearchConfigBuilder::vector_only`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct HybridSearchConfig {
-    /// Reciprocal Rank Fusion smoothing constant `k` (default `60.0`).
-    pub rrf_k: f64,
-    /// Relative weight of the BM25F lexical ranking in RRF fusion (default `1.0`).
-    pub bm25_weight: f64,
-    /// Relative weight of the dense vector ranking in RRF fusion (default `1.0`).
-    pub vector_weight: f64,
+    /// Stage-1 recall strategy: BM25F + vector RRF fusion ([`RecallMode::Hybrid`], default) or
+    /// pure dense vector cosine similarity ([`RecallMode::VectorOnly`]).
+    pub recall_mode: RecallMode,
     /// Minimum cosine similarity in `[-1.0, 1.0]` required for a vector candidate to contribute
     /// to Stage-1 recall (default `0.0`).
     pub min_vector_similarity: f32,
-    /// Maximum number of Stage-1 fused candidates passed to a configured [`Reranker`] (default `30`).
+    /// Maximum number of Stage-1 vector candidates retained and maximum Stage-1 candidates passed
+    /// to a configured [`Reranker`] (default `30`).
     pub stage1_candidates: usize,
     /// Maximum number of tool documents sent per [`Embedder::embed`] batch at startup (default `64`).
     pub embed_batch_size: usize,
-    /// Whether live [`Embedder`] or [`Reranker`] failures/timeouts degrade gracefully to BM25F /
-    /// Stage-1 ordering instead of failing `search_tools` (default `true`).
-    pub fallback_to_bm25_on_error: bool,
+    /// Whether live [`Embedder`] or [`Reranker`] failures/timeouts degrade gracefully instead of
+    /// failing `search_tools` (default `true`).
+    ///
+    /// When enabled, live [`Embedder`] errors fall back to BM25F lexical recall, and live
+    /// [`Reranker`] errors fall back to Stage-1 ordering (RRF or cosine similarity).
+    pub fallback_on_error: bool,
     /// Optional per-call timeout applied to live [`Embedder`] and [`Reranker`] calls during
     /// `search_tools` (default `Some(5s)`). `None` disables the timeout.
     pub query_timeout: Option<Duration>,
@@ -264,13 +356,11 @@ pub struct HybridSearchConfig {
 impl Default for HybridSearchConfig {
     fn default() -> Self {
         Self {
-            rrf_k: 60.0,
-            bm25_weight: 1.0,
-            vector_weight: 1.0,
+            recall_mode: RecallMode::default(),
             min_vector_similarity: 0.0,
             stage1_candidates: 30,
             embed_batch_size: 64,
-            fallback_to_bm25_on_error: true,
+            fallback_on_error: true,
             query_timeout: Some(Duration::from_secs(5)),
             max_document_chars: 2000,
         }
@@ -283,6 +373,69 @@ impl HybridSearchConfig {
     pub fn builder() -> HybridSearchConfigBuilder {
         HybridSearchConfigBuilder::default()
     }
+
+    /// Creates a preset configuration for pure dense vector retrieval ([`RecallMode::VectorOnly`]).
+    ///
+    /// Skips BM25F scoring on normal queries and returns raw cosine similarity scores directly
+    /// (unless a [`Reranker`] is also configured). Requires an [`Embedder`].
+    #[must_use]
+    pub fn vector_only() -> Self {
+        Self { recall_mode: RecallMode::VectorOnly, ..Self::default() }
+    }
+
+    pub(crate) fn validate(&self, has_embedder: bool) -> Result<(), CodeModeError> {
+        match self.recall_mode {
+            RecallMode::VectorOnly => {
+                if !has_embedder {
+                    return Err(CodeModeError::Search(
+                        "RecallMode::VectorOnly requires an Embedder".to_string(),
+                    ));
+                }
+            }
+            RecallMode::Hybrid { rrf_k, bm25_weight, vector_weight } => {
+                if !rrf_k.is_finite() || rrf_k < 1.0 {
+                    return Err(CodeModeError::Search(
+                        "RecallMode::Hybrid requires a finite rrf_k >= 1.0".to_string(),
+                    ));
+                }
+                if !bm25_weight.is_finite()
+                    || bm25_weight < 0.0
+                    || !vector_weight.is_finite()
+                    || vector_weight < 0.0
+                {
+                    return Err(CodeModeError::Search(
+                        "RecallMode::Hybrid weights must be finite and non-negative".to_string(),
+                    ));
+                }
+                if bm25_weight == 0.0 && vector_weight == 0.0 {
+                    return Err(CodeModeError::Search(
+                        "RecallMode::Hybrid requires at least one positive weight (bm25_weight or vector_weight)"
+                            .to_string(),
+                    ));
+                }
+                if bm25_weight == 0.0 && !has_embedder {
+                    return Err(CodeModeError::Search(
+                        "RecallMode::Hybrid with bm25_weight == 0.0 requires an Embedder"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn vector_enabled(&self) -> bool {
+        match self.recall_mode {
+            RecallMode::VectorOnly => true,
+            RecallMode::Hybrid { vector_weight, .. } => {
+                vector_weight.is_finite() && vector_weight > 0.0
+            }
+        }
+    }
+
+    fn is_pure_vector(&self) -> bool {
+        matches!(self.recall_mode, RecallMode::VectorOnly)
+    }
 }
 
 /// Builder for [`HybridSearchConfig`].
@@ -292,24 +445,60 @@ pub struct HybridSearchConfigBuilder {
 }
 
 impl HybridSearchConfigBuilder {
+    /// Sets the Stage-1 [`RecallMode`].
+    #[must_use]
+    pub fn recall_mode(mut self, mode: RecallMode) -> Self {
+        self.inner.recall_mode = mode;
+        self
+    }
+
+    /// Configures pure dense vector recall ([`RecallMode::VectorOnly`]), skipping BM25F fusion
+    /// and returning raw cosine similarity scores directly.
+    #[must_use]
+    pub fn vector_only(mut self) -> Self {
+        self.inner.recall_mode = RecallMode::VectorOnly;
+        self
+    }
+
     /// Sets the Reciprocal Rank Fusion constant `k` (clamped to `>= 1.0`).
+    ///
+    /// Switches [`RecallMode::VectorOnly`] back to [`RecallMode::Hybrid`] if previously set.
     #[must_use]
     pub fn rrf_k(mut self, k: f64) -> Self {
-        self.inner.rrf_k = if k.is_finite() { k.max(1.0) } else { 60.0 };
+        let clamped = if k.is_finite() { k.max(1.0) } else { 60.0 };
+        let (bm25_weight, vector_weight) = match self.inner.recall_mode {
+            RecallMode::Hybrid { bm25_weight, vector_weight, .. } => (bm25_weight, vector_weight),
+            RecallMode::VectorOnly => (1.0, 1.0),
+        };
+        self.inner.recall_mode = RecallMode::Hybrid { rrf_k: clamped, bm25_weight, vector_weight };
         self
     }
 
     /// Sets the BM25F lexical weight in RRF fusion (clamped to `>= 0.0`).
+    ///
+    /// Switches [`RecallMode::VectorOnly`] back to [`RecallMode::Hybrid`] if previously set.
     #[must_use]
     pub fn bm25_weight(mut self, weight: f64) -> Self {
-        self.inner.bm25_weight = if weight.is_finite() { weight.max(0.0) } else { 1.0 };
+        let clamped = if weight.is_finite() { weight.max(0.0) } else { 1.0 };
+        let (rrf_k, vector_weight) = match self.inner.recall_mode {
+            RecallMode::Hybrid { rrf_k, vector_weight, .. } => (rrf_k, vector_weight),
+            RecallMode::VectorOnly => (60.0, 1.0),
+        };
+        self.inner.recall_mode = RecallMode::Hybrid { rrf_k, bm25_weight: clamped, vector_weight };
         self
     }
 
     /// Sets the dense vector weight in RRF fusion (clamped to `>= 0.0`).
+    ///
+    /// Switches [`RecallMode::VectorOnly`] back to [`RecallMode::Hybrid`] if previously set.
     #[must_use]
     pub fn vector_weight(mut self, weight: f64) -> Self {
-        self.inner.vector_weight = if weight.is_finite() { weight.max(0.0) } else { 1.0 };
+        let clamped = if weight.is_finite() { weight.max(0.0) } else { 1.0 };
+        let (rrf_k, bm25_weight) = match self.inner.recall_mode {
+            RecallMode::Hybrid { rrf_k, bm25_weight, .. } => (rrf_k, bm25_weight),
+            RecallMode::VectorOnly => (60.0, 1.0),
+        };
+        self.inner.recall_mode = RecallMode::Hybrid { rrf_k, bm25_weight, vector_weight: clamped };
         self
     }
 
@@ -321,7 +510,8 @@ impl HybridSearchConfigBuilder {
         self
     }
 
-    /// Sets how many Stage-1 candidates are sent to [`Reranker::rerank`] (clamped to `>= 1`).
+    /// Sets how many Stage-1 candidates are retained for dense recall and sent to
+    /// [`Reranker::rerank`] (clamped to `>= 1`).
     #[must_use]
     pub fn stage1_candidates(mut self, count: usize) -> Self {
         self.inner.stage1_candidates = count.max(1);
@@ -335,10 +525,11 @@ impl HybridSearchConfigBuilder {
         self
     }
 
-    /// Controls whether runtime model errors/timeouts fall back to BM25F / Stage-1 ordering.
+    /// Controls whether runtime [`Embedder`] and [`Reranker`] errors/timeouts degrade gracefully
+    /// to BM25F / Stage-1 ordering instead of failing `search_tools`.
     #[must_use]
-    pub fn fallback_to_bm25_on_error(mut self, enable: bool) -> Self {
-        self.inner.fallback_to_bm25_on_error = enable;
+    pub fn fallback_on_error(mut self, enable: bool) -> Self {
+        self.inner.fallback_on_error = enable;
         self
     }
 
@@ -465,8 +656,8 @@ fn validate_and_normalize_vector(
     Ok((vec, dim))
 }
 
-/// Two-stage hybrid searcher combining [`Bm25fSearcher`] with optional dense vector recall
-/// ([`Embedder`]) and optional second-stage reranking ([`Reranker`]).
+/// Two-stage hybrid or pure-vector searcher combining [`Bm25fSearcher`] with optional dense vector
+/// recall ([`Embedder`]) and optional second-stage reranking ([`Reranker`]).
 pub struct HybridSearcher {
     bm25: Bm25fSearcher,
     documents: Vec<String>,
@@ -479,7 +670,10 @@ pub struct HybridSearcher {
 impl HybridSearcher {
     /// Builds a synchronous two-stage searcher using [`Bm25fSearcher`] for Stage 1 and
     /// `reranker` for Stage 2 (no startup embedding required).
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`CodeModeError::Search`] if `hybrid_config` requires an [`Embedder`] or has
+    /// invalid recall weights.
     pub fn build_with_reranker(
         entries: Vec<IndexedTool>,
         search_config: SearchConfig,
@@ -487,26 +681,29 @@ impl HybridSearcher {
         group_summaries: &BTreeMap<String, String>,
         reranker: Arc<dyn Reranker>,
         hybrid_config: HybridSearchConfig,
-    ) -> Self {
+    ) -> Result<Self, CodeModeError> {
+        hybrid_config.validate(false)?;
         let documents =
             build_documents(&entries, group_summaries, hybrid_config.max_document_chars);
         let bm25 = Bm25fSearcher::build(entries, search_config, root_namespace);
-        Self {
+        Ok(Self {
             bm25,
             documents,
             embedder: None,
             vector_index: None,
             reranker: Some(reranker),
             config: hybrid_config,
-        }
+        })
     }
 
-    /// Builds a hybrid searcher asynchronously, batch-embedding all searchable tools when
-    /// `embedder` is provided.
+    /// Builds a hybrid or pure-vector searcher asynchronously, batch-embedding all searchable
+    /// tools when `embedder` is provided and vector recall is enabled.
     ///
     /// # Errors
-    /// Returns [`CodeModeError::Search`] if startup embedding fails or returns mismatched counts,
-    /// empty vectors, inconsistent dimensions, or non-finite values.
+    /// Returns [`CodeModeError::Search`] if `hybrid_config` is invalid (for example,
+    /// [`RecallMode::VectorOnly`] without an [`Embedder`], or non-positive hybrid weights), or if
+    /// startup embedding fails or returns mismatched counts, empty vectors, inconsistent
+    /// dimensions, or non-finite values.
     pub async fn build_async(
         entries: Vec<IndexedTool>,
         search_config: SearchConfig,
@@ -516,11 +713,15 @@ impl HybridSearcher {
         reranker: Option<Arc<dyn Reranker>>,
         hybrid_config: HybridSearchConfig,
     ) -> Result<Self, CodeModeError> {
+        hybrid_config.validate(embedder.is_some())?;
+
         let documents =
             build_documents(&entries, group_summaries, hybrid_config.max_document_chars);
         let bm25 = Bm25fSearcher::build(entries, search_config, root_namespace);
 
-        let vector_index = if let Some(ref emb) = embedder {
+        let vector_index = if hybrid_config.vector_enabled()
+            && let Some(ref emb) = embedder
+        {
             if documents.is_empty() {
                 None
             } else {
@@ -555,7 +756,7 @@ impl HybridSearcher {
     }
 
     async fn embed_query(&self, query: &str) -> Result<Option<Vec<f32>>, CodeModeError> {
-        if !self.config.vector_weight.is_finite() || self.config.vector_weight <= 0.0 {
+        if !self.config.vector_enabled() {
             return Ok(None);
         }
         let (Some(embedder), Some(index)) = (&self.embedder, &self.vector_index) else {
@@ -576,7 +777,7 @@ impl HybridSearcher {
         let batch = match batch_res {
             Ok(b) => b,
             Err(err) => {
-                if self.config.fallback_to_bm25_on_error {
+                if self.config.fallback_on_error {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         target: "rmcp_router::codemode::search",
@@ -593,7 +794,7 @@ impl HybridSearcher {
                 "embedder returned {} vectors for single query",
                 batch.len()
             ));
-            if self.config.fallback_to_bm25_on_error {
+            if self.config.fallback_on_error {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     target: "rmcp_router::codemode::search",
@@ -607,7 +808,7 @@ impl HybridSearcher {
         match validate_and_normalize_vector(batch.into_iter().next().unwrap(), Some(index.dim)) {
             Ok((vec, _)) => Ok(Some(vec)),
             Err(err) => {
-                if self.config.fallback_to_bm25_on_error {
+                if self.config.fallback_on_error {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         target: "rmcp_router::codemode::search",
@@ -653,7 +854,7 @@ impl HybridSearcher {
         let raw = match raw_res {
             Ok(results) => results,
             Err(err) => {
-                if self.config.fallback_to_bm25_on_error {
+                if self.config.fallback_on_error {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         target: "rmcp_router::codemode::search",
@@ -687,7 +888,7 @@ impl HybridSearcher {
             let err = CodeModeError::Search(
                 "reranker returned only out-of-bounds indices or non-finite scores".to_string(),
             );
-            if self.config.fallback_to_bm25_on_error {
+            if self.config.fallback_on_error {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(
                     target: "rmcp_router::codemode::search",
@@ -713,15 +914,18 @@ impl HybridSearcher {
         trimmed_query: &str,
         query_vec: Option<&[f32]>,
     ) -> Vec<(usize, f64)> {
-        let bm25_ranked = self.bm25.score_candidates(candidate_indices, trimmed_query);
+        let pure_vector = self.config.is_pure_vector();
 
         let Some((qvec, index)) = query_vec.zip(self.vector_index.as_ref()) else {
-            return bm25_ranked;
+            return self.bm25.score_candidates(candidate_indices, trimmed_query);
         };
 
         let qvec_nonzero = qvec.iter().any(|&v| v != 0.0);
         if !qvec_nonzero {
-            return bm25_ranked;
+            if pure_vector && !self.config.fallback_on_error {
+                return Vec::new();
+            }
+            return self.bm25.score_candidates(candidate_indices, trimmed_query);
         }
 
         let min_sim = self.config.min_vector_similarity;
@@ -738,19 +942,26 @@ impl HybridSearcher {
         });
         vec_ranked.truncate(self.config.stage1_candidates);
 
-        let rrf_k = if self.config.rrf_k.is_finite() { self.config.rrf_k.max(1.0) } else { 60.0 };
-        let bm25_w = if self.config.bm25_weight.is_finite() {
-            self.config.bm25_weight.max(0.0)
-        } else {
-            1.0
-        };
-        let vec_w = if self.config.vector_weight.is_finite() {
-            self.config.vector_weight.max(0.0)
-        } else {
-            1.0
+        // Pure dense vector mode: skip BM25F scoring completely and return raw cosine similarity.
+        if pure_vector {
+            return vec_ranked
+                .into_iter()
+                .map(|(doc_idx, sim)| (doc_idx, f64::from(sim)))
+                .collect();
+        }
+
+        let bm25_ranked = self.bm25.score_candidates(candidate_indices, trimmed_query);
+
+        let (rrf_k, bm25_w, vec_w) = match self.config.recall_mode {
+            RecallMode::Hybrid { rrf_k, bm25_weight, vector_weight } => (
+                if rrf_k.is_finite() { rrf_k.max(1.0) } else { 60.0 },
+                if bm25_weight.is_finite() { bm25_weight.max(0.0) } else { 1.0 },
+                if vector_weight.is_finite() { vector_weight.max(0.0) } else { 1.0 },
+            ),
+            RecallMode::VectorOnly => unreachable!("handled by pure_vector early return"),
         };
 
-        if bm25_w == 0.0 && vec_w == 0.0 {
+        if vec_w == 0.0 {
             return bm25_ranked;
         }
 
@@ -760,10 +971,8 @@ impl HybridSearcher {
                 *fused.entry(doc_idx).or_insert(0.0) += bm25_w / (rrf_k + (rank + 1) as f64);
             }
         }
-        if vec_w > 0.0 {
-            for (rank, &(doc_idx, _)) in vec_ranked.iter().enumerate() {
-                *fused.entry(doc_idx).or_insert(0.0) += vec_w / (rrf_k + (rank + 1) as f64);
-            }
+        for (rank, &(doc_idx, _)) in vec_ranked.iter().enumerate() {
+            *fused.entry(doc_idx).or_insert(0.0) += vec_w / (rrf_k + (rank + 1) as f64);
         }
 
         let mut out: Vec<(usize, f64)> = fused.into_iter().collect();

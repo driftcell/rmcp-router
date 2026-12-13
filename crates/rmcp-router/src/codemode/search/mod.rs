@@ -115,7 +115,7 @@ use serde::{Deserialize, Serialize};
 pub use bm25f::Bm25fSearcher;
 pub use hybrid::{
     EmbedPurpose, Embedder, HybridSearchConfig, HybridSearchConfigBuilder, HybridSearcher,
-    RerankResult, Reranker, format_tool_document,
+    RecallMode, RerankResult, Reranker, format_tool_document,
 };
 pub use tokenizer::Tokenizer;
 
@@ -228,6 +228,12 @@ impl<T: ToolSearcher + ?Sized> ToolSearcher for std::sync::Arc<T> {
     }
 }
 
+impl<T: ToolSearcher + ?Sized> ToolSearcher for Box<T> {
+    fn search(&self, query: &SearchQuery) -> SearchOutcome {
+        (**self).search(query)
+    }
+}
+
 /// Pluggable asynchronous backend for `search_tools`.
 ///
 /// Used natively by [`HybridSearcher`] and available for custom backends that perform async I/O
@@ -264,6 +270,26 @@ impl<T: AsyncToolSearcher + ?Sized> AsyncToolSearcher for std::sync::Arc<T> {
 
 #[cfg(feature = "local")]
 impl<T: AsyncToolSearcher + ?Sized> AsyncToolSearcher for std::sync::Arc<T> {
+    fn search<'a>(
+        &'a self,
+        query: &'a SearchQuery,
+    ) -> crate::BoxFuture<'a, Result<SearchOutcome, CodeModeError>> {
+        (**self).search(query)
+    }
+}
+
+#[cfg(not(feature = "local"))]
+impl<T: AsyncToolSearcher + ?Sized> AsyncToolSearcher for Box<T> {
+    fn search<'a>(
+        &'a self,
+        query: &'a SearchQuery,
+    ) -> crate::BoxFuture<'a, Result<SearchOutcome, CodeModeError>> {
+        (**self).search(query)
+    }
+}
+
+#[cfg(feature = "local")]
+impl<T: AsyncToolSearcher + ?Sized> AsyncToolSearcher for Box<T> {
     fn search<'a>(
         &'a self,
         query: &'a SearchQuery,

@@ -985,6 +985,10 @@ impl<S> CodeModeBuilder<S> {
             ));
         }
 
+        if self.reranker.is_some() {
+            self.hybrid_search.validate(false)?;
+        }
+
         let config = self.validate_config()?;
         #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let catalog = if let Some(reranker) = self.reranker.take() {
@@ -993,7 +997,7 @@ impl<S> CodeModeBuilder<S> {
                 &config,
                 reranker,
                 self.hybrid_search.clone(),
-            ))
+            )?)
         } else {
             Arc::new(Catalog::from_manifest_with_async_searcher(
                 self.inner.manifest(),
@@ -1050,6 +1054,10 @@ impl<S> CodeModeBuilder<S> {
             return Err(CodeModeError::Search(
                 "cannot combine a custom searcher with an embedder or reranker".to_string(),
             ));
+        }
+
+        if self.embedder.is_some() || self.reranker.is_some() {
+            self.hybrid_search.validate(self.embedder.is_some())?;
         }
 
         let config = self.validate_config()?;

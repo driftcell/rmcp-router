@@ -4509,7 +4509,7 @@ mod hybrid_retrieval_tests {
             }
         }
 
-        // Default fallback_to_bm25_on_error = true: degrades cleanly on embedder error + reranker timeout.
+        // Default fallback_on_error = true: degrades cleanly on embedder error + reranker timeout.
         let cm_fallback = build_three_domain_router()
             .into_server()
             .codemode()
@@ -4518,7 +4518,7 @@ mod hybrid_retrieval_tests {
             .hybrid_search(
                 HybridSearchConfig::builder()
                     .query_timeout(Some(Duration::from_millis(30)))
-                    .fallback_to_bm25_on_error(true)
+                    .fallback_on_error(true)
                     .build(),
             )
             .try_build_async()
@@ -4533,12 +4533,12 @@ mod hybrid_retrieval_tests {
             .expect("fallback should return BM25F results");
         assert_eq!(out.hits[0].mcp_name, "github.list_prs");
 
-        // Strict mode: fallback_to_bm25_on_error = false propagates the error.
+        // Strict mode: fallback_on_error = false propagates the error.
         let cm_strict = build_three_domain_router()
             .into_server()
             .codemode()
             .embedder(FailOnQueryEmbedder)
-            .hybrid_search(HybridSearchConfig::builder().fallback_to_bm25_on_error(false).build())
+            .hybrid_search(HybridSearchConfig::builder().fallback_on_error(false).build())
             .try_build_async()
             .await
             .expect("build strict");
@@ -4743,7 +4743,7 @@ mod hybrid_retrieval_tests {
             .into_server()
             .codemode()
             .reranker(MalformedReranker)
-            .hybrid_search(HybridSearchConfig::builder().fallback_to_bm25_on_error(false).build())
+            .hybrid_search(HybridSearchConfig::builder().fallback_on_error(false).build())
             .try_build()
             .expect("sync build strict");
         let err = cm_strict
@@ -5008,5 +5008,224 @@ mod hybrid_retrieval_tests {
             .expect("hybrid build");
         let hybrid_annotations = hybrid.catalog().search_meta_tool.annotations.as_ref().unwrap();
         assert_eq!(hybrid_annotations.open_world_hint, Some(true));
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_vector_only_skips_bm25_and_returns_raw_cosine_similarity() {
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let cm = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(embedder)
+            .hybrid_search(
+                HybridSearchConfig::builder().vector_only().min_vector_similarity(0.5).build(),
+            )
+            .try_build_async()
+            .await
+            .expect("vector-only build");
+
+        // Query has no BM25 overlap with billing.charge_card, but exact unit cosine similarity 1.0.
+        let outcome = cm
+            .catalog()
+            .searcher
+            .search(&SearchQuery {
+                query: Some("帮我扣款".into()),
+                limit: Some(5),
+                ..SearchQuery::default()
+            })
+            .await
+            .expect("vector-only search");
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].mcp_name, "billing.charge_card");
+        // Raw cosine similarity (~1.0), not compressed RRF (~0.016).
+        assert!(
+            (outcome.hits[0].score - 1.0).abs() < 1e-5,
+            "expected raw cosine similarity ~1.0, got {}",
+            outcome.hits[0].score
+        );
+
+        // A query matching a BM25 keyword ("backup") whose query vector is orthogonal ([1, 0, 0]
+        // vs docs [0, 1, 0]) must NOT be injected by BM25F in VectorOnly mode.
+        struct OrthogonalQueryEmbedder;
+        impl Embedder for OrthogonalQueryEmbedder {
+            fn embed<'a>(
+                &'a self,
+                purpose: EmbedPurpose,
+                texts: &'a [&'a str],
+            ) -> rmcp_router::BoxFuture<'a, Result<Vec<Vec<f32>>, CodeModeError>> {
+                let v = match purpose {
+                    EmbedPurpose::Document => vec![0.0, 1.0, 0.0],
+                    EmbedPurpose::Query => vec![1.0, 0.0, 0.0],
+                };
+                Box::pin(std::future::ready(Ok(vec![v; texts.len()])))
+            }
+        }
+        let cm_orth = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(OrthogonalQueryEmbedder)
+            .hybrid_search(
+                HybridSearchConfig::builder().vector_only().min_vector_similarity(0.5).build(),
+            )
+            .try_build_async()
+            .await
+            .expect("orthogonal vector-only build");
+        let orth_out = cm_orth
+            .catalog()
+            .searcher
+            .search(&SearchQuery {
+                query: Some("backup".into()),
+                limit: Some(5),
+                ..SearchQuery::default()
+            })
+            .await
+            .expect("orthogonal vector search");
+        assert!(orth_out.hits.is_empty(), "BM25F must not inject hits in VectorOnly mode");
+        assert_eq!(orth_out.total_matched, 0);
+    }
+
+    #[tokio::test]
+    async fn hybrid_zero_bm25_weight_preserves_rrf_scoring() {
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let cm = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(embedder)
+            .hybrid_search(
+                HybridSearchConfig::builder()
+                    .bm25_weight(0.0)
+                    .vector_weight(2.0)
+                    .rrf_k(60.0)
+                    .min_vector_similarity(0.25)
+                    .build(),
+            )
+            .try_build_async()
+            .await
+            .expect("zero-lexical-weight hybrid build");
+
+        let outcome = cm
+            .catalog()
+            .searcher
+            .search(&SearchQuery {
+                query: Some("backup 扣款".into()),
+                limit: Some(10),
+                ..SearchQuery::default()
+            })
+            .await
+            .expect("hybrid search");
+        assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].mcp_name, "billing.charge_card");
+        assert_eq!(outcome.total_matched, 1);
+        assert!((outcome.hits[0].score - 2.0 / 61.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_validates_invalid_recall_modes_at_build_time() {
+        // VectorOnly without an Embedder must fail fast on try_build (reranker-only).
+        let err = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .reranker(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            })
+            .hybrid_search(HybridSearchConfig::vector_only())
+            .try_build()
+            .err()
+            .expect("vector_only without embedder must fail");
+        assert!(matches!(err, CodeModeError::Search(msg) if msg.contains("VectorOnly")));
+
+        // VectorOnly without an Embedder must also fail fast on try_build_async.
+        let err_async = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .reranker(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            })
+            .hybrid_search(HybridSearchConfig::vector_only())
+            .try_build_async()
+            .await
+            .err()
+            .expect("vector_only without embedder must fail async");
+        assert!(matches!(err_async, CodeModeError::Search(msg) if msg.contains("VectorOnly")));
+
+        use rmcp_router::codemode::{HybridSearcher, SearchConfig};
+        use std::collections::BTreeMap;
+
+        let direct_err = HybridSearcher::build_with_reranker(
+            Vec::new(),
+            SearchConfig::default(),
+            "tools",
+            &BTreeMap::new(),
+            Arc::new(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            HybridSearchConfig::vector_only(),
+        )
+        .err()
+        .expect("public synchronous constructor must validate vector-only mode");
+        assert!(matches!(direct_err, CodeModeError::Search(msg) if msg.contains("VectorOnly")));
+
+        let default_hybrid = HybridSearcher::build_with_reranker(
+            Vec::new(),
+            SearchConfig::default(),
+            "tools",
+            &BTreeMap::new(),
+            Arc::new(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            HybridSearchConfig::default(),
+        );
+        assert!(default_hybrid.is_ok());
+
+        // Both hybrid weights zero must fail fast.
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let err_zero = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(embedder)
+            .hybrid_search(
+                HybridSearchConfig::builder().bm25_weight(0.0).vector_weight(0.0).build(),
+            )
+            .try_build_async()
+            .await
+            .err()
+            .expect("zero-both weights must fail");
+        assert!(matches!(err_zero, CodeModeError::Search(msg) if msg.contains("positive weight")));
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_accepts_boxed_dyn_embedder_and_reranker() {
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let boxed_embedder: Box<dyn Embedder> = Box::new(embedder);
+        let boxed_reranker: Box<dyn Reranker> = Box::new(PromotingReranker {
+            target_substring: "db.backup".into(),
+            calls: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let cm = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(boxed_embedder)
+            .reranker(boxed_reranker)
+            .hybrid_search(HybridSearchConfig::vector_only())
+            .try_build_async()
+            .await
+            .expect("boxed dyn traits build");
+
+        let out = cm
+            .catalog()
+            .searcher
+            .search(&SearchQuery {
+                query: Some("帮我扣款".into()),
+                limit: Some(3),
+                ..SearchQuery::default()
+            })
+            .await
+            .expect("boxed search");
+        assert!(!out.hits.is_empty());
     }
 }
