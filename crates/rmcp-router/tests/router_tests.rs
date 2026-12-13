@@ -4050,6 +4050,13 @@ fn codemode_builders_reexports_and_fail_fast_build() {
     assert!(panicked.is_err(), "CodeModeBuilder::build() must panic on validation errors");
 }
 
+#[cfg(all(feature = "codemode-core", not(feature = "local")))]
+#[test]
+fn codemode_builder_remains_send_without_layers() {
+    fn assert_send<T: Send>() {}
+    assert_send::<rmcp_router::codemode::CodeModeBuilder<()>>();
+}
+
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn codemode_builder_layer_intercepts_meta_tools_without_reentering_inner_calls() {

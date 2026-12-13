@@ -724,6 +724,9 @@ fn extract_text_from_blocks(blocks: &[ContentBlock]) -> String {
     blocks.iter().filter_map(extract_single_text).collect::<Vec<_>>().join("\n")
 }
 
+#[cfg(not(feature = "local"))]
+type CodeModeLayer<S> = Box<dyn FnOnce(ToolRoute<S>) -> ToolRoute<S> + Send + Sync>;
+#[cfg(feature = "local")]
 type CodeModeLayer<S> = Box<dyn FnOnce(ToolRoute<S>) -> ToolRoute<S>>;
 
 /// Fluent builder for [`CodeMode`].
@@ -864,6 +867,19 @@ impl<S> CodeModeBuilder<S> {
     /// Pairs with [`crate::middleware::from_fn`] and [`crate::middleware::from_fn_with_state`].
     /// Tools invoked from inside `execute_code` still run [`crate::McpRouter::layer`]
     /// middleware without re-entering this outer layer.
+    #[cfg(not(feature = "local"))]
+    #[must_use]
+    pub fn layer<F>(mut self, wrapper: F) -> Self
+    where
+        S: MaybeSend + Sync + 'static,
+        F: FnMut(ToolRoute<S>) -> ToolRoute<S> + Send + Sync + 'static,
+    {
+        self.layers.push(Box::new(wrapper));
+        self
+    }
+
+    /// Wraps every MCP `tools/call` with a thread-local Axum-style middleware layer.
+    #[cfg(feature = "local")]
     #[must_use]
     pub fn layer<F>(mut self, wrapper: F) -> Self
     where
