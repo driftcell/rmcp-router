@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
@@ -74,6 +74,15 @@ fn segment_with_overlay<'a>(
     jieba: &Jieba,
     search_mode: bool,
 ) -> Vec<&'a str> {
+    // Baseline spans also protect token interiors, so a shorter keyword such as "库" cannot split
+    // the longer dictionary token "数据库" merely because its offset is not a token start.
+    let mut baseline_lens: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut offset = 0usize;
+    for token in jieba.cut(run, true) {
+        baseline_lens.insert(offset, token.word.len());
+        offset += token.word.len();
+    }
+
     let mut out = Vec::new();
     let mut seg_start = 0usize;
     let mut i = 0usize;
@@ -83,8 +92,16 @@ fn segment_with_overlay<'a>(
             Some(ch) => ch,
             None => break,
         };
+        let jieba_len = baseline_lens
+            .range(..=i)
+            .next_back()
+            .and_then(|(start, len)| (i < *start + *len).then_some(*len))
+            .unwrap_or(0);
         let matched_len = domain_index.get(&ch).and_then(|bucket| {
-            bucket.iter().find(|word| run[i..].starts_with(word.as_str())).map(String::len)
+            bucket
+                .iter()
+                .find(|word| word.len() >= jieba_len && run[i..].starts_with(word.as_str()))
+                .map(String::len)
         });
 
         if let Some(len) = matched_len {
@@ -159,6 +176,18 @@ mod tests {
         let idx = seg.index("查询高校编号信息");
         assert!(idx.contains(&"高校编号"), "expected domain word in index tokens: {idx:?}");
         assert!(idx.contains(&"高校"), "expected sub-word in index tokens: {idx:?}");
+    }
+
+    #[test]
+    fn equal_length_domain_word_wins_over_baseline_token() {
+        let seg = Segmenter::new(&["数据库".into(), "库".into()]);
+        assert_eq!(seg.query("数据库"), vec!["数据库"]);
+    }
+
+    #[test]
+    fn shorter_domain_word_cannot_split_baseline_token_interior() {
+        let seg = Segmenter::new(&["库".into()]);
+        assert_eq!(seg.query("数据库"), vec!["数据库"]);
     }
 
     #[test]

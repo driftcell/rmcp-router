@@ -35,8 +35,7 @@
 //! A custom executor is responsible for the complete security contract: expose only `bindings`,
 //! enforce annotation policies and tool-call limits, honor timeout/cancellation, bound runtime
 //! resources and output, and populate logs, duration, and call counts honestly. The supplied
-//! [`ToolInvoker`] is a host capability, not a sandbox. Read the [security guide](crate#security)
-//! before executing untrusted code.
+//! [`ToolInvoker`] is a host capability, not a sandbox. Review the runtime sandbox boundaries before executing untrusted code.
 
 pub mod console;
 pub mod preprocess;

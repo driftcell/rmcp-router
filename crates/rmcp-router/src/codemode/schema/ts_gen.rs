@@ -85,7 +85,7 @@ pub(crate) fn generate_dts_with_paths(
         for g in groups {
             node = node.children.entry(g.clone()).or_default();
         }
-        node.tools.push(ToolInNamespace { tool, fn_name });
+        node.tools.push(ToolInNamespace { tool, fn_name, full_path: effective.join(".") });
     }
 
     let root_ident = sanitize_identifier(&options.root_namespace);
@@ -116,6 +116,7 @@ pub fn find_dangling_refs(schema: &JsonObject) -> Vec<String> {
 struct ToolInNamespace<'a> {
     tool: &'a Tool,
     fn_name: String,
+    full_path: String,
 }
 
 #[derive(Default)]
@@ -236,7 +237,7 @@ fn render_namespace_body(node: &NamespaceNode<'_>, indent: usize, out: &mut Stri
         };
 
         let mut fn_buf = String::new();
-        let doc = build_tool_jsdoc(tool, fn_name);
+        let doc = build_tool_jsdoc(tool, &entry.full_path);
         if !doc.is_empty() {
             write_jsdoc(&doc, indent, &mut fn_buf);
         }
@@ -403,6 +404,7 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
                 }
             }
             let union_ty = if parts.is_empty() { "never".to_string() } else { parts.join(" | ") };
+            let has_null_part = !has_sibling_obj && parts.iter().any(|p| p == "null");
             let base = if has_sibling_obj {
                 let obj_ty = inline_object_type(schema, ctx);
                 let wrapped =
@@ -411,7 +413,7 @@ fn schema_to_ts_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
             } else {
                 union_ty
             };
-            return apply_nullable(base, nullable);
+            return apply_nullable(base, nullable && !has_null_part);
         }
     }
 
@@ -599,7 +601,7 @@ fn render_hoisted_type(ty: &HoistedType, indent: usize, out: &mut String) {
     }
 }
 
-fn build_tool_jsdoc(tool: &Tool, sanitized_fn: &str) -> String {
+fn build_tool_jsdoc(tool: &Tool, full_path: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     if let Some(desc) = &tool.description {
         let trimmed = desc.trim();
@@ -608,7 +610,7 @@ fn build_tool_jsdoc(tool: &Tool, sanitized_fn: &str) -> String {
         }
     }
 
-    if tool.name.as_ref() != sanitized_fn && !tool.name.ends_with(sanitized_fn) {
+    if tool.name.as_ref() != full_path {
         lines.push(format!("@mcpTool {}", tool.name));
     }
 

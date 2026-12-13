@@ -137,7 +137,12 @@ where
         if !route_registered && let Some(fallback) = self.resolve_fallback(ctx.name()) {
             #[cfg(feature = "tracing")]
             tracing::debug!(target: "rmcp_router::server", tool = "<unregistered>", fallback = true, route_registered, "dispatching tool to fallback");
-            return (fallback)(ctx).await;
+            let res = (fallback)(ctx).await;
+            #[cfg(feature = "tracing")]
+            if let Err(ref err) = res {
+                tracing::warn!(target: "rmcp_router::server", tool = "<unregistered>", fallback = true, route_registered, error_code = err.code.0, "fallback tool call failed");
+            }
+            return res;
         }
         #[cfg(feature = "tracing")]
         let logged_tool_name = if route_registered { tool_name.as_ref() } else { "<unregistered>" };

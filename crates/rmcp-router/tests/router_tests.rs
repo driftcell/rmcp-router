@@ -1180,6 +1180,10 @@ fn bare_tool(name: &str, desc: &str) -> Tool {
     )
 }
 
+fn route_exposure(manifest: &rmcp_router::RouterManifest, path: &str) -> Option<Exposure> {
+    manifest.routes.iter().find(|route| route.path == path).and_then(|route| route.exposure)
+}
+
 fn read_only_annotations() -> ToolAnnotations {
     ToolAnnotations::new().read_only(true).destructive(false)
 }
@@ -1231,6 +1235,165 @@ fn try_nest_preserves_existing_group_defaults_when_merging_prefix() {
     assert_eq!(list_route.tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
     assert_eq!(list_route.exposure, Some(Exposure::ALL));
     assert!(manifest.groups.iter().any(|g| g.path == "github" && g.summary.is_some()));
+    let get_route = manifest.routes.iter().find(|r| r.tool.name.as_ref() == "github.get").unwrap();
+    assert_eq!(get_route.exposure, Some(Exposure::ALL));
+    assert_eq!(get_route.tool.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
+}
+
+#[test]
+fn merge_preserves_child_precedence_and_declared_group_defaults() {
+    let source: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(ToolAnnotations::new().read_only(true))
+        .nest(
+            "db",
+            McpRouter::new()
+                .exposure(Exposure::DIRECT)
+                .annotations(ToolAnnotations::new().read_only(false))
+                .route("op", (bare_tool("op", "Database operation"), ok_handler)),
+        );
+    let merged = McpRouter::new().merge(source).manifest();
+    let route = merged.routes.iter().find(|route| route.path == "db.op").expect("db.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(false));
+
+    let destination = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .exposure(Exposure::DIRECT)
+            .annotations(read_only_annotations())
+            .route("admin.op", (bare_tool("op", "Database operation"), ok_handler)),
+    );
+    let incoming: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(ToolAnnotations::new().read_only(false))
+        .nest("db.admin", McpRouter::new().summary("Administrative operations"));
+    let merged = destination.merge(incoming).manifest();
+    let route =
+        merged.routes.iter().find(|route| route.path == "db.admin.op").expect("db.admin.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+}
+
+#[test]
+fn composition_preserves_existing_and_imported_route_policies() {
+    let imported: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .route("imported", (bare_tool("imported", "Imported"), ok_handler));
+    let merged = McpRouter::new()
+        .route("existing", (bare_tool("existing", "Existing"), ok_handler))
+        .merge(imported)
+        .manifest();
+    assert_eq!(route_exposure(&merged, "existing"), None);
+    assert_eq!(route_exposure(&merged, "imported"), Some(Exposure::DIRECT));
+
+    let receiver: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .route("receiver", (bare_tool("receiver", "Receiver"), ok_handler));
+    let incoming: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .route("incoming", (bare_tool("incoming", "Incoming"), ok_handler));
+    let merged = receiver.merge(incoming).manifest();
+    assert_eq!(route_exposure(&merged, "receiver"), Some(Exposure::DIRECT));
+    assert_eq!(route_exposure(&merged, "incoming"), Some(Exposure::HIDDEN));
+
+    let receiver: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .route("db.existing", (bare_tool("existing", "Existing"), ok_handler));
+    let incoming = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .exposure(Exposure::DIRECT)
+            .route("imported", (bare_tool("imported", "Imported"), ok_handler)),
+    );
+    let merged = receiver.merge(incoming).manifest();
+    assert_eq!(route_exposure(&merged, "db.existing"), Some(Exposure::HIDDEN));
+    assert_eq!(route_exposure(&merged, "db.imported"), Some(Exposure::DIRECT));
+
+    let first: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::HIDDEN)
+        .annotations(read_only_annotations())
+        .route("list", (bare_tool("list", "List"), ok_handler));
+    let second: McpRouter<()> = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .annotations(ToolAnnotations::new().read_only(false))
+        .route("get", (bare_tool("get", "Get"), ok_handler));
+    let nested = McpRouter::new().nest("svc", first).nest("svc", second).manifest();
+    let list = nested.routes.iter().find(|route| route.path == "svc.list").expect("svc.list");
+    let get = nested.routes.iter().find(|route| route.path == "svc.get").expect("svc.get");
+    assert_eq!(list.exposure, Some(Exposure::HIDDEN));
+    assert_eq!(list.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+    assert_eq!(get.exposure, Some(Exposure::DIRECT));
+    assert_eq!(get.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(false));
+}
+
+#[test]
+fn composition_pinning_allows_later_outer_defaults() {
+    let sub: McpRouter<()> = McpRouter::new()
+        .route("op", (bare_tool("op", "Operation"), ok_handler))
+        .merge(McpRouter::new());
+    let outer = McpRouter::new()
+        .exposure(Exposure::DIRECT)
+        .annotations(read_only_annotations())
+        .nest("svc", sub)
+        .manifest();
+    let route = outer.routes.iter().find(|route| route.path == "svc.op").expect("svc.op");
+    assert_eq!(route.exposure, Some(Exposure::DIRECT));
+    assert_eq!(route.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+
+    let manifest = McpRouter::<()>::new()
+        .route("op", (bare_tool("op", "Operation"), ok_handler))
+        .merge(McpRouter::new())
+        .exposure(Exposure::HIDDEN)
+        .annotations(read_only_annotations())
+        .manifest();
+    assert_eq!(route_exposure(&manifest, "op"), Some(Exposure::HIDDEN));
+    assert_eq!(
+        manifest.routes[0].tool.annotations.as_ref().and_then(|ann| ann.read_only_hint),
+        Some(true)
+    );
+}
+
+#[test]
+fn merge_does_not_grant_destination_policy_to_unconfigured_imports() {
+    let destination = McpRouter::new().nest(
+        "db",
+        McpRouter::new().exposure(Exposure::DIRECT).annotations(read_only_annotations()),
+    );
+    let incoming: McpRouter<()> =
+        McpRouter::new().route("db.imported", (bare_tool("imported", "Imported"), ok_handler));
+    let manifest = destination.merge(incoming).manifest();
+    let imported =
+        manifest.routes.iter().find(|route| route.path == "db.imported").expect("imported");
+    assert_eq!(imported.exposure, None);
+    assert!(imported.tool.annotations.is_none());
+}
+
+#[test]
+fn merge_combines_group_annotation_defaults_per_field() {
+    let destination: McpRouter<()> = McpRouter::new()
+        .nest("db", McpRouter::new().annotations(ToolAnnotations::new().idempotent(true)));
+    let incoming = McpRouter::new().nest(
+        "db",
+        McpRouter::new()
+            .annotations(read_only_annotations())
+            .route("imported", (bare_tool("imported", "Imported"), ok_handler)),
+    );
+    let manifest = destination
+        .merge(incoming)
+        .route("db.future", (bare_tool("future", "Future"), ok_handler))
+        .manifest();
+    let group = manifest.groups.iter().find(|group| group.path == "db").expect("db group");
+    let defaults = group.default_annotations.as_ref().expect("group annotations");
+    assert_eq!(defaults.idempotent_hint, Some(true));
+    assert_eq!(defaults.read_only_hint, Some(true));
+    let imported =
+        manifest.routes.iter().find(|route| route.path == "db.imported").expect("imported");
+    assert_eq!(imported.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint), Some(true));
+    let future = manifest.routes.iter().find(|route| route.path == "db.future").expect("future");
+    let annotations = future.tool.annotations.as_ref().expect("future annotations");
+    assert_eq!(annotations.idempotent_hint, Some(true));
+    assert_eq!(annotations.read_only_hint, Some(true));
 }
 
 #[test]
@@ -3539,4 +3702,279 @@ fn codemode_unified_error_and_bm25f_weights_builder() {
     assert_eq!(weights.b_schema_names, 0.35);
     assert_eq!(weights.b_schema_descriptions, 0.65);
     assert_eq!(weights.k1, 1.4);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn audit_verified_quickjs_unresolved_promise_releases_permit_and_thread() {
+    use std::time::Duration;
+
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp_router::codemode::{CodeModeConfig, ExecutionConfig};
+    use serde_json::json;
+
+    run_compat(async {
+        let cfg = CodeModeConfig::builder()
+            .execution(
+                ExecutionConfig::builder()
+                    .timeout(Duration::from_millis(120))
+                    .max_concurrent_executions(1)
+                    .build(),
+            )
+            .build();
+        let cm = McpRouter::new()
+            .route("sys.ping", tool!(ping))
+            .into_server()
+            .codemode()
+            .config(cfg)
+            .try_build()
+            .expect("valid codemode");
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let res1 = client
+            .call_tool(CallToolRequestParams::new("execute_code").with_arguments(
+                serde_json::from_value(json!({ "code": "return new Promise(() => {});" })).unwrap(),
+            ))
+            .await
+            .expect("call 1");
+        assert_eq!(res1.is_error, Some(true));
+
+        let res2 =
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                client.call_tool(CallToolRequestParams::new("execute_code").with_arguments(
+                    serde_json::from_value(json!({ "code": "return 42;" })).unwrap(),
+                )),
+            )
+            .await
+            .expect("second execute_code must not hang on leaked permit")
+            .expect("call 2");
+        assert_ne!(res2.is_error, Some(true));
+        let text2 = res2.content[0].as_text().unwrap().text.as_str();
+        assert!(text2.contains("42"), "expected result 42: {text2}");
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn audit_verified_empty_bindings_custom_namespace_and_browse_ci_and_hidden() {
+    use rmcp::ServiceExt;
+    use rmcp::model::CallToolRequestParams;
+    use rmcp_router::codemode::{CodeModeConfig, ExecutionConfig};
+    use serde_json::json;
+
+    run_compat(async {
+        // 1. Custom namespace initialized even when 0 tools are bound to code mode.
+        let cfg = CodeModeConfig::builder()
+            .namespace("api")
+            .execution(ExecutionConfig::builder().max_concurrent_executions(usize::MAX).build())
+            .build();
+        let cm = McpRouter::new()
+            .exposure(Exposure::DIRECT)
+            .route("sys.ping", tool!(ping))
+            .into_server()
+            .codemode()
+            .config(cfg)
+            .build();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let res = client
+            .call_tool(CallToolRequestParams::new("execute_code").with_arguments(
+                serde_json::from_value(json!({
+                    "code": r#"return { hasApi: typeof api !== "undefined", hasTools: typeof tools !== "undefined" };"#
+                }))
+                .unwrap(),
+            ))
+            .await
+            .expect("execute_code");
+        let text = res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            text.contains("\"hasApi\": true") && text.contains("\"hasTools\": false"),
+            "custom namespace must be initialized instead of hardcoded tools: {text}"
+        );
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+
+        // 2. Browse group matching is ASCII case-insensitive and HIDDEN returns tool not found.
+        let cm2 = McpRouter::new()
+            .route("github.list", (bare_tool("list", "List PRs"), ok_handler))
+            .nest(
+                "secret",
+                McpRouter::new()
+                    .exposure(Exposure::HIDDEN)
+                    .route("op", (bare_tool("op", "Secret op"), ok_handler)),
+            )
+            .into_codemode();
+
+        let (server_io2, client_io2) = tokio::io::duplex(64 * 1024);
+        let server_task2 = spawn_server_task(async move {
+            let running = cm2.serve(server_io2).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client2 = ().serve(client_io2).await.expect("client");
+
+        let browse_res = client2
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(serde_json::from_value(json!({ "group": "GitHub" })).unwrap()),
+            )
+            .await
+            .expect("browse");
+        let browse_text = browse_res.content[0].as_text().unwrap().text.as_str();
+        assert!(
+            browse_text.contains("export function list"),
+            "case-insensitive browse should match github.list: {browse_text}"
+        );
+
+        let hidden_err = client2
+            .call_tool(CallToolRequestParams::new("secret.op"))
+            .await
+            .expect_err("HIDDEN tool must behave like unregistered tool");
+        let missing_err = client2
+            .call_tool(CallToolRequestParams::new("does.not.exist"))
+            .await
+            .expect_err("nonexistent tool must error");
+        assert_eq!(hidden_err.to_string(), missing_err.to_string());
+
+        client2.cancel().await.expect("cancel");
+        server_task2.await.expect("join");
+    })
+    .await;
+}
+
+#[test]
+fn audit_verified_router_order_independence_and_macro_lifetime_tokens() {
+    // 1. Order independence for exposure/annotations with nest/merge.
+    let sub: McpRouter<()> = McpRouter::new()
+        .summary("GitHub tools")
+        .route("list", (bare_tool("list", "List"), ok_handler));
+    let manifest_a = McpRouter::new().nest("github", sub).exposure(Exposure::DIRECT).manifest();
+    assert_eq!(manifest_a.routes[0].exposure, Some(Exposure::DIRECT));
+    assert_eq!(manifest_a.groups[0].default_exposure, Some(Exposure::DIRECT));
+
+    let manifest_b = McpRouter::<()>::new()
+        .exposure(Exposure::DIRECT)
+        .route("sys.op", (bare_tool("op", "Op"), ok_handler))
+        .exposure(Exposure::HIDDEN)
+        .manifest();
+    assert_eq!(manifest_b.routes[0].exposure, Some(Exposure::HIDDEN));
+
+    let other: McpRouter<()> = McpRouter::new().nest(
+        "github",
+        McpRouter::new()
+            .summary("GitHub tools")
+            .route("list", (bare_tool("list", "List"), ok_handler)),
+    );
+    let manifest_c = McpRouter::new().merge(other).exposure(Exposure::DIRECT).manifest();
+    assert_eq!(manifest_c.groups[0].default_exposure, Some(Exposure::DIRECT));
+    assert_eq!(route_exposure(&manifest_c, "github.list"), Some(Exposure::DIRECT));
+
+    // 2. Proc-macro lifetime detection must not confuse `'a` with `'ab`.
+    trait RefState<'x> {
+        type Input: for<'de> Deserialize<'de> + schemars::JsonSchema;
+        fn label(&self) -> &'static str;
+    }
+    #[derive(Clone)]
+    struct LtState;
+    impl<'x> RefState<'x> for LtState {
+        type Input = CreatePrInput;
+        fn label(&self) -> &'static str {
+            "ok"
+        }
+    }
+    #[tool_fn(description = "Lifetime prefix test")]
+    async fn lt_prefix_handler<'a, T>(
+        State(st): State<T>,
+        Parameters(_): Parameters<<T as RefState<'static>>::Input>,
+    ) -> String
+    where
+        T: for<'ab> RefState<'ab> + Clone + Send + Sync + 'static,
+    {
+        let _: Option<&'a str> = None;
+        st.label().to_string()
+    }
+    let _r: McpRouter<LtState> = McpRouter::new().route("lt", tool!(lt_prefix_handler::<LtState>));
+}
+
+#[cfg(feature = "codemode-core")]
+#[test]
+fn audit_verified_catalog_policy_and_ts_gen_fixes() {
+    use rmcp::model::Tool;
+    use rmcp_router::codemode::{CodeModeConfig, ExecutionConfig, TsGenOptions, generate_dts};
+    use serde_json::json;
+
+    // 1. Catalog policy filtering consistency across bindings, report, and render_dts.
+    let mut ro = ToolAnnotations::new();
+    ro.read_only_hint = Some(true);
+    ro.destructive_hint = Some(false);
+    let mut rw = ToolAnnotations::new();
+    rw.read_only_hint = Some(false);
+    rw.destructive_hint = Some(true);
+
+    let cfg = CodeModeConfig::builder()
+        .execution(ExecutionConfig::builder().read_only_only(true).build())
+        .build();
+    let cm = McpRouter::new()
+        .route("db.read", (bare_tool("read", "Read db").annotate(ro), ok_handler))
+        .route("db.delete", (bare_tool("delete", "Delete db").annotate(rw), ok_handler))
+        .into_server()
+        .codemode()
+        .config(cfg)
+        .try_build()
+        .expect("valid codemode");
+
+    let report = cm.catalog().report();
+    assert_eq!(report.searchable_tools, 1);
+    assert_eq!(report.code_mode_tools, 1);
+    assert!(!cm.render_dts().contains("delete"));
+
+    // 2. ts_gen emits @mcpTool when group segment is sanitized and avoids `| null | null`.
+    let schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "val": {
+                "anyOf": [{ "type": "string" }, { "type": "null" }],
+                "nullable": true
+            }
+        },
+        "required": ["val"]
+    }))
+    .unwrap();
+    let t = Tool::new("my-org.list_prs", "List PRs", Arc::new(schema));
+    let dts = generate_dts(&[&t], &TsGenOptions::default());
+    assert!(dts.contains("@mcpTool my-org.list_prs"), "missing @mcpTool:\n{dts}");
+    assert!(!dts.contains("| null | null"), "duplicate | null:\n{dts}");
+    assert!(dts.contains("val: string | null;"), "expected single | null:\n{dts}");
+}
+
+#[cfg(all(feature = "codemode-core", feature = "search-zh"))]
+#[test]
+fn audit_verified_zh_short_domain_word_preserves_longer_compound() {
+    use rmcp_router::codemode::{SearchConfig, Tokenizer};
+
+    let cfg = SearchConfig::builder().zh_domain_words(["数据"]).build();
+    let tok = Tokenizer::from_config(&cfg);
+    let query_tokens = tok.tokenize_query("数据库查询");
+    assert!(
+        query_tokens.contains(&"数据库".to_string()),
+        "short domain word must not split longer compound: {query_tokens:?}"
+    );
 }

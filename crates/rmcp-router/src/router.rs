@@ -79,6 +79,8 @@ pub(crate) struct RouteEntry<S> {
     pub(crate) route: ToolRoute<S>,
     pub(crate) exposure: Option<Exposure>,
     pub(crate) search_keywords: Vec<String>,
+    // Composition freezes the resolved policy on existing routes, including an absent policy.
+    policy_pinned: bool,
 }
 
 impl<S> Clone for RouteEntry<S> {
@@ -87,6 +89,7 @@ impl<S> Clone for RouteEntry<S> {
             route: self.route.clone(),
             exposure: self.exposure,
             search_keywords: self.search_keywords.clone(),
+            policy_pinned: self.policy_pinned,
         }
     }
 }
@@ -173,10 +176,7 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
-        for entry in self.routes.values_mut() {
-            entry.route.attr.annotations =
-                merge_annotations(Some(&annotations), entry.route.attr.annotations.take());
-        }
+        self.unpin_route_policies();
         self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
         self
     }
@@ -185,12 +185,8 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool exposure (`#[tool_fn(exposure = ...)]`) and closer child groups take precedence.
     pub fn exposure(mut self, exposure: Exposure) -> Self {
+        self.unpin_route_policies();
         self.groups.entry(Vec::new()).or_default().default_exposure = Some(exposure);
-        for entry in self.routes.values_mut() {
-            if entry.exposure.is_none() {
-                entry.exposure = Some(exposure);
-            }
-        }
         self
     }
 
@@ -271,8 +267,8 @@ impl<S> McpRouter<S> {
                     segments: path.clone(),
                     summary: meta.summary.clone(),
                     description: meta.description.clone(),
-                    default_annotations: meta.default_annotations.clone(),
-                    default_exposure: meta.default_exposure,
+                    default_annotations: self.resolve_group_annotations(path),
+                    default_exposure: self.resolve_group_exposure(path),
                     tool_count,
                 }
             })
@@ -284,11 +280,17 @@ impl<S> McpRouter<S> {
             let path = segments.join(sep);
             let mut tool = entry.route.attr.clone();
             tool.name = Cow::Owned(path.clone());
+            tool.annotations =
+                self.resolve_route_annotations(segments, tool.annotations, entry.policy_pinned);
             let info = RouteInfo {
                 path: path.clone(),
                 segments: segments.clone(),
                 tool,
-                exposure: entry.exposure,
+                exposure: self.resolve_route_exposure(
+                    segments,
+                    entry.exposure,
+                    entry.policy_pinned,
+                ),
                 search_keywords: entry.search_keywords.clone(),
             };
             if self.config.conflict_policy == ConflictPolicy::Overwrite
@@ -379,15 +381,14 @@ impl<S> McpRouter<S> {
         R: IntoRouterRoute<S, M>,
     {
         let segments = parse_segments(name.as_ref())?;
-        let mut normalized = route.into_router_route();
-        self.apply_root_annotations(&mut normalized.route);
-        let exposure = normalized.exposure.or_else(|| self.root_exposure());
+        let normalized = route.into_router_route();
         self.insert_route(
             segments,
             RouteEntry {
                 route: normalized.route,
-                exposure,
+                exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
+                policy_pinned: false,
             },
         )?;
         Ok(self)
@@ -412,16 +413,15 @@ impl<S> McpRouter<S> {
     where
         R: IntoRouterRoute<S, M>,
     {
-        let mut normalized = route.into_router_route();
+        let normalized = route.into_router_route();
         let segments = parse_segments(normalized.route.attr.name.as_ref())?;
-        self.apply_root_annotations(&mut normalized.route);
-        let exposure = normalized.exposure.or_else(|| self.root_exposure());
         self.insert_route(
             segments,
             RouteEntry {
                 route: normalized.route,
-                exposure,
+                exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
+                policy_pinned: false,
             },
         )?;
         Ok(self)
@@ -471,11 +471,15 @@ impl<S> McpRouter<S> {
     pub fn try_nest(
         mut self,
         prefix: impl AsRef<str>,
-        sub: McpRouter<S>,
+        mut sub: McpRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
+        sub.unpin_route_policies();
+        let occupied = self.groups.contains_key(&prefix_segs)
+            || self.routes.keys().any(|path| path.starts_with(&prefix_segs));
+        if occupied {
+            self.materialize_route_policies(&prefix_segs);
+        }
 
         for (sub_group_path, meta) in sub.groups {
             let mut full_group_path = prefix_segs.clone();
@@ -487,22 +491,14 @@ impl<S> McpRouter<S> {
             if meta.description.is_some() {
                 entry.description = meta.description;
             }
-            let incoming_ann = merge_annotations(root_ann.as_ref(), meta.default_annotations);
             entry.default_annotations =
-                merge_annotations(entry.default_annotations.as_ref(), incoming_ann);
-            entry.default_exposure = meta.default_exposure.or(entry.default_exposure).or(root_exp);
+                merge_annotations(entry.default_annotations.as_ref(), meta.default_annotations);
+            entry.default_exposure = meta.default_exposure.or(entry.default_exposure);
         }
 
-        for (sub_path, mut entry) in sub.routes {
+        for (sub_path, entry) in sub.routes {
             let mut full_path = prefix_segs.clone();
             full_path.extend(sub_path);
-            if let Some(ref ann) = root_ann {
-                entry.route.attr.annotations =
-                    merge_annotations(Some(ann), entry.route.attr.annotations);
-            }
-            if entry.exposure.is_none() {
-                entry.exposure = root_exp;
-            }
             self.insert_route(full_path, entry)?;
         }
 
@@ -527,10 +523,9 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::merge`].
-    pub fn try_merge(mut self, other: McpRouter<S>) -> Result<Self, RouterError> {
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
-
+    pub fn try_merge(mut self, mut other: McpRouter<S>) -> Result<Self, RouterError> {
+        self.materialize_route_policies(&[]);
+        other.materialize_route_policies(&[]);
         for (group_path, meta) in other.groups {
             let entry = self.groups.entry(group_path).or_default();
             if entry.summary.is_none() {
@@ -539,22 +534,16 @@ impl<S> McpRouter<S> {
             if entry.description.is_none() {
                 entry.description = meta.description;
             }
-            if entry.default_annotations.is_none() {
-                entry.default_annotations = meta.default_annotations;
-            }
+            entry.default_annotations = merge_annotations(
+                meta.default_annotations.as_ref(),
+                entry.default_annotations.take(),
+            );
             if entry.default_exposure.is_none() {
                 entry.default_exposure = meta.default_exposure;
             }
         }
 
-        for (path, mut entry) in other.routes {
-            if let Some(ref ann) = root_ann {
-                entry.route.attr.annotations =
-                    merge_annotations(Some(ann), entry.route.attr.annotations);
-            }
-            if entry.exposure.is_none() {
-                entry.exposure = root_exp;
-            }
+        for (path, entry) in other.routes {
             self.insert_route(path, entry)?;
         }
 
@@ -585,35 +574,104 @@ impl<S> McpRouter<S> {
         router: ToolRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
 
-        for mut route in router {
+        for route in router {
             let tool_segs = parse_segments(route.attr.name.as_ref())?;
             let mut full_path = prefix_segs.clone();
             full_path.extend(tool_segs);
-            if let Some(ref ann) = root_ann {
-                route.attr.annotations = merge_annotations(Some(ann), route.attr.annotations);
-            }
             self.insert_route(
                 full_path,
-                RouteEntry { route, exposure: root_exp, search_keywords: Vec::new() },
+                RouteEntry {
+                    route,
+                    exposure: None,
+                    search_keywords: Vec::new(),
+                    policy_pinned: false,
+                },
             )?;
         }
 
         Ok(self)
     }
 
-    fn root_exposure(&self) -> Option<Exposure> {
-        self.groups.get(&Vec::new()).and_then(|g| g.default_exposure)
+    fn resolve_group_exposure(&self, group_path: &[String]) -> Option<Exposure> {
+        for len in (0..=group_path.len()).rev() {
+            if let Some(exp) = self.groups.get(&group_path[..len]).and_then(|g| g.default_exposure)
+            {
+                return Some(exp);
+            }
+        }
+        None
     }
 
-    fn apply_root_annotations(&self, route: &mut ToolRoute<S>) {
-        if let Some(root_ann) =
-            self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.as_ref())
-        {
-            route.attr.annotations =
-                merge_annotations(Some(root_ann), route.attr.annotations.take());
+    fn resolve_group_annotations(&self, group_path: &[String]) -> Option<ToolAnnotations> {
+        let mut acc: Option<ToolAnnotations> = None;
+        for len in 0..=group_path.len() {
+            if let Some(ann) =
+                self.groups.get(&group_path[..len]).and_then(|g| g.default_annotations.clone())
+            {
+                acc = merge_annotations(acc.as_ref(), Some(ann));
+            }
+        }
+        acc
+    }
+
+    fn resolve_route_exposure(
+        &self,
+        route_path: &[String],
+        explicit: Option<Exposure>,
+        policy_pinned: bool,
+    ) -> Option<Exposure> {
+        if policy_pinned {
+            return explicit;
+        }
+        explicit.or_else(|| {
+            let parent = &route_path[..route_path.len().saturating_sub(1)];
+            self.resolve_group_exposure(parent)
+        })
+    }
+
+    fn resolve_route_annotations(
+        &self,
+        route_path: &[String],
+        leaf: Option<ToolAnnotations>,
+        policy_pinned: bool,
+    ) -> Option<ToolAnnotations> {
+        if policy_pinned {
+            return leaf;
+        }
+        let parent = &route_path[..route_path.len().saturating_sub(1)];
+        let group_ann = self.resolve_group_annotations(parent);
+        merge_annotations(group_ann.as_ref(), leaf)
+    }
+
+    fn unpin_route_policies(&mut self) {
+        for entry in self.routes.values_mut() {
+            entry.policy_pinned = false;
+        }
+    }
+
+    fn materialize_route_policies(&mut self, prefix: &[String]) {
+        let resolved: Vec<_> = self
+            .routes
+            .iter()
+            .filter(|(path, _)| path.starts_with(prefix))
+            .map(|(path, entry)| {
+                (
+                    path.clone(),
+                    self.resolve_route_exposure(path, entry.exposure, entry.policy_pinned),
+                    self.resolve_route_annotations(
+                        path,
+                        entry.route.attr.annotations.clone(),
+                        entry.policy_pinned,
+                    ),
+                )
+            })
+            .collect();
+        for (path, exposure, annotations) in resolved {
+            let entry = self.routes.get_mut(&path).expect("route was collected from this map");
+            entry.exposure = exposure;
+            entry.route.attr.annotations = annotations;
+            entry.policy_pinned = true;
         }
     }
 
@@ -773,6 +831,7 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
+                        policy_pinned: entry.policy_pinned,
                     },
                 )
             })
@@ -840,6 +899,7 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
+                        policy_pinned: entry.policy_pinned,
                     },
                 )
             })
@@ -892,6 +952,23 @@ where
         let mut out = ToolRouter::new();
         let mut seen: HashMap<String, ()> = HashMap::new();
 
+        let groups = self.groups;
+        let resolve_ann = |route_path: &[String], leaf: Option<ToolAnnotations>, pinned: bool| {
+            if pinned {
+                return leaf;
+            }
+            let parent = &route_path[..route_path.len().saturating_sub(1)];
+            let mut acc: Option<ToolAnnotations> = None;
+            for len in 0..=parent.len() {
+                if let Some(ann) =
+                    groups.get(&parent[..len]).and_then(|g| g.default_annotations.clone())
+                {
+                    acc = merge_annotations(acc.as_ref(), Some(ann));
+                }
+            }
+            merge_annotations(acc.as_ref(), leaf)
+        };
+
         for (segments, mut entry) in self.routes {
             let full_name = segments.join(sep);
             if full_name.len() > MAX_TOOL_NAME_LEN {
@@ -902,6 +979,8 @@ where
             }
             seen.insert(full_name.clone(), ());
             entry.route.attr.name = Cow::Owned(full_name);
+            entry.route.attr.annotations =
+                resolve_ann(&segments, entry.route.attr.annotations.take(), entry.policy_pinned);
             out.add_route(entry.route);
         }
 

@@ -420,10 +420,10 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
                             syn::TypeParamBound::Lifetime(lt) => {
                                 !stripped_lifetimes.contains(&lt.ident.to_string())
                             }
-                            other => {
-                                let s = other.to_token_stream().to_string();
-                                !stripped_lifetimes.iter().any(|lt| s.contains(&format!("'{lt}")))
-                            }
+                            other => !tokens_mention_any_lifetime(
+                                other.to_token_stream(),
+                                &stripped_lifetimes,
+                            ),
                         })
                         .collect();
                 }
@@ -442,8 +442,10 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
                     let mut cloned = pt.clone();
                     if !stripped_lifetimes.is_empty() {
                         // Drop predicates whose bounded type or bounds mention a stripped lifetime.
-                        let ty_str = cloned.bounded_ty.to_token_stream().to_string();
-                        if stripped_lifetimes.iter().any(|lt| ty_str.contains(&format!("'{lt}"))) {
+                        if tokens_mention_any_lifetime(
+                            cloned.bounded_ty.to_token_stream(),
+                            &stripped_lifetimes,
+                        ) {
                             continue;
                         }
                         cloned.bounds = cloned
@@ -453,12 +455,10 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
                                 syn::TypeParamBound::Lifetime(lt) => {
                                     !stripped_lifetimes.contains(&lt.ident.to_string())
                                 }
-                                other => {
-                                    let s = other.to_token_stream().to_string();
-                                    !stripped_lifetimes
-                                        .iter()
-                                        .any(|lt| s.contains(&format!("'{lt}")))
-                                }
+                                other => !tokens_mention_any_lifetime(
+                                    other.to_token_stream(),
+                                    &stripped_lifetimes,
+                                ),
                             })
                             .collect();
                         if cloned.bounds.is_empty() {
@@ -475,6 +475,31 @@ fn non_lifetime_generics(generics: &syn::Generics) -> syn::Generics {
         }
     }
     out
+}
+
+fn tokens_mention_any_lifetime(
+    tokens: proc_macro2::TokenStream,
+    lifetimes: &std::collections::HashSet<String>,
+) -> bool {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            proc_macro2::TokenTree::Punct(p) if p.as_char() == '\'' => {
+                if let Some(proc_macro2::TokenTree::Ident(ident)) = iter.peek()
+                    && lifetimes.contains(&ident.to_string())
+                {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(group)
+                if tokens_mention_any_lifetime(group.stream(), lifetimes) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
@@ -542,8 +567,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
         tokens: &dyn ToTokens,
         lifetimes: &std::collections::HashSet<String>,
     ) -> bool {
-        let text = tokens.to_token_stream().to_string();
-        lifetimes.iter().any(|lifetime| text.contains(&format!("'{lifetime}")))
+        tokens_mention_any_lifetime(tokens.to_token_stream(), lifetimes)
     }
 
     fn late_bound_param_bound(

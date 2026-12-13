@@ -19,8 +19,7 @@
 //! This is resource-constrained **in-process** execution, not an operating-system security
 //! boundary. There are no default filesystem or network APIs, but a runtime or host bug still
 //! shares the server process. Use external isolation for hostile multi-tenant workloads. Tool
-//! policies depend on accurate MCP annotations and are not authorization. See the
-//! [crate security guide](crate#security).
+//! policies depend on accurate MCP annotations and are not authorization. See the module and crate documentation for sandbox boundaries and threat model notes.
 
 use std::collections::HashMap;
 #[cfg(feature = "local")]
@@ -223,11 +222,15 @@ impl QuickJsExecutor {
 #[derive(Debug)]
 pub(crate) struct ConcurrencyLimitedQuickJs {
     exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    root_namespace: String,
 }
 
 impl ConcurrencyLimitedQuickJs {
-    pub(crate) fn with_semaphore(semaphore: Option<Arc<tokio::sync::Semaphore>>) -> Self {
-        Self { exec_semaphore: semaphore }
+    pub(crate) fn new(
+        semaphore: Option<Arc<tokio::sync::Semaphore>>,
+        root_namespace: String,
+    ) -> Self {
+        Self { exec_semaphore: semaphore, root_namespace }
     }
 }
 
@@ -238,6 +241,7 @@ fn execute_quickjs<'a>(
     config: &'a ExecutionConfig,
     cancel: CancellationToken,
     exec_semaphore: Option<Arc<tokio::sync::Semaphore>>,
+    root_namespace: String,
 ) -> crate::BoxFuture<'a, ExecuteOutput> {
     let config = config.clone();
 
@@ -351,6 +355,7 @@ fn execute_quickjs<'a>(
             local_rt.block_on(run_in_quickjs(
                 processed_code,
                 bindings,
+                root_namespace,
                 bridge,
                 config_clone,
                 deadline,
@@ -467,7 +472,7 @@ impl CodeExecutor for QuickJsExecutor {
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput> {
-        execute_quickjs(code, bindings, invoker, config, cancel, None)
+        execute_quickjs(code, bindings, invoker, config, cancel, None, "tools".to_string())
     }
 }
 
@@ -480,7 +485,15 @@ impl CodeExecutor for ConcurrencyLimitedQuickJs {
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput> {
-        execute_quickjs(code, bindings, invoker, config, cancel, self.exec_semaphore.clone())
+        execute_quickjs(
+            code,
+            bindings,
+            invoker,
+            config,
+            cancel,
+            self.exec_semaphore.clone(),
+            self.root_namespace.clone(),
+        )
     }
 }
 
@@ -491,6 +504,7 @@ impl CodeExecutor for ConcurrencyLimitedQuickJs {
 async fn run_in_quickjs(
     code: String,
     bindings: Vec<ToolBinding>,
+    root_namespace: String,
     bridge: ToolBridge,
     config: ExecutionConfig,
     deadline: Instant,
@@ -636,8 +650,10 @@ async fn run_in_quickjs(
                 map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
             })?;
 
-            let serialize_fn: Function =
-                bootstrap_fn.call((log_fn, invoke_fn, specs_json)).catch(&ctx).map_err(|e| {
+            let serialize_fn: Function = bootstrap_fn
+                .call((log_fn, invoke_fn, specs_json, root_namespace.as_str()))
+                .catch(&ctx)
+                .map_err(|e| {
                     map_caught_error(
                         e,
                         CaughtPhase::Runtime,
@@ -655,9 +671,36 @@ async fn run_in_quickjs(
                 map_caught_error(e, CaughtPhase::Compile, &interrupt_reason, &tool_errors, &config)
             })?;
 
-            let js_val: JsValue = promise.into_future().await.catch(&ctx).map_err(|e| {
-                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
-            })?;
+            let js_val: JsValue = tokio::select! {
+                res = promise.into_future() => {
+                    res.catch(&ctx).map_err(|e| {
+                        map_caught_error(
+                            e,
+                            CaughtPhase::Runtime,
+                            &interrupt_reason,
+                            &tool_errors,
+                            &config,
+                        )
+                    })?
+                }
+                () = cancel.cancelled() => {
+                    return Err(ExecuteError {
+                        kind: ExecutionErrorKind::Cancelled,
+                        message: "execution cancelled".to_string(),
+                        stack: None,
+                    });
+                }
+                () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                    return Err(ExecuteError {
+                        kind: ExecutionErrorKind::Timeout,
+                        message: format!(
+                            "execution timed out after {}ms",
+                            config.timeout.as_millis()
+                        ),
+                        stack: None,
+                    });
+                }
+            };
 
             let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
                 map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
@@ -674,7 +717,7 @@ async fn run_in_quickjs(
     // Abort any fire-and-forget (unawaited) tool calls spawned by the script so
     // `runtime.idle()` drains promptly instead of blocking until `deadline`.
     cancel.cancel();
-    let _ = runtime.idle().await;
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(50), runtime.idle()).await;
     match result {
         Ok(inner) => inner,
         Err(job_err) => Err(ExecuteError {
@@ -982,7 +1025,7 @@ fn json_type_name(v: &Value) -> &'static str {
 /// 4. Returns a private `serializeReturnValue` function handling `BigInt`, `Error`, `Map`, `Set`,
 ///    and circular references cleanly without exposing host hooks on `globalThis`.
 const BOOTSTRAP_JS: &str = r#"
-(function (__emitLog, __invokeTool, specsJson) {
+(function (__emitLog, __invokeTool, specsJson, defaultRoot) {
   try { delete globalThis.SharedArrayBuffer; } catch (_e) {}
   try { delete globalThis.Atomics; } catch (_e) {}
 
@@ -1164,8 +1207,11 @@ const BOOTSTRAP_JS: &str = r#"
     });
   }
 
-  if (rootNames.size === 0 && globalThis.tools === undefined) {
-    globalThis.tools = _Object_freeze(_Object_create(null));
+  const fallbackRoot = (typeof defaultRoot === "string" && defaultRoot.length > 0)
+    ? defaultRoot
+    : "tools";
+  if (rootNames.size === 0 && globalThis[fallbackRoot] === undefined) {
+    globalThis[fallbackRoot] = _Object_freeze(_Object_create(null));
   }
 
   for (const root of rootNames) {

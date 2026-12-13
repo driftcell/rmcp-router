@@ -80,7 +80,12 @@ where
         .filter(|entry| entry_is_browsable(entry, config))
         .filter(|entry| {
             let segments = tool_segments(entry);
-            if is_glob { matches_glob(segments, &pattern) } else { segments.starts_with(&pattern) }
+            if is_glob {
+                matches_glob_ci(segments, &pattern)
+            } else {
+                segments.len() >= pattern.len()
+                    && segments.iter().zip(pattern.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
+            }
         })
         .collect();
     matched.sort_by(|left, right| {
@@ -104,10 +109,21 @@ where
         });
     }
 
+    let canonical_pattern: Vec<String> = if !is_glob && !pattern.is_empty() {
+        tool_segments(matched[0])[..pattern.len()].to_vec()
+    } else {
+        pattern.clone()
+    };
+
     if config.browse_inline_limit > 0 && matched.len() <= config.browse_inline_limit {
-        let is_exact_tool = matched.len() == 1 && tool_segments(matched[0]) == pattern.as_slice();
+        let is_exact_tool = matched.len() == 1
+            && tool_segments(matched[0]).len() == pattern.len()
+            && tool_segments(matched[0])
+                .iter()
+                .zip(pattern.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b));
         let (prefix, group_description) = if !is_glob && !pattern.is_empty() && !is_exact_tool {
-            let collapsed = collapse_prefix(&pattern, &matched);
+            let collapsed = collapse_prefix(&canonical_pattern, &matched);
             let collapsed_key = collapsed.join(".");
             let desc =
                 lookup_collapsed_metadata(&collapsed, pattern.len().max(1), group_descriptions);
@@ -121,10 +137,10 @@ where
         return BrowseOutcome::Flat(matched);
     }
 
-    let collapsed = collapse_prefix(&pattern, &matched);
+    let collapsed = collapse_prefix(&canonical_pattern, &matched);
     BrowseOutcome::Level(build_level(
         collapsed,
-        &pattern,
+        &canonical_pattern,
         &matched,
         limit,
         group_summaries,
@@ -139,14 +155,6 @@ fn group_segments(value: &str) -> Vec<&str> {
 
 fn tool_segments(entry: &CatalogEntry) -> &[String] {
     entry.path_segments.get(1..).unwrap_or_default()
-}
-
-pub(crate) fn matches_glob(tool: &[String], pattern: &[String]) -> bool {
-    pattern.len() <= tool.len()
-        && pattern
-            .iter()
-            .zip(&tool[..pattern.len()])
-            .all(|(pattern, segment)| segment_matches(pattern, segment))
 }
 
 pub(crate) fn matches_glob_ci(tool: &[String], pattern: &[String]) -> bool {
@@ -211,15 +219,16 @@ fn build_level(
     group_descriptions: &BTreeMap<String, String>,
     config: &CodeModeConfig,
 ) -> BrowseToolsView {
-    let mut children: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
+    let mut children: BTreeMap<Vec<String>, Vec<&CatalogEntry>> = BTreeMap::new();
     let mut direct = Vec::new();
 
     for entry in matched {
         let segments = tool_segments(entry);
         if segments.len() == prefix.len() {
             direct.push(*entry);
-        } else if let Some(segment) = segments.get(prefix.len()) {
-            children.entry(segment.clone()).or_default().push(*entry);
+        } else if segments.len() > prefix.len() {
+            let child_prefix = segments[..=prefix.len()].to_vec();
+            children.entry(child_prefix).or_default().push(*entry);
         }
     }
 
@@ -231,9 +240,7 @@ fn build_level(
         let path = segments.join(".");
         if qualify_root { format!("{root}.{path}") } else { path }
     };
-    for (segment, members) in children {
-        let mut child_prefix = prefix.clone();
-        child_prefix.push(segment);
+    for (child_prefix, members) in children {
         for entry in &members {
             if tool_segments(entry).len() == child_prefix.len() {
                 direct.push(*entry);
@@ -498,6 +505,29 @@ mod tests {
         let view = level(browse(entries.iter(), Some("a.b.c"), None, &empty, &empty, &disabled));
         assert_eq!(view.total_tools, 1);
         assert_eq!(view.tools[0].name, "a.b.c");
+    }
+
+    #[test]
+    fn mixed_case_sibling_subgroups_keep_their_own_paths_and_metadata() {
+        let entries = [
+            entry("Foo.x.a", "A"),
+            entry("Foo.x.c", "C"),
+            entry("foo.y.b", "B"),
+            entry("foo.y.d", "D"),
+        ];
+        let summaries = BTreeMap::from([
+            ("Foo.x".to_string(), "Upper branch".to_string()),
+            ("foo.y".to_string(), "Lower branch".to_string()),
+        ]);
+        let empty = BTreeMap::new();
+        let config = no_inline_config();
+
+        let view = level(browse(entries.iter(), Some("foo"), None, &summaries, &empty, &config));
+        let upper = view.subgroups.iter().find(|group| group.path == "Foo.x").expect("Foo.x");
+        let lower = view.subgroups.iter().find(|group| group.path == "foo.y").expect("foo.y");
+        assert_eq!(upper.summary.as_deref(), Some("Upper branch"));
+        assert_eq!(lower.summary.as_deref(), Some("Lower branch"));
+        assert!(!view.subgroups.iter().any(|group| group.path == "Foo.y"));
     }
 
     #[test]

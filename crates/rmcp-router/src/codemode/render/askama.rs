@@ -68,7 +68,7 @@ struct ExecuteResultTemplate<'a> {
 
 /// Default [`OutputRenderer`] backed by compile-time Askama templates.
 ///
-/// Available with `templates` and selected automatically by
+/// Selected automatically by
 /// [`CodeModeBuilder::build`](crate::codemode::CodeModeBuilder::build). Template failures are returned as
 /// [`CodeModeError::Render`]. This stateless value can be cloned and shared freely.
 #[derive(Debug, Default, Clone, Copy)]
