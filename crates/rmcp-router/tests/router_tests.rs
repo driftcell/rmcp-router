@@ -4957,6 +4957,39 @@ mod hybrid_retrieval_tests {
         assert_eq!(recorded.as_slice(), &[(2, 2), (2, 2), (2, 2)]);
     }
 
+    #[tokio::test]
+    async fn hybrid_search_dense_recall_total_is_limit_independent() {
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let cm = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(embedder)
+            .hybrid_search(
+                HybridSearchConfig::builder()
+                    .stage1_candidates(2)
+                    .min_vector_similarity(-1.0)
+                    .build(),
+            )
+            .try_build_async()
+            .await
+            .expect("hybrid build");
+
+        for limit in [1, 2, 3] {
+            let outcome = cm
+                .catalog()
+                .searcher
+                .search(&SearchQuery {
+                    query: Some("帮我扣款".into()),
+                    limit: Some(limit),
+                    ..SearchQuery::default()
+                })
+                .await
+                .expect("dense search");
+            assert_eq!(outcome.hits.len(), limit.min(2));
+            assert_eq!(outcome.total_matched, 2);
+        }
+    }
+
     #[test]
     fn hybrid_search_tool_annotations_reflect_backend_capabilities() {
         let local =

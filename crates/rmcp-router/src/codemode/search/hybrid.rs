@@ -712,7 +712,6 @@ impl HybridSearcher {
         candidate_indices: &[usize],
         trimmed_query: &str,
         query_vec: Option<&[f32]>,
-        limit: usize,
     ) -> Vec<(usize, f64)> {
         let bm25_ranked = self.bm25.score_candidates(candidate_indices, trimmed_query);
 
@@ -737,8 +736,7 @@ impl HybridSearcher {
             b.1.total_cmp(&a.1)
                 .then_with(|| self.bm25.entry_js_path(a.0).cmp(self.bm25.entry_js_path(b.0)))
         });
-        let vec_cap = self.config.stage1_candidates.max(limit);
-        vec_ranked.truncate(vec_cap);
+        vec_ranked.truncate(self.config.stage1_candidates);
 
         let rrf_k = if self.config.rrf_k.is_finite() { self.config.rrf_k.max(1.0) } else { 60.0 };
         let bm25_w = if self.config.bm25_weight.is_finite() {
@@ -811,8 +809,7 @@ impl AsyncToolSearcher for HybridSearcher {
 
             let limit = self.bm25.clamped_limit(query.limit);
             let query_vec = self.embed_query(trimmed_q).await?;
-            let stage1 =
-                self.stage1_rank(&candidate_indices, trimmed_q, query_vec.as_deref(), limit);
+            let stage1 = self.stage1_rank(&candidate_indices, trimmed_q, query_vec.as_deref());
             let stage1_len = stage1.len();
 
             let (final_ranked, total_matched) =
