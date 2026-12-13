@@ -969,7 +969,6 @@ impl<S> CodeModeBuilder<S> {
     /// structural errors, or [`CodeModeError::Search`] if an [`Embedder`] was configured (which
     /// requires [`Self::try_build_async`]) or a custom searcher was combined with an embedder or
     /// reranker.
-    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
     pub fn try_build(mut self) -> Result<CodeMode<S>, CodeModeError>
     where
         S: MaybeSend + Sync + 'static,
@@ -987,6 +986,7 @@ impl<S> CodeModeBuilder<S> {
         }
 
         let config = self.validate_config()?;
+        #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let catalog = if let Some(reranker) = self.reranker.take() {
             Arc::new(Catalog::from_manifest_with_reranker(
                 self.inner.manifest(),
@@ -1042,7 +1042,6 @@ impl<S> CodeModeBuilder<S> {
     /// Returns [`CodeModeError::Validation`] for structural catalog errors or
     /// [`CodeModeError::Search`] if startup embedding fails or a custom searcher is combined with
     /// an embedder or reranker.
-    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
     pub async fn try_build_async(mut self) -> Result<CodeMode<S>, CodeModeError>
     where
         S: MaybeSend + Sync + 'static,
@@ -1054,6 +1053,7 @@ impl<S> CodeModeBuilder<S> {
         }
 
         let config = self.validate_config()?;
+        #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let catalog = if let Some(custom) = self.custom_searcher.take() {
             Arc::new(Catalog::from_manifest_with_async_searcher(
                 self.inner.manifest(),

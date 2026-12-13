@@ -633,11 +633,15 @@ impl HybridSearcher {
         if stage1.is_empty() {
             return Ok(None);
         }
-        let cand_count = self.config.stage1_candidates.max(limit).min(stage1.len());
+        let cand_count = self.config.stage1_candidates.min(stage1.len());
+        if cand_count == 0 {
+            return Ok(Some(Vec::new()));
+        }
         let candidates = &stage1[..cand_count];
         let docs: Vec<&str> =
             candidates.iter().map(|(doc_idx, _)| self.documents[*doc_idx].as_str()).collect();
-        let fut = reranker.rerank(query, &docs, limit);
+        let top_n = limit.min(cand_count);
+        let fut = reranker.rerank(query, &docs, top_n);
         let raw_res = match self.config.query_timeout {
             Some(dur) => match tokio::time::timeout(dur, fut).await {
                 Ok(res) => res,
@@ -702,7 +706,6 @@ impl HybridSearcher {
             .map(|(cand_idx, score)| (candidates[cand_idx].0, cand_idx, score))
             .collect();
         ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
-        ranked.truncate(limit);
         Ok(Some(ranked.into_iter().map(|(doc_idx, _, score)| (doc_idx, score)).collect()))
     }
 
@@ -817,12 +820,8 @@ impl AsyncToolSearcher for HybridSearcher {
             let (final_ranked, total_matched) =
                 match self.rerank_candidates(trimmed_q, &stage1, limit).await? {
                     Some(reranked) => {
-                        let matched = if reranked.len() < limit {
-                            reranked.len()
-                        } else {
-                            stage1_len.max(reranked.len())
-                        };
-                        (reranked, matched)
+                        let accepted = reranked.len();
+                        (reranked.into_iter().take(limit).collect::<Vec<_>>(), accepted)
                     }
                     None => (stage1.into_iter().take(limit).collect(), stage1_len),
                 };

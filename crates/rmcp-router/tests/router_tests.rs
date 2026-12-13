@@ -4900,4 +4900,81 @@ mod hybrid_retrieval_tests {
         assert!(out.hits.is_empty());
         assert_eq!(out.total_matched, 0);
     }
+
+    #[tokio::test]
+    async fn hybrid_search_reranker_budget_and_total_are_limit_independent() {
+        struct BudgetReranker {
+            calls: Arc<std::sync::Mutex<Vec<(usize, usize)>>>,
+        }
+
+        impl Reranker for BudgetReranker {
+            fn rerank<'a>(
+                &'a self,
+                _query: &'a str,
+                documents: &'a [&'a str],
+                top_n: usize,
+            ) -> rmcp_router::BoxFuture<'a, Result<Vec<RerankResult>, CodeModeError>> {
+                self.calls.lock().unwrap().push((documents.len(), top_n));
+                let accepted = usize::from(!documents.is_empty());
+                Box::pin(std::future::ready(Ok(vec![
+                    RerankResult { index: 0, score: 1.0 };
+                    accepted
+                ])))
+            }
+        }
+
+        let mut router: McpRouter<()> = McpRouter::new();
+        for index in 0..10 {
+            let name = format!("tool{index}");
+            router = router.route(
+                format!("group.{name}"),
+                (bare_tool(&name, "common searchable tool"), ok_handler),
+            );
+        }
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cm = router
+            .into_server()
+            .codemode()
+            .reranker(BudgetReranker { calls: Arc::clone(&calls) })
+            .hybrid_search(HybridSearchConfig::builder().stage1_candidates(2).build())
+            .try_build()
+            .expect("reranker-only build");
+
+        for limit in [10, 1, 2] {
+            let outcome = cm
+                .catalog()
+                .searcher
+                .search(&SearchQuery {
+                    query: Some("common".into()),
+                    limit: Some(limit),
+                    ..SearchQuery::default()
+                })
+                .await
+                .expect("search");
+            assert_eq!(outcome.hits.len(), 1);
+            assert_eq!(outcome.total_matched, 1);
+        }
+        let recorded = calls.lock().unwrap();
+        assert_eq!(recorded.as_slice(), &[(2, 2), (2, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn hybrid_search_tool_annotations_reflect_backend_capabilities() {
+        let local =
+            build_three_domain_router().into_server().codemode().try_build().expect("local build");
+        let local_annotations = local.catalog().search_meta_tool.annotations.as_ref().unwrap();
+        assert_eq!(local_annotations.open_world_hint, Some(false));
+
+        let hybrid = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .reranker(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            })
+            .try_build()
+            .expect("hybrid build");
+        let hybrid_annotations = hybrid.catalog().search_meta_tool.annotations.as_ref().unwrap();
+        assert_eq!(hybrid_annotations.open_world_hint, Some(true));
+    }
 }

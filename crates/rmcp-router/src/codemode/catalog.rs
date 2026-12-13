@@ -117,7 +117,12 @@ struct CompiledCatalogParts {
 }
 
 impl CompiledCatalogParts {
-    fn compile(manifest: &RouterManifest, config: &CodeModeConfig, is_hybrid: bool) -> Self {
+    fn compile(
+        manifest: &RouterManifest,
+        config: &CodeModeConfig,
+        is_hybrid: bool,
+        search_open_world: bool,
+    ) -> Self {
         let mut validation_errors = Vec::new();
         if !is_valid_js_identifier(&config.namespace)
             || crate::codemode::schema::sanitize::is_shadowed_global(&config.namespace)
@@ -298,7 +303,7 @@ impl CompiledCatalogParts {
             }
         }
 
-        let search_meta_tool = build_search_meta_tool(config, is_hybrid);
+        let search_meta_tool = build_search_meta_tool(config, is_hybrid, search_open_world);
         let execute_meta_tool = build_execute_meta_tool(config, &code_mode_bindings);
 
         let searchable_tools_count = indexed_tools.len();
@@ -368,7 +373,8 @@ impl Catalog {
         config: &CodeModeConfig,
         custom_searcher: Option<Arc<dyn AsyncToolSearcher>>,
     ) -> Self {
-        let mut parts = CompiledCatalogParts::compile(manifest, config, false);
+        let search_open_world = custom_searcher.is_some();
+        let mut parts = CompiledCatalogParts::compile(manifest, config, false, search_open_world);
         let indexed_tools = std::mem::take(&mut parts.indexed_tools);
         let root_ident = parts.root_ident.clone();
         let searcher: Arc<dyn AsyncToolSearcher> = custom_searcher.unwrap_or_else(|| {
@@ -381,16 +387,16 @@ impl Catalog {
         parts.into_catalog(searcher)
     }
 
-    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
     pub(crate) fn from_manifest_with_reranker(
         manifest: &RouterManifest,
         config: &CodeModeConfig,
         reranker: Arc<dyn Reranker>,
         hybrid_config: HybridSearchConfig,
     ) -> Self {
-        let mut parts = CompiledCatalogParts::compile(manifest, config, true);
+        let mut parts = CompiledCatalogParts::compile(manifest, config, true, true);
         let indexed_tools = std::mem::take(&mut parts.indexed_tools);
         let root_ident = parts.root_ident.clone();
+        #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let searcher: Arc<dyn AsyncToolSearcher> = Arc::new(HybridSearcher::build_with_reranker(
             indexed_tools,
             config.search.clone(),
@@ -402,7 +408,6 @@ impl Catalog {
         parts.into_catalog(searcher)
     }
 
-    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
     pub(crate) async fn from_manifest_hybrid(
         manifest: &RouterManifest,
         config: &CodeModeConfig,
@@ -410,13 +415,14 @@ impl Catalog {
         reranker: Option<Arc<dyn Reranker>>,
         hybrid_config: HybridSearchConfig,
     ) -> Result<Self, CodeModeError> {
-        let mut parts = CompiledCatalogParts::compile(manifest, config, true);
+        let mut parts = CompiledCatalogParts::compile(manifest, config, true, true);
         // Fail fast on structural validation errors before spending embedding API calls.
         if !parts.validation_errors.is_empty() {
             return Err(CodeModeError::Validation(parts.validation_errors));
         }
         let indexed_tools = std::mem::take(&mut parts.indexed_tools);
         let root_ident = parts.root_ident.clone();
+        #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let searcher: Arc<dyn AsyncToolSearcher> = Arc::new(
             HybridSearcher::build_async(
                 indexed_tools,
@@ -484,7 +490,11 @@ impl Catalog {
     }
 }
 
-pub(crate) fn build_search_meta_tool(config: &CodeModeConfig, is_hybrid: bool) -> Tool {
+pub(crate) fn build_search_meta_tool(
+    config: &CodeModeConfig,
+    is_hybrid: bool,
+    open_world: bool,
+) -> Tool {
     let description = config.meta_tools.search_tool_description.clone().unwrap_or_else(|| {
         let mode_hint = if is_hybrid {
             "natural-language or keyword query"
@@ -504,7 +514,7 @@ pub(crate) fn build_search_meta_tool(config: &CodeModeConfig, is_hybrid: bool) -
     annotations.read_only_hint = Some(true);
     annotations.destructive_hint = Some(false);
     annotations.idempotent_hint = Some(true);
-    annotations.open_world_hint = Some(false);
+    annotations.open_world_hint = Some(open_world);
 
     static SEARCH_PARAMS_SCHEMA: OnceLock<Arc<JsonObject>> = OnceLock::new();
     let schema =
