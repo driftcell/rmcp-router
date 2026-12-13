@@ -5,7 +5,7 @@
 //! with progressive tool discovery (`search_tools`) and sandboxed JavaScript execution
 //! (`execute_code`).
 //!
-//! Its [`Catalog`] is compiled **synchronously** from [`McpServer::manifest`] at build time,
+//! Its [`Catalog`] is compiled from [`McpServer::manifest`] at build time,
 //! eliminating lazy `list_tools` fetches, runtime cache locks, and separate exposure/namespace
 //! rule tables.
 
@@ -47,7 +47,8 @@ use crate::codemode::runtime::UnavailableExecutor;
 use crate::codemode::runtime::quickjs::ConcurrencyLimitedQuickJs;
 use crate::codemode::runtime::{CodeExecutor, ExecuteCodeParams, ToolInvokeError, ToolInvoker};
 use crate::codemode::search::{
-    SearchHit, SearchOutcome, SearchQuery, SearchToolsParams, ToolSearcher,
+    AsyncToolSearcher, Embedder, HybridSearchConfig, Reranker, SearchHit, SearchOutcome,
+    SearchQuery, SearchToolsParams, SyncToolSearcherAdapter, ToolSearcher,
 };
 use crate::{McpServer, RouterManifest};
 
@@ -125,8 +126,8 @@ impl<S> CodeMode<S> {
         Self::builder(server).build()
     }
 
-    /// Starts a [`CodeModeBuilder`] for customizing search, execution limits, policy guards,
-    /// meta-tool names, or output rendering.
+    /// Starts a [`CodeModeBuilder`] for customizing search, hybrid retrieval, execution limits,
+    /// policy guards, meta-tool names, or output rendering.
     #[must_use]
     pub fn builder(server: McpServer<S>) -> CodeModeBuilder<S> {
         CodeModeBuilder::new(server)
@@ -150,7 +151,7 @@ impl<S> CodeMode<S> {
         &self.config
     }
 
-    /// Returns the synchronously compiled [`Catalog`].
+    /// Returns the compiled [`Catalog`].
     #[must_use]
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
@@ -175,9 +176,10 @@ impl<S> CodeMode<S> {
         self.catalog.render_all_dts(&self.config)
     }
 
-    fn handle_search_tools(
+    async fn handle_search_tools(
         &self,
         arguments: Option<Map<String, Value>>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let params: SearchToolsParams = match arguments {
             Some(map) => serde_json::from_value(Value::Object(map)).map_err(|e| {
@@ -202,12 +204,20 @@ impl<S> CodeMode<S> {
         }
 
         let format = params.format.unwrap_or(self.config.search.default_format);
-        let outcome = self.catalog.searcher.search(&SearchQuery {
+        let query = SearchQuery {
             query: params.query,
             group: params.group,
             tools: params.tools,
             limit: params.limit,
-        });
+        };
+        let outcome = tokio::select! {
+            res = self.catalog.searcher.search(&query) => {
+                res.map_err(|e| McpError::internal_error(e.to_string(), None))?
+            }
+            () = context.ct.cancelled() => {
+                return Err(McpError::internal_error("search_tools cancelled", None));
+            }
+        };
         self.render_search_outcome(outcome, format)
     }
 
@@ -733,11 +743,14 @@ type CodeModeLayer<S> = Box<dyn FnOnce(ToolRoute<S>) -> ToolRoute<S>>;
 ///
 /// Group summaries, descriptions, and per-route [`Exposure`] policies are read directly from
 /// the wrapped [`McpServer`]'s [`RouterManifest`]. Use this builder to customize the JS root
-/// namespace, fallback exposure, search/execution/render configs, or plug in custom backends.
+/// namespace, fallback exposure, search/hybrid/execution/render configs, or plug in custom backends.
 pub struct CodeModeBuilder<S = ()> {
     inner: McpServer<S>,
     config: CodeModeConfigBuilder,
-    custom_searcher: Option<Arc<dyn ToolSearcher>>,
+    custom_searcher: Option<Arc<dyn AsyncToolSearcher>>,
+    embedder: Option<Arc<dyn Embedder>>,
+    reranker: Option<Arc<dyn Reranker>>,
+    hybrid_search: HybridSearchConfig,
     executor: Option<Arc<dyn CodeExecutor>>,
     renderer: Option<Arc<dyn OutputRenderer>>,
     layers: Vec<CodeModeLayer<S>>,
@@ -752,6 +765,9 @@ impl<S> CodeModeBuilder<S> {
             inner: server,
             config: CodeModeConfig::builder().inject_instructions(inject_instructions),
             custom_searcher: None,
+            embedder: None,
+            reranker: None,
+            hybrid_search: HybridSearchConfig::default(),
             executor: None,
             renderer: None,
             layers: Vec::new(),
@@ -825,6 +841,13 @@ impl<S> CodeModeBuilder<S> {
         self
     }
 
+    /// Sets the [`HybridSearchConfig`] used when an [`Embedder`] or [`Reranker`] is configured.
+    #[must_use]
+    pub fn hybrid_search(mut self, hybrid_search: HybridSearchConfig) -> Self {
+        self.hybrid_search = hybrid_search;
+        self
+    }
+
     /// Sets the [`ExecutionConfig`].
     #[must_use]
     pub fn execution(mut self, execution: ExecutionConfig) -> Self {
@@ -839,10 +862,44 @@ impl<S> CodeModeBuilder<S> {
         self
     }
 
-    /// Installs a custom search backend instead of the built-in BM25F index.
+    /// Installs a custom synchronous search backend instead of the built-in BM25F index.
+    ///
+    /// Cannot be combined with [`Self::embedder`] or [`Self::reranker`].
     #[must_use]
     pub fn searcher(mut self, searcher: impl ToolSearcher + 'static) -> Self {
+        self.custom_searcher = Some(Arc::new(SyncToolSearcherAdapter(searcher)));
+        self
+    }
+
+    /// Installs a custom asynchronous search backend instead of the built-in BM25F index.
+    ///
+    /// Cannot be combined with [`Self::embedder`] or [`Self::reranker`].
+    #[must_use]
+    pub fn async_searcher(mut self, searcher: impl AsyncToolSearcher + 'static) -> Self {
         self.custom_searcher = Some(Arc::new(searcher));
+        self
+    }
+
+    /// Enables dense vector recall alongside BM25F via Reciprocal Rank Fusion (RRF).
+    ///
+    /// Because tool documents are batch-embedded during catalog construction, builders with an
+    /// embedder must be finalized with [`Self::try_build_async`] or [`Self::build_async`].
+    /// Cannot be combined with [`Self::searcher`] or [`Self::async_searcher`].
+    #[must_use]
+    pub fn embedder(mut self, embedder: impl Embedder + 'static) -> Self {
+        self.embedder = Some(Arc::new(embedder));
+        self
+    }
+
+    /// Enables second-stage reranking over Stage-1 candidates (BM25F alone, or BM25F + dense
+    /// vector RRF when [`Self::embedder`] is also configured).
+    ///
+    /// When configured without an [`Embedder`], this works with both synchronous [`Self::try_build`]
+    /// and asynchronous [`Self::try_build_async`]. Cannot be combined with [`Self::searcher`] or
+    /// [`Self::async_searcher`].
+    #[must_use]
+    pub fn reranker(mut self, reranker: impl Reranker + 'static) -> Self {
+        self.reranker = Some(Arc::new(reranker));
         self
     }
 
@@ -894,7 +951,8 @@ impl<S> CodeModeBuilder<S> {
     /// returning [`CodeMode`].
     ///
     /// # Panics
-    /// Panics if the configuration or compiled catalog contains validation errors.
+    /// Panics if the configuration or compiled catalog contains validation errors, or if an
+    /// [`Embedder`] was configured (use [`Self::build_async`] instead).
     /// Use [`Self::try_build`] for fallible construction.
     #[must_use]
     pub fn build(self) -> CodeMode<S>
@@ -908,12 +966,124 @@ impl<S> CodeModeBuilder<S> {
     ///
     /// # Errors
     /// Returns [`CodeModeError::Validation`] if the configuration or compiled catalog contains
-    /// structural errors.
+    /// structural errors, or [`CodeModeError::Search`] if an [`Embedder`] was configured (which
+    /// requires [`Self::try_build_async`]) or a custom searcher was combined with an embedder or
+    /// reranker.
+    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
     pub fn try_build(mut self) -> Result<CodeMode<S>, CodeModeError>
     where
         S: MaybeSend + Sync + 'static,
     {
-        let config = self.config.build();
+        if self.custom_searcher.is_some() && (self.embedder.is_some() || self.reranker.is_some()) {
+            return Err(CodeModeError::Search(
+                "cannot combine a custom searcher with an embedder or reranker".to_string(),
+            ));
+        }
+        if self.embedder.is_some() {
+            return Err(CodeModeError::Search(
+                "embedder requires async initialization; use CodeModeBuilder::try_build_async() or build_async()"
+                    .to_string(),
+            ));
+        }
+
+        let config = self.validate_config()?;
+        let catalog = if let Some(reranker) = self.reranker.take() {
+            Arc::new(Catalog::from_manifest_with_reranker(
+                self.inner.manifest(),
+                &config,
+                reranker,
+                self.hybrid_search.clone(),
+            ))
+        } else {
+            Arc::new(Catalog::from_manifest_with_async_searcher(
+                self.inner.manifest(),
+                &config,
+                self.custom_searcher.take(),
+            ))
+        };
+
+        self.finish_build(config, catalog)
+    }
+
+    /// Compiles and validates the [`Catalog`] asynchronously (batch-embedding searchable tools
+    /// when an [`Embedder`] is configured), returning [`CodeMode`].
+    ///
+    /// # Panics
+    /// Panics if catalog validation or startup embedding fails. Use [`Self::try_build_async`] for
+    /// fallible construction.
+    pub async fn build_async(self) -> CodeMode<S>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
+        self.try_build_async()
+            .await
+            .unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
+    }
+
+    /// Compiles the [`Catalog`] asynchronously and validates it immediately.
+    ///
+    /// When an [`Embedder`] is configured, structural validation runs first so invalid catalogs
+    /// fail fast before invoking the embedding backend.
+    ///
+    /// # Example
+    ///
+    /// ```rust,ignore
+    /// let codemode = router
+    ///     .try_into_server()?
+    ///     .codemode()
+    ///     .embedder(my_embedder)
+    ///     .reranker(my_reranker)
+    ///     .hybrid_search(HybridSearchConfig::builder().min_vector_similarity(0.25).build())
+    ///     .try_build_async()
+    ///     .await?;
+    /// ```
+    ///
+    /// # Errors
+    /// Returns [`CodeModeError::Validation`] for structural catalog errors or
+    /// [`CodeModeError::Search`] if startup embedding fails or a custom searcher is combined with
+    /// an embedder or reranker.
+    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
+    pub async fn try_build_async(mut self) -> Result<CodeMode<S>, CodeModeError>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
+        if self.custom_searcher.is_some() && (self.embedder.is_some() || self.reranker.is_some()) {
+            return Err(CodeModeError::Search(
+                "cannot combine a custom searcher with an embedder or reranker".to_string(),
+            ));
+        }
+
+        let config = self.validate_config()?;
+        let catalog = if let Some(custom) = self.custom_searcher.take() {
+            Arc::new(Catalog::from_manifest_with_async_searcher(
+                self.inner.manifest(),
+                &config,
+                Some(custom),
+            ))
+        } else if self.embedder.is_some() || self.reranker.is_some() {
+            Arc::new(
+                Catalog::from_manifest_hybrid(
+                    self.inner.manifest(),
+                    &config,
+                    self.embedder.take(),
+                    self.reranker.take(),
+                    self.hybrid_search.clone(),
+                )
+                .await?,
+            )
+        } else {
+            Arc::new(Catalog::from_manifest_with_async_searcher(
+                self.inner.manifest(),
+                &config,
+                None,
+            ))
+        };
+
+        self.finish_build(config, catalog)
+    }
+
+    fn validate_config(&mut self) -> Result<Arc<CodeModeConfig>, CodeModeError> {
+        let config = std::mem::take(&mut self.config).build();
         let limit = config.execution.max_concurrent_executions;
         if limit > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(CodeModeError::Validation(vec![
@@ -923,14 +1093,22 @@ impl<S> CodeModeBuilder<S> {
                 },
             ]));
         }
+        Ok(Arc::new(config))
+    }
+
+    fn finish_build(
+        mut self,
+        config: Arc<CodeModeConfig>,
+        catalog: Arc<Catalog>,
+    ) -> Result<CodeMode<S>, CodeModeError>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         let had_router_overview = self.inner.l0_instructions_injected;
         if had_router_overview {
             self.inner.config.instructions = self.inner.base_instructions.clone();
             self.inner.l0_instructions_injected = false;
         }
-        let config = Arc::new(config);
-        let catalog =
-            Arc::new(Catalog::from_manifest(self.inner.manifest(), &config, self.custom_searcher));
         if had_router_overview
             && !config.meta_tools.append_server_instructions
             && config.inject_instructions
@@ -1053,7 +1231,7 @@ where
         let name = request.name.as_ref();
 
         if name == self.config.meta_tools.search_tool_name {
-            return self.handle_search_tools(request.arguments);
+            return self.handle_search_tools(request.arguments, context).await;
         }
 
         if name == self.config.meta_tools.execute_tool_name {

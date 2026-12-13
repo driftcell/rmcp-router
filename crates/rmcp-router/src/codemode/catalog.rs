@@ -1,6 +1,6 @@
 //! Compiled tool catalogs, generated bindings, and build-time validation.
 //!
-//! A [`Catalog`] is an immutable snapshot compiled synchronously from a [`RouterManifest`] and
+//! A [`Catalog`] is an immutable snapshot compiled from a [`RouterManifest`] and
 //! [`CodeModeConfig`]. [`CodeMode`](crate::codemode::CodeMode) builds it once during
 //! construction, so there is no lazy `list_tools` fetch or runtime lock contention.
 //!
@@ -11,7 +11,8 @@
 //! 2. Collect concise group summaries and full group descriptions directly from
 //!    [`RouterManifest::groups`].
 //! 3. Sanitize dot-separated path segments and build direct tools, code-mode bindings,
-//!    meta-tool declarations, and the BM25F search index.
+//!    meta-tool declarations, and the search index (BM25F by default, or two-stage hybrid
+//!    retrieval when an [`Embedder`] / [`Reranker`] is configured).
 //! 4. Record invalid roots, unreachable exposure, path collisions, and dangling schema references
 //!    in [`Catalog::validation_errors`].
 
@@ -22,13 +23,16 @@ use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 
 use crate::RouterManifest;
 use crate::codemode::config::{CodeModeConfig, Exposure, normalize_group_key};
-use crate::codemode::error::ValidationError;
+use crate::codemode::error::{CodeModeError, ValidationError};
 use crate::codemode::runtime::{ToolBinding, execution_policy_allows};
 use crate::codemode::schema::{
     TsGenOptions, find_dangling_refs, format_annotation_badges, is_valid_js_identifier,
     sanitize_identifier,
 };
-use crate::codemode::search::{Bm25fSearcher, IndexedTool, ToolSearcher};
+use crate::codemode::search::{
+    AsyncToolSearcher, Bm25fSearcher, Embedder, HybridSearchConfig, HybridSearcher, IndexedTool,
+    Reranker, SyncToolSearcherAdapter, ToolSearcher,
+};
 
 /// A single resolved tool entry inside [`Catalog`].
 #[derive(Debug, Clone)]
@@ -85,7 +89,7 @@ pub struct Catalog {
     /// Synthesized `execute_code` meta-tool definition.
     pub execute_meta_tool: Tool,
     /// Search index over `exposure.search == true` tools.
-    pub searcher: Arc<dyn ToolSearcher>,
+    pub searcher: Arc<dyn AsyncToolSearcher>,
     /// Validation errors found during compilation (empty when valid).
     pub validation_errors: Vec<ValidationError>,
     /// Number of tools indexed for search (exposed to search and allowed by execution policy).
@@ -96,20 +100,24 @@ pub struct Catalog {
     listed_tools: OnceLock<Vec<Tool>>,
 }
 
-impl Catalog {
-    /// Compiles a [`RouterManifest`] with `config` and an optional custom [`ToolSearcher`].
-    ///
-    /// Pass `None` as `custom_searcher` to build the default BM25F index over searchable entries,
-    /// or `Some(searcher)` to plug in a prepared backend.
-    ///
-    /// Validation problems are collected in [`Catalog::validation_errors`] rather than silently
-    /// repaired.
-    #[must_use]
-    pub fn from_manifest(
-        manifest: &RouterManifest,
-        config: &CodeModeConfig,
-        custom_searcher: Option<Arc<dyn ToolSearcher>>,
-    ) -> Self {
+struct CompiledCatalogParts {
+    entries: HashMap<String, CatalogEntry>,
+    direct_tools: Vec<Tool>,
+    code_mode_bindings: Vec<ToolBinding>,
+    group_summaries: BTreeMap<String, String>,
+    group_descriptions: BTreeMap<String, String>,
+    top_level_groups: BTreeMap<String, usize>,
+    search_meta_tool: Tool,
+    execute_meta_tool: Tool,
+    validation_errors: Vec<ValidationError>,
+    searchable_tools_count: usize,
+    available_groups: Vec<String>,
+    indexed_tools: Vec<IndexedTool>,
+    root_ident: String,
+}
+
+impl CompiledCatalogParts {
+    fn compile(manifest: &RouterManifest, config: &CodeModeConfig, is_hybrid: bool) -> Self {
         let mut validation_errors = Vec::new();
         if !is_valid_js_identifier(&config.namespace)
             || crate::codemode::schema::sanitize::is_shadowed_global(&config.namespace)
@@ -290,14 +298,11 @@ impl Catalog {
             }
         }
 
-        let search_meta_tool = build_search_meta_tool(config);
+        let search_meta_tool = build_search_meta_tool(config, is_hybrid);
         let execute_meta_tool = build_execute_meta_tool(config, &code_mode_bindings);
 
         let searchable_tools_count = indexed_tools.len();
         let available_groups: Vec<String> = top_level_groups.keys().cloned().collect();
-        let searcher: Arc<dyn ToolSearcher> = custom_searcher.unwrap_or_else(|| {
-            Arc::new(Bm25fSearcher::build(indexed_tools, config.search.clone(), root_ident))
-        });
 
         Self {
             entries,
@@ -308,12 +313,123 @@ impl Catalog {
             top_level_groups,
             search_meta_tool,
             execute_meta_tool,
-            searcher,
             validation_errors,
             searchable_tools_count,
             available_groups,
+            indexed_tools,
+            root_ident,
+        }
+    }
+
+    fn into_catalog(self, searcher: Arc<dyn AsyncToolSearcher>) -> Catalog {
+        Catalog {
+            entries: self.entries,
+            direct_tools: self.direct_tools,
+            code_mode_bindings: self.code_mode_bindings,
+            group_summaries: self.group_summaries,
+            group_descriptions: self.group_descriptions,
+            top_level_groups: self.top_level_groups,
+            search_meta_tool: self.search_meta_tool,
+            execute_meta_tool: self.execute_meta_tool,
+            searcher,
+            validation_errors: self.validation_errors,
+            searchable_tools_count: self.searchable_tools_count,
+            available_groups: self.available_groups,
             listed_tools: OnceLock::new(),
         }
+    }
+}
+
+impl Catalog {
+    /// Compiles a [`RouterManifest`] with `config` and an optional custom synchronous [`ToolSearcher`].
+    ///
+    /// Pass `None` as `custom_searcher` to build the default BM25F index over searchable entries,
+    /// or `Some(searcher)` to plug in a prepared backend.
+    ///
+    /// Validation problems are collected in [`Catalog::validation_errors`] rather than silently
+    /// repaired.
+    #[must_use]
+    pub fn from_manifest(
+        manifest: &RouterManifest,
+        config: &CodeModeConfig,
+        custom_searcher: Option<Arc<dyn ToolSearcher>>,
+    ) -> Self {
+        let async_searcher = custom_searcher
+            .map(|s| Arc::new(SyncToolSearcherAdapter(s)) as Arc<dyn AsyncToolSearcher>);
+        Self::from_manifest_with_async_searcher(manifest, config, async_searcher)
+    }
+
+    /// Compiles a [`RouterManifest`] with `config` and an optional custom [`AsyncToolSearcher`].
+    ///
+    /// Pass `None` as `custom_searcher` to build the default BM25F index over searchable entries.
+    #[must_use]
+    pub fn from_manifest_with_async_searcher(
+        manifest: &RouterManifest,
+        config: &CodeModeConfig,
+        custom_searcher: Option<Arc<dyn AsyncToolSearcher>>,
+    ) -> Self {
+        let mut parts = CompiledCatalogParts::compile(manifest, config, false);
+        let indexed_tools = std::mem::take(&mut parts.indexed_tools);
+        let root_ident = parts.root_ident.clone();
+        let searcher: Arc<dyn AsyncToolSearcher> = custom_searcher.unwrap_or_else(|| {
+            Arc::new(SyncToolSearcherAdapter(Bm25fSearcher::build(
+                indexed_tools,
+                config.search.clone(),
+                root_ident,
+            )))
+        });
+        parts.into_catalog(searcher)
+    }
+
+    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
+    pub(crate) fn from_manifest_with_reranker(
+        manifest: &RouterManifest,
+        config: &CodeModeConfig,
+        reranker: Arc<dyn Reranker>,
+        hybrid_config: HybridSearchConfig,
+    ) -> Self {
+        let mut parts = CompiledCatalogParts::compile(manifest, config, true);
+        let indexed_tools = std::mem::take(&mut parts.indexed_tools);
+        let root_ident = parts.root_ident.clone();
+        let searcher: Arc<dyn AsyncToolSearcher> = Arc::new(HybridSearcher::build_with_reranker(
+            indexed_tools,
+            config.search.clone(),
+            root_ident,
+            &parts.group_summaries,
+            reranker,
+            hybrid_config,
+        ));
+        parts.into_catalog(searcher)
+    }
+
+    #[cfg_attr(feature = "local", allow(clippy::arc_with_non_send_sync))]
+    pub(crate) async fn from_manifest_hybrid(
+        manifest: &RouterManifest,
+        config: &CodeModeConfig,
+        embedder: Option<Arc<dyn Embedder>>,
+        reranker: Option<Arc<dyn Reranker>>,
+        hybrid_config: HybridSearchConfig,
+    ) -> Result<Self, CodeModeError> {
+        let mut parts = CompiledCatalogParts::compile(manifest, config, true);
+        // Fail fast on structural validation errors before spending embedding API calls.
+        if !parts.validation_errors.is_empty() {
+            return Err(CodeModeError::Validation(parts.validation_errors));
+        }
+        let indexed_tools = std::mem::take(&mut parts.indexed_tools);
+        let root_ident = parts.root_ident.clone();
+        let searcher: Arc<dyn AsyncToolSearcher> = Arc::new(
+            HybridSearcher::build_async(
+                indexed_tools,
+                config.search.clone(),
+                root_ident,
+                &parts.group_summaries,
+                embedder,
+                reranker,
+                hybrid_config,
+            )
+            .await?,
+        );
+        Ok(parts.into_catalog(searcher))
     }
 
     /// Generates declarations for original MCP `mcp_names` present in this snapshot.
@@ -368,10 +484,15 @@ impl Catalog {
     }
 }
 
-pub(crate) fn build_search_meta_tool(config: &CodeModeConfig) -> Tool {
+pub(crate) fn build_search_meta_tool(config: &CodeModeConfig, is_hybrid: bool) -> Tool {
     let description = config.meta_tools.search_tool_description.clone().unwrap_or_else(|| {
+        let mode_hint = if is_hybrid {
+            "natural-language or keyword query"
+        } else {
+            "keyword (BM25F)"
+        };
         format!(
-            "Search available tools by keyword (BM25F), group glob, or exact tool names. \
+            "Search available tools by {mode_hint}, group glob, or exact tool names. \
              Omit query to browse groups and tools, optionally passing group to drill down. \
              Provide query to search; pass format: \"detailed\" to retrieve full TypeScript declarations under `{}`.",
             config.namespace

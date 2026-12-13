@@ -7,6 +7,7 @@
 //! | Router compilation or separator failure | [`CodeModeError::Router`] wrapping [`crate::RouterError`] |
 //! | Invalid catalog structure | [`CodeModeError::Validation`] containing [`ValidationError`] values |
 //! | Schema conversion in a custom flow | [`CodeModeError::Schema`] |
+//! | Search / embedding / reranking backend failure | [`CodeModeError::Search`], mapped by the server to an internal MCP error |
 //! | Renderer failure | [`CodeModeError::Render`], mapped by the server to an internal MCP error |
 //! | Inner MCP list/fetch failure during explicit validation | [`CodeModeError::Mcp`] |
 //! | Script timeout, policy denial, tool failure, and similar expected execution outcomes | [`ExecuteOutput::error`](crate::codemode::ExecuteOutput::error) with [`ExecutionErrorKind`] |
@@ -53,6 +54,10 @@ pub enum CodeModeError {
         /// Human-readable error message.
         message: String,
     },
+
+    /// A search, embedding, or reranking backend failed during index construction or live search.
+    #[error("search backend error: {0}")]
+    Search(String),
 
     /// An [`OutputRenderer`](crate::codemode::OutputRenderer) could not produce agent-facing text.
     ///
