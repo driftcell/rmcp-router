@@ -997,7 +997,7 @@ impl<S> CodeModeBuilder<S> {
                 &config,
                 reranker,
                 self.hybrid_search.clone(),
-            ))
+            )?)
         } else {
             Arc::new(Catalog::from_manifest_with_async_searcher(
                 self.inner.manifest(),

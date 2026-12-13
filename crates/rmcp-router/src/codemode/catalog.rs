@@ -392,7 +392,7 @@ impl Catalog {
         config: &CodeModeConfig,
         reranker: Arc<dyn Reranker>,
         hybrid_config: HybridSearchConfig,
-    ) -> Self {
+    ) -> Result<Self, CodeModeError> {
         let mut parts = CompiledCatalogParts::compile(manifest, config, true, true);
         let indexed_tools = std::mem::take(&mut parts.indexed_tools);
         let root_ident = parts.root_ident.clone();
@@ -404,8 +404,8 @@ impl Catalog {
             &parts.group_summaries,
             reranker,
             hybrid_config,
-        ));
-        parts.into_catalog(searcher)
+        )?);
+        Ok(parts.into_catalog(searcher))
     }
 
     pub(crate) async fn from_manifest_hybrid(

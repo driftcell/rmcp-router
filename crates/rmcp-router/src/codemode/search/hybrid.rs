@@ -434,12 +434,7 @@ impl HybridSearchConfig {
     }
 
     fn is_pure_vector(&self) -> bool {
-        match self.recall_mode {
-            RecallMode::VectorOnly => true,
-            RecallMode::Hybrid { bm25_weight, vector_weight, .. } => {
-                bm25_weight == 0.0 && vector_weight.is_finite() && vector_weight > 0.0
-            }
-        }
+        matches!(self.recall_mode, RecallMode::VectorOnly)
     }
 }
 
@@ -675,7 +670,10 @@ pub struct HybridSearcher {
 impl HybridSearcher {
     /// Builds a synchronous two-stage searcher using [`Bm25fSearcher`] for Stage 1 and
     /// `reranker` for Stage 2 (no startup embedding required).
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns [`CodeModeError::Search`] if `hybrid_config` requires an [`Embedder`] or has
+    /// invalid recall weights.
     pub fn build_with_reranker(
         entries: Vec<IndexedTool>,
         search_config: SearchConfig,
@@ -683,18 +681,19 @@ impl HybridSearcher {
         group_summaries: &BTreeMap<String, String>,
         reranker: Arc<dyn Reranker>,
         hybrid_config: HybridSearchConfig,
-    ) -> Self {
+    ) -> Result<Self, CodeModeError> {
+        hybrid_config.validate(false)?;
         let documents =
             build_documents(&entries, group_summaries, hybrid_config.max_document_chars);
         let bm25 = Bm25fSearcher::build(entries, search_config, root_namespace);
-        Self {
+        Ok(Self {
             bm25,
             documents,
             embedder: None,
             vector_index: None,
             reranker: Some(reranker),
             config: hybrid_config,
-        }
+        })
     }
 
     /// Builds a hybrid or pure-vector searcher asynchronously, batch-embedding all searchable

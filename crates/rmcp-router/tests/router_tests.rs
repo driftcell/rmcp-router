@@ -5085,6 +5085,39 @@ mod hybrid_retrieval_tests {
     }
 
     #[tokio::test]
+    async fn hybrid_zero_bm25_weight_preserves_rrf_scoring() {
+        let (embedder, _, _) = SemanticMockEmbedder::new();
+        let cm = build_three_domain_router()
+            .into_server()
+            .codemode()
+            .embedder(embedder)
+            .hybrid_search(
+                HybridSearchConfig::builder()
+                    .bm25_weight(0.0)
+                    .vector_weight(2.0)
+                    .rrf_k(60.0)
+                    .min_vector_similarity(-1.0)
+                    .build(),
+            )
+            .try_build_async()
+            .await
+            .expect("zero-lexical-weight hybrid build");
+
+        let outcome = cm
+            .catalog()
+            .searcher
+            .search(&SearchQuery {
+                query: Some("帮我扣款".into()),
+                limit: Some(1),
+                ..SearchQuery::default()
+            })
+            .await
+            .expect("hybrid search");
+        assert_eq!(outcome.hits.len(), 1);
+        assert!((outcome.hits[0].score - 2.0 / 61.0).abs() < 1e-6);
+    }
+
+    #[tokio::test]
     async fn hybrid_search_validates_invalid_recall_modes_at_build_time() {
         // VectorOnly without an Embedder must fail fast on try_build (reranker-only).
         let err = build_three_domain_router()
@@ -5114,6 +5147,37 @@ mod hybrid_retrieval_tests {
             .err()
             .expect("vector_only without embedder must fail async");
         assert!(matches!(err_async, CodeModeError::Search(msg) if msg.contains("VectorOnly")));
+
+        use rmcp_router::codemode::{HybridSearcher, SearchConfig};
+        use std::collections::BTreeMap;
+
+        let direct_err = HybridSearcher::build_with_reranker(
+            Vec::new(),
+            SearchConfig::default(),
+            "tools",
+            &BTreeMap::new(),
+            Arc::new(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            HybridSearchConfig::vector_only(),
+        )
+        .err()
+        .expect("public synchronous constructor must validate vector-only mode");
+        assert!(matches!(direct_err, CodeModeError::Search(msg) if msg.contains("VectorOnly")));
+
+        let default_hybrid = HybridSearcher::build_with_reranker(
+            Vec::new(),
+            SearchConfig::default(),
+            "tools",
+            &BTreeMap::new(),
+            Arc::new(PromotingReranker {
+                target_substring: "db.backup".into(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            HybridSearchConfig::default(),
+        );
+        assert!(default_hybrid.is_ok());
 
         // Both hybrid weights zero must fail fast.
         let (embedder, _, _) = SemanticMockEmbedder::new();
