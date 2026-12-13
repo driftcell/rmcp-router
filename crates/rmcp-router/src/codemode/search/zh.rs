@@ -74,6 +74,16 @@ fn segment_with_overlay<'a>(
     jieba: &Jieba,
     search_mode: bool,
 ) -> Vec<&'a str> {
+    // Baseline Jieba segmentation gives the byte length of the dictionary token at each start
+    // offset so a shorter domain keyword (e.g. "数据") never splits a longer valid compound
+    // (e.g. "数据库").
+    let mut baseline_lens: HashMap<usize, usize> = HashMap::new();
+    let mut offset = 0usize;
+    for token in jieba.cut(run, true) {
+        baseline_lens.insert(offset, token.word.len());
+        offset += token.word.len();
+    }
+
     let mut out = Vec::new();
     let mut seg_start = 0usize;
     let mut i = 0usize;
@@ -83,8 +93,12 @@ fn segment_with_overlay<'a>(
             Some(ch) => ch,
             None => break,
         };
+        let jieba_len = baseline_lens.get(&i).copied().unwrap_or(0);
         let matched_len = domain_index.get(&ch).and_then(|bucket| {
-            bucket.iter().find(|word| run[i..].starts_with(word.as_str())).map(String::len)
+            bucket
+                .iter()
+                .find(|word| word.len() > jieba_len && run[i..].starts_with(word.as_str()))
+                .map(String::len)
         });
 
         if let Some(len) = matched_len {

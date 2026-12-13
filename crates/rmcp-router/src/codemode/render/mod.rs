@@ -1,7 +1,7 @@
 //! Agent-facing text rendering for search and execution results.
 //!
-//! With `templates`, `AskamaRenderer` is the default and uses compile-time checked templates.
-//! [`PlainTextRenderer`] is always available and is the fallback without that feature. Install a
+//! [`AskamaRenderer`] is the default and uses compile-time checked Askama templates.
+//! [`PlainTextRenderer`] is also available as a lightweight alternative. Install a
 //! custom [`OutputRenderer`] with [`CodeModeBuilder::renderer`](crate::codemode::CodeModeBuilder::renderer)
 //! when the client needs a different text contract.
 //!
@@ -297,8 +297,7 @@ fn render_browse_plain(view: &BrowseToolsView) -> Result<String, CodeModeError> 
 
 /// Lightweight plain-text renderer available in every feature combination.
 ///
-/// It is the default without `templates` and can also be selected explicitly in an all-features
-/// build. Detailed search results are wrapped in a TypeScript code fence; execution results and
+/// It can be selected explicitly via [`CodeModeBuilder::renderer`](crate::codemode::CodeModeBuilder::renderer). Detailed search results are wrapped in a TypeScript code fence; execution results and
 /// errors include captured logs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PlainTextRenderer;

@@ -86,9 +86,8 @@
 //! # let _ = tokenizer;
 //! ```
 //!
-//! The Chinese fields are inert without `search-zh`. Up to eight normalized custom domain-word
-//! sets are cached process-wide, so rebuilding request catalogs does not repeatedly construct
-//! the same dictionary.
+//! The Chinese fields are inert without `search-zh`. A single base Jieba dictionary is shared
+//! process-wide, with per-router domain words applied as a lightweight longest-match overlay.
 //!
 //! # Custom backends
 //!

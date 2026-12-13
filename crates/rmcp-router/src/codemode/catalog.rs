@@ -239,7 +239,9 @@ impl Catalog {
                 direct_tools.push(tool.clone());
             }
 
-            if exposure.code_mode {
+            if exposure.code_mode
+                && execution_policy_allows(tool.annotations.as_ref(), &config.execution)
+            {
                 code_mode_bindings.push(ToolBinding {
                     mcp_name: tool.name.to_string(),
                     path_segments: path_segments.clone(),
@@ -333,7 +335,10 @@ impl Catalog {
         let mut names: Vec<String> = self
             .entries
             .values()
-            .filter(|e| e.exposure.code_mode)
+            .filter(|e| {
+                e.exposure.code_mode
+                    && execution_policy_allows(e.tool.annotations.as_ref(), &config.execution)
+            })
             .map(|e| e.tool.name.to_string())
             .collect();
         names.sort();

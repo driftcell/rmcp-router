@@ -173,10 +173,6 @@ impl<S> McpRouter<S> {
     ///
     /// Leaf tool annotations always take precedence per-field; parent defaults only fill `None` fields.
     pub fn annotations(mut self, annotations: ToolAnnotations) -> Self {
-        for entry in self.routes.values_mut() {
-            entry.route.attr.annotations =
-                merge_annotations(Some(&annotations), entry.route.attr.annotations.take());
-        }
         self.groups.entry(Vec::new()).or_default().default_annotations = Some(annotations);
         self
     }
@@ -186,11 +182,6 @@ impl<S> McpRouter<S> {
     /// Leaf tool exposure (`#[tool_fn(exposure = ...)]`) and closer child groups take precedence.
     pub fn exposure(mut self, exposure: Exposure) -> Self {
         self.groups.entry(Vec::new()).or_default().default_exposure = Some(exposure);
-        for entry in self.routes.values_mut() {
-            if entry.exposure.is_none() {
-                entry.exposure = Some(exposure);
-            }
-        }
         self
     }
 
@@ -271,8 +262,8 @@ impl<S> McpRouter<S> {
                     segments: path.clone(),
                     summary: meta.summary.clone(),
                     description: meta.description.clone(),
-                    default_annotations: meta.default_annotations.clone(),
-                    default_exposure: meta.default_exposure,
+                    default_annotations: self.resolve_group_annotations(path),
+                    default_exposure: self.resolve_group_exposure(path),
                     tool_count,
                 }
             })
@@ -284,11 +275,12 @@ impl<S> McpRouter<S> {
             let path = segments.join(sep);
             let mut tool = entry.route.attr.clone();
             tool.name = Cow::Owned(path.clone());
+            tool.annotations = self.resolve_route_annotations(segments, tool.annotations);
             let info = RouteInfo {
                 path: path.clone(),
                 segments: segments.clone(),
                 tool,
-                exposure: entry.exposure,
+                exposure: self.resolve_route_exposure(segments, entry.exposure),
                 search_keywords: entry.search_keywords.clone(),
             };
             if self.config.conflict_policy == ConflictPolicy::Overwrite
@@ -379,14 +371,12 @@ impl<S> McpRouter<S> {
         R: IntoRouterRoute<S, M>,
     {
         let segments = parse_segments(name.as_ref())?;
-        let mut normalized = route.into_router_route();
-        self.apply_root_annotations(&mut normalized.route);
-        let exposure = normalized.exposure.or_else(|| self.root_exposure());
+        let normalized = route.into_router_route();
         self.insert_route(
             segments,
             RouteEntry {
                 route: normalized.route,
-                exposure,
+                exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
             },
         )?;
@@ -412,15 +402,13 @@ impl<S> McpRouter<S> {
     where
         R: IntoRouterRoute<S, M>,
     {
-        let mut normalized = route.into_router_route();
+        let normalized = route.into_router_route();
         let segments = parse_segments(normalized.route.attr.name.as_ref())?;
-        self.apply_root_annotations(&mut normalized.route);
-        let exposure = normalized.exposure.or_else(|| self.root_exposure());
         self.insert_route(
             segments,
             RouteEntry {
                 route: normalized.route,
-                exposure,
+                exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
             },
         )?;
@@ -474,8 +462,6 @@ impl<S> McpRouter<S> {
         sub: McpRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
 
         for (sub_group_path, meta) in sub.groups {
             let mut full_group_path = prefix_segs.clone();
@@ -487,22 +473,14 @@ impl<S> McpRouter<S> {
             if meta.description.is_some() {
                 entry.description = meta.description;
             }
-            let incoming_ann = merge_annotations(root_ann.as_ref(), meta.default_annotations);
             entry.default_annotations =
-                merge_annotations(entry.default_annotations.as_ref(), incoming_ann);
-            entry.default_exposure = meta.default_exposure.or(entry.default_exposure).or(root_exp);
+                merge_annotations(entry.default_annotations.as_ref(), meta.default_annotations);
+            entry.default_exposure = meta.default_exposure.or(entry.default_exposure);
         }
 
-        for (sub_path, mut entry) in sub.routes {
+        for (sub_path, entry) in sub.routes {
             let mut full_path = prefix_segs.clone();
             full_path.extend(sub_path);
-            if let Some(ref ann) = root_ann {
-                entry.route.attr.annotations =
-                    merge_annotations(Some(ann), entry.route.attr.annotations);
-            }
-            if entry.exposure.is_none() {
-                entry.exposure = root_exp;
-            }
             self.insert_route(full_path, entry)?;
         }
 
@@ -528,10 +506,12 @@ impl<S> McpRouter<S> {
 
     /// Fallible variant of [`Self::merge`].
     pub fn try_merge(mut self, other: McpRouter<S>) -> Result<Self, RouterError> {
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
+        let other_root_ann =
+            other.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
+        let other_root_exp = other.groups.get(&Vec::new()).and_then(|g| g.default_exposure);
 
         for (group_path, meta) in other.groups {
+            let is_root = group_path.is_empty();
             let entry = self.groups.entry(group_path).or_default();
             if entry.summary.is_none() {
                 entry.summary = meta.summary;
@@ -539,21 +519,32 @@ impl<S> McpRouter<S> {
             if entry.description.is_none() {
                 entry.description = meta.description;
             }
-            if entry.default_annotations.is_none() {
-                entry.default_annotations = meta.default_annotations;
-            }
-            if entry.default_exposure.is_none() {
-                entry.default_exposure = meta.default_exposure;
+            if is_root {
+                if entry.default_annotations.is_none() {
+                    entry.default_annotations = meta.default_annotations;
+                }
+                if entry.default_exposure.is_none() {
+                    entry.default_exposure = meta.default_exposure;
+                }
+            } else {
+                let effective_ann =
+                    merge_annotations(other_root_ann.as_ref(), meta.default_annotations);
+                if entry.default_annotations.is_none() {
+                    entry.default_annotations = effective_ann;
+                }
+                if entry.default_exposure.is_none() {
+                    entry.default_exposure = meta.default_exposure.or(other_root_exp);
+                }
             }
         }
 
         for (path, mut entry) in other.routes {
-            if let Some(ref ann) = root_ann {
+            if let Some(ref ann) = other_root_ann {
                 entry.route.attr.annotations =
                     merge_annotations(Some(ann), entry.route.attr.annotations);
             }
             if entry.exposure.is_none() {
-                entry.exposure = root_exp;
+                entry.exposure = other_root_exp;
             }
             self.insert_route(path, entry)?;
         }
@@ -585,36 +576,61 @@ impl<S> McpRouter<S> {
         router: ToolRouter<S>,
     ) -> Result<Self, RouterError> {
         let prefix_segs = parse_segments(prefix.as_ref())?;
-        let root_ann = self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.clone());
-        let root_exp = self.root_exposure();
 
-        for mut route in router {
+        for route in router {
             let tool_segs = parse_segments(route.attr.name.as_ref())?;
             let mut full_path = prefix_segs.clone();
             full_path.extend(tool_segs);
-            if let Some(ref ann) = root_ann {
-                route.attr.annotations = merge_annotations(Some(ann), route.attr.annotations);
-            }
             self.insert_route(
                 full_path,
-                RouteEntry { route, exposure: root_exp, search_keywords: Vec::new() },
+                RouteEntry { route, exposure: None, search_keywords: Vec::new() },
             )?;
         }
 
         Ok(self)
     }
 
-    fn root_exposure(&self) -> Option<Exposure> {
-        self.groups.get(&Vec::new()).and_then(|g| g.default_exposure)
+    fn resolve_group_exposure(&self, group_path: &[String]) -> Option<Exposure> {
+        for len in (0..=group_path.len()).rev() {
+            if let Some(exp) = self.groups.get(&group_path[..len]).and_then(|g| g.default_exposure)
+            {
+                return Some(exp);
+            }
+        }
+        None
     }
 
-    fn apply_root_annotations(&self, route: &mut ToolRoute<S>) {
-        if let Some(root_ann) =
-            self.groups.get(&Vec::new()).and_then(|g| g.default_annotations.as_ref())
-        {
-            route.attr.annotations =
-                merge_annotations(Some(root_ann), route.attr.annotations.take());
+    fn resolve_group_annotations(&self, group_path: &[String]) -> Option<ToolAnnotations> {
+        let mut acc: Option<ToolAnnotations> = None;
+        for len in 0..=group_path.len() {
+            if let Some(ann) =
+                self.groups.get(&group_path[..len]).and_then(|g| g.default_annotations.clone())
+            {
+                acc = merge_annotations(acc.as_ref(), Some(ann));
+            }
         }
+        acc
+    }
+
+    fn resolve_route_exposure(
+        &self,
+        route_path: &[String],
+        explicit: Option<Exposure>,
+    ) -> Option<Exposure> {
+        explicit.or_else(|| {
+            let parent = &route_path[..route_path.len().saturating_sub(1)];
+            self.resolve_group_exposure(parent)
+        })
+    }
+
+    fn resolve_route_annotations(
+        &self,
+        route_path: &[String],
+        leaf: Option<ToolAnnotations>,
+    ) -> Option<ToolAnnotations> {
+        let parent = &route_path[..route_path.len().saturating_sub(1)];
+        let group_ann = self.resolve_group_annotations(parent);
+        merge_annotations(group_ann.as_ref(), leaf)
     }
 
     fn insert_route(&mut self, path: Vec<String>, entry: RouteEntry<S>) -> Result<(), RouterError> {
@@ -892,6 +908,20 @@ where
         let mut out = ToolRouter::new();
         let mut seen: HashMap<String, ()> = HashMap::new();
 
+        let groups = self.groups;
+        let resolve_ann = |route_path: &[String], leaf: Option<ToolAnnotations>| {
+            let parent = &route_path[..route_path.len().saturating_sub(1)];
+            let mut acc: Option<ToolAnnotations> = None;
+            for len in 0..=parent.len() {
+                if let Some(ann) =
+                    groups.get(&parent[..len]).and_then(|g| g.default_annotations.clone())
+                {
+                    acc = merge_annotations(acc.as_ref(), Some(ann));
+                }
+            }
+            merge_annotations(acc.as_ref(), leaf)
+        };
+
         for (segments, mut entry) in self.routes {
             let full_name = segments.join(sep);
             if full_name.len() > MAX_TOOL_NAME_LEN {
@@ -902,6 +932,8 @@ where
             }
             seen.insert(full_name.clone(), ());
             entry.route.attr.name = Cow::Owned(full_name);
+            entry.route.attr.annotations =
+                resolve_ann(&segments, entry.route.attr.annotations.take());
             out.add_route(entry.route);
         }
 

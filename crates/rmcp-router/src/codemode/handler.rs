@@ -1,6 +1,6 @@
 //! The [`CodeMode`] server wrapper and its fluent [`CodeModeBuilder`].
 //!
-//! [`CodeMode`] wraps a compiled [`McpServer<()>`] and implements
+//! [`CodeMode`] wraps a compiled [`McpServer`] and implements
 //! [`rmcp::ServerHandler`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html)
 //! with progressive tool discovery (`search_tools`) and sandboxed JavaScript execution
 //! (`execute_code`).
@@ -870,13 +870,16 @@ impl<S> CodeModeBuilder<S> {
             self.inner.l0_instructions_injected = true;
         }
         let exec_semaphore = (config.execution.max_concurrent_executions > 0).then(|| {
-            Arc::new(tokio::sync::Semaphore::new(config.execution.max_concurrent_executions))
+            let permits =
+                config.execution.max_concurrent_executions.min(tokio::sync::Semaphore::MAX_PERMITS);
+            Arc::new(tokio::sync::Semaphore::new(permits))
         });
         let executor_owns_permits = self.executor.is_none() && cfg!(feature = "quickjs");
         let executor: Arc<dyn CodeExecutor> = self.executor.unwrap_or_else(|| {
             #[cfg(feature = "quickjs")]
             {
-                Arc::new(ConcurrencyLimitedQuickJs::with_semaphore(exec_semaphore.clone()))
+                let root_ns = crate::codemode::schema::sanitize_identifier(&config.namespace);
+                Arc::new(ConcurrencyLimitedQuickJs::new(exec_semaphore.clone(), root_ns))
             }
             #[cfg(not(feature = "quickjs"))]
             {
@@ -994,6 +997,9 @@ where
 
         if let Some(entry) = self.catalog.entries.get(name) {
             if !entry.exposure.direct {
+                if !entry.exposure.search && !entry.exposure.code_mode {
+                    return Err(McpError::invalid_params("tool not found", None));
+                }
                 let msg = non_direct_tool_message(&self.config, entry);
                 return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
             }

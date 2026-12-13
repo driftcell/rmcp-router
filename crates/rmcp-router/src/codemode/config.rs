@@ -236,12 +236,6 @@ pub struct SearchConfig {
     pub default_limit: usize,
     /// Hard upper bound on `limit`. Zero is treated as one, including direct field mutation.
     pub max_limit: usize,
-    /// Legacy group-hint switch retained for source compatibility.
-    ///
-    /// Group discovery now belongs in server instructions and browse responses; the synthesized
-    /// `search_tools` description is always static. Use
-    /// [`CodeModeConfig::inject_instructions`] to control the instructions overview.
-    pub inject_group_hints: bool,
     /// BM25F field weights and parameters.
     pub weights: Bm25fWeights,
     /// General stop words removed during tokenization. Defaults to [`DEFAULT_STOP_WORDS`].
@@ -275,7 +269,6 @@ impl Default for SearchConfig {
             default_format: SearchFormat::Concise,
             default_limit: 10,
             max_limit: 30,
-            inject_group_hints: true,
             weights: Bm25fWeights::default(),
             stop_words: DEFAULT_STOP_WORDS.iter().map(|s| (*s).to_string()).collect(),
             zh_stop_words: DEFAULT_ZH_STOP_WORDS.iter().map(|s| (*s).to_string()).collect(),
@@ -317,13 +310,6 @@ impl SearchConfigBuilder {
     #[must_use]
     pub fn max_limit(mut self, limit: usize) -> Self {
         self.inner.max_limit = limit.max(1);
-        self
-    }
-
-    /// Retains the legacy group-hint setting without making the tool description dynamic.
-    #[must_use]
-    pub fn inject_group_hints(mut self, enable: bool) -> Self {
-        self.inner.inject_group_hints = enable;
         self
     }
 
