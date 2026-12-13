@@ -966,8 +966,10 @@ impl HybridSearcher {
         }
 
         let mut fused: HashMap<usize, f64> = HashMap::new();
-        for (rank, &(doc_idx, _)) in bm25_ranked.iter().enumerate() {
-            *fused.entry(doc_idx).or_insert(0.0) += bm25_w / (rrf_k + (rank + 1) as f64);
+        if bm25_w > 0.0 {
+            for (rank, &(doc_idx, _)) in bm25_ranked.iter().enumerate() {
+                *fused.entry(doc_idx).or_insert(0.0) += bm25_w / (rrf_k + (rank + 1) as f64);
+            }
         }
         for (rank, &(doc_idx, _)) in vec_ranked.iter().enumerate() {
             *fused.entry(doc_idx).or_insert(0.0) += vec_w / (rrf_k + (rank + 1) as f64);

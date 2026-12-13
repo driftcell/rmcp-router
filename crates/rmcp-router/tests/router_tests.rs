@@ -5096,7 +5096,7 @@ mod hybrid_retrieval_tests {
                     .bm25_weight(0.0)
                     .vector_weight(2.0)
                     .rrf_k(60.0)
-                    .min_vector_similarity(-1.0)
+                    .min_vector_similarity(0.25)
                     .build(),
             )
             .try_build_async()
@@ -5107,13 +5107,15 @@ mod hybrid_retrieval_tests {
             .catalog()
             .searcher
             .search(&SearchQuery {
-                query: Some("帮我扣款".into()),
-                limit: Some(1),
+                query: Some("backup 扣款".into()),
+                limit: Some(10),
                 ..SearchQuery::default()
             })
             .await
             .expect("hybrid search");
         assert_eq!(outcome.hits.len(), 1);
+        assert_eq!(outcome.hits[0].mcp_name, "billing.charge_card");
+        assert_eq!(outcome.total_matched, 1);
         assert!((outcome.hits[0].score - 2.0 / 61.0).abs() < 1e-6);
     }
 
