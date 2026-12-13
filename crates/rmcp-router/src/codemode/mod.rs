@@ -38,8 +38,8 @@ pub use runtime::{
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};
 pub use search::{
     AsyncToolSearcher, Bm25fSearcher, EmbedPurpose, Embedder, HybridSearchConfig,
-    HybridSearchConfigBuilder, HybridSearcher, IndexedTool, RerankResult, Reranker, SearchHit,
-    SearchOutcome, SearchQuery, SyncToolSearcherAdapter, Tokenizer, ToolSearcher,
+    HybridSearchConfigBuilder, HybridSearcher, IndexedTool, RecallMode, RerankResult, Reranker,
+    SearchHit, SearchOutcome, SearchQuery, SyncToolSearcherAdapter, Tokenizer, ToolSearcher,
     format_tool_document,
 };
 

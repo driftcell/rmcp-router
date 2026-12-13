@@ -139,7 +139,8 @@ let custom_codemode = router
     .codemode()
     .try_build()?;
 
-// Optional two-stage hybrid retrieval (BM25F + dense vector RRF + optional Reranker):
+// Optional two-stage hybrid or pure-vector retrieval (BM25F + dense vector RRF, or
+// `HybridSearchConfig::vector_only()` for pure embedding search + optional Reranker):
 // Implement `codemode::Embedder` and/or `codemode::Reranker` around your model client,
 // then finalize asynchronously with `.try_build_async().await?`:
 #[cfg(feature = "codemode")]
