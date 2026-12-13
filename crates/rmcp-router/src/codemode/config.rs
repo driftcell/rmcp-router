@@ -619,6 +619,63 @@ impl Default for MetaToolsConfig {
     }
 }
 
+impl MetaToolsConfig {
+    /// Creates a new [`MetaToolsConfigBuilder`].
+    #[must_use]
+    pub fn builder() -> MetaToolsConfigBuilder {
+        MetaToolsConfigBuilder::default()
+    }
+}
+
+/// Builder for [`MetaToolsConfig`].
+#[derive(Debug, Clone, Default)]
+pub struct MetaToolsConfigBuilder {
+    inner: MetaToolsConfig,
+}
+
+impl MetaToolsConfigBuilder {
+    /// Sets the tool name for discovery (default `"search_tools"`).
+    #[must_use]
+    pub fn search_tool_name(mut self, name: impl Into<String>) -> Self {
+        self.inner.search_tool_name = name.into();
+        self
+    }
+
+    /// Sets the tool name for sandboxed code execution (default `"execute_code"`).
+    #[must_use]
+    pub fn execute_tool_name(mut self, name: impl Into<String>) -> Self {
+        self.inner.execute_tool_name = name.into();
+        self
+    }
+
+    /// Sets a custom description for `search_tools`.
+    #[must_use]
+    pub fn search_tool_description(mut self, description: impl Into<String>) -> Self {
+        self.inner.search_tool_description = Some(description.into());
+        self
+    }
+
+    /// Sets a custom description for `execute_code`.
+    #[must_use]
+    pub fn execute_tool_description(mut self, description: impl Into<String>) -> Self {
+        self.inner.execute_tool_description = Some(description.into());
+        self
+    }
+
+    /// Controls whether Code Mode usage guidance is appended to `ServerConfig::instructions`.
+    #[must_use]
+    pub fn append_server_instructions(mut self, enable: bool) -> Self {
+        self.inner.append_server_instructions = enable;
+        self
+    }
+
+    /// Builds the [`MetaToolsConfig`].
+    #[must_use]
+    pub fn build(self) -> MetaToolsConfig {
+        self.inner
+    }
+}
+
 /// Output formatting, optional structured content, and rendered-result truncation.
 ///
 /// Structured-content flags default to `false`, JSON pretty-printing to `true`, and

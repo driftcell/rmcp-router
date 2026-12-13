@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use rmcp::ServiceExt;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{CallToolRequestParams, ToolAnnotations};
-use rmcp_router::codemode::{CodeModeConfig, ExecutionConfig};
+use rmcp_router::codemode::ExecutionConfig;
 use rmcp_router::{McpRouter, tool, tool_fn, tools};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -101,10 +101,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .annotations(ToolAnnotations::new().open_world(false))
         .tools(tools![get_stock, get_price, purge_sku]);
 
-    let config = CodeModeConfig::builder()
-        .execution(ExecutionConfig::builder().deny_destructive(true).build())
-        .build();
-
     // Stateful `McpRouter<StoreState>` converts directly into `CodeMode<StoreState>`
     // with synchronous build-time validation.
     let codemode = McpRouter::<StoreState>::new()
@@ -113,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .nest("inventory", inventory)
         .into_server_with_state(state)
         .codemode()
-        .config(config)
+        .execution(ExecutionConfig::builder().deny_destructive(true).build())
         .try_build()?;
 
     let (server_io, client_io) = tokio::io::duplex(65536);

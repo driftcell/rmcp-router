@@ -83,6 +83,10 @@ impl<S> McpServer<S> {
     ///
     /// Automatically preserves the router's `inject_instructions` preference and replaces any
     /// plain-MCP group overview with Code Mode's `search_tools`-aware overview once.
+    ///
+    /// Note that middleware attached via [`crate::McpRouter::layer`] wraps underlying business
+    /// tools; to also wrap `search_tools` and `execute_code`, attach middleware via
+    /// [`crate::codemode::CodeModeBuilder::layer`].
     #[cfg(feature = "codemode-core")]
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     #[must_use]
@@ -98,7 +102,10 @@ impl<S> McpServer<S> {
     #[cfg(feature = "codemode-core")]
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     #[must_use]
-    pub fn into_codemode(self) -> crate::codemode::CodeMode<S> {
+    pub fn into_codemode(self) -> crate::codemode::CodeMode<S>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         self.try_into_codemode().unwrap_or_else(|e| panic!("failed to build CodeMode server: {e}"))
     }
 
@@ -107,7 +114,10 @@ impl<S> McpServer<S> {
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     pub fn try_into_codemode(
         self,
-    ) -> Result<crate::codemode::CodeMode<S>, crate::codemode::CodeModeError> {
+    ) -> Result<crate::codemode::CodeMode<S>, crate::codemode::CodeModeError>
+    where
+        S: MaybeSend + Sync + 'static,
+    {
         self.codemode().try_build()
     }
 

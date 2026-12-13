@@ -464,17 +464,13 @@ async fn builtin_codemode_end_to_end_browse_search_and_execute() {
     run_compat(async {
         use rmcp::{ServiceExt, model::CallToolRequestParams};
 
-        // Reject non-dot separator
-        let bad = McpRouter::new()
+        // Non-dot separator works consistently via both `McpRouter::try_into_codemode` and `McpServer::try_into_codemode`
+        let non_dot = McpRouter::new()
             .separator(Separator::Underscore)
             .route("sys.ping", tool!(ping))
-            .try_into_codemode();
-        assert!(matches!(
-            bad.err(),
-            Some(rmcp_router::codemode::CodeModeError::Router(
-                RouterError::IncompatibleSeparatorForCodeMode { found: "_" }
-            ))
-        ));
+            .try_into_codemode()
+            .expect("non-dot separator should work in CodeMode");
+        assert_eq!(non_dot.catalog().entries["sys_ping"].js_path, "tools.sys.ping");
 
         let calls = Arc::new(AtomicUsize::new(0));
         let pr_router = McpRouter::new()
@@ -881,8 +877,7 @@ async fn codemode_coordinates_instructions_two_tier_descriptions_and_fallback() 
             "only first sentence derived for L0"
         );
 
-        let mut meta_tools = MetaToolsConfig::default();
-        meta_tools.append_server_instructions = false;
+        let meta_tools = MetaToolsConfig::builder().append_server_instructions(false).build();
         let cm_without_usage_note =
             router.clone().into_server().codemode().meta_tools(meta_tools).build();
         let instr_without_usage_note =
@@ -2065,8 +2060,7 @@ async fn codemode_policy_filters_search_browse_and_instructions_and_supports_glo
             "blocked group `admin` should be hidden from instructions: {instr}"
         );
 
-        let mut meta_tools = MetaToolsConfig::default();
-        meta_tools.append_server_instructions = false;
+        let meta_tools = MetaToolsConfig::builder().append_server_instructions(false).build();
         let cm_plain_instructions =
             router.into_server().codemode().config(cfg).meta_tools(meta_tools).build();
         let plain_instr = cm_plain_instructions.get_info().instructions.unwrap_or_default();
@@ -3771,15 +3765,12 @@ async fn audit_verified_quickjs_unresolved_promise_releases_permit_and_thread() 
 async fn audit_verified_empty_bindings_custom_namespace_and_browse_ci_and_hidden() {
     use rmcp::ServiceExt;
     use rmcp::model::CallToolRequestParams;
-    use rmcp_router::codemode::{CodeModeConfig, ExecutionConfig};
+    use rmcp_router::codemode::CodeModeConfig;
     use serde_json::json;
 
     run_compat(async {
         // 1. Custom namespace initialized even when 0 tools are bound to code mode.
-        let cfg = CodeModeConfig::builder()
-            .namespace("api")
-            .execution(ExecutionConfig::builder().max_concurrent_executions(usize::MAX).build())
-            .build();
+        let cfg = CodeModeConfig::builder().namespace("api").build();
         let cm = McpRouter::new()
             .exposure(Exposure::DIRECT)
             .route("sys.ping", tool!(ping))
@@ -3977,4 +3968,196 @@ fn audit_verified_zh_short_domain_word_preserves_longer_compound() {
         query_tokens.contains(&"数据库".to_string()),
         "short domain word must not split longer compound: {query_tokens:?}"
     );
+}
+
+#[test]
+fn merge_pinning_keeps_exposure_and_annotations_axes_independent() {
+    let destination = McpRouter::new().nest(
+        "db",
+        McpRouter::new().exposure(Exposure::DIRECT).annotations(read_only_annotations()),
+    );
+    let incoming: McpRouter<()> =
+        McpRouter::new().route("db.imported", (bare_tool("imported", "Imported"), ok_handler));
+
+    // Setting outer annotations must NOT leak `db`'s `DIRECT` exposure OR `db`'s `read_only` annotation.
+    let ann_only = destination
+        .clone()
+        .merge(incoming.clone())
+        .annotations(ToolAnnotations::new().open_world(false))
+        .manifest();
+    let imported_ann =
+        ann_only.routes.iter().find(|route| route.path == "db.imported").expect("db.imported");
+    assert_eq!(imported_ann.exposure, None);
+    let ann = imported_ann.tool.annotations.as_ref().expect("root open_world annotation");
+    assert_eq!(ann.open_world_hint, Some(false));
+    assert_eq!(ann.read_only_hint, None);
+
+    // Setting outer exposure must apply root `HIDDEN` without leaking `db`'s `DIRECT` or `read_only`.
+    let exp_only = destination.merge(incoming).exposure(Exposure::HIDDEN).manifest();
+    let imported_exp =
+        exp_only.routes.iter().find(|route| route.path == "db.imported").expect("db.imported");
+    assert_eq!(imported_exp.exposure, Some(Exposure::HIDDEN));
+    assert!(imported_exp.tool.annotations.is_none());
+}
+
+#[cfg(feature = "codemode-core")]
+#[test]
+fn codemode_builders_reexports_and_fail_fast_build() {
+    use rmcp_router::codemode::{
+        DEFAULT_ZH_STOP_WORDS, ExecutionConfig, MetaToolsConfig, MetaToolsConfigBuilder,
+        RenderConfig, RenderConfigBuilder, SearchFormat,
+    };
+
+    // Re-exports & MetaToolsConfigBuilder ergonomics
+    let meta_builder: MetaToolsConfigBuilder = MetaToolsConfig::builder();
+    let meta = meta_builder
+        .search_tool_name("discover")
+        .execute_tool_name("run_js")
+        .search_tool_description("Find tools")
+        .execute_tool_description("Run script")
+        .append_server_instructions(false)
+        .build();
+    assert_eq!(meta.search_tool_name, "discover");
+    assert_eq!(meta.execute_tool_name, "run_js");
+    assert_eq!(meta.search_tool_description.as_deref(), Some("Find tools"));
+    assert_eq!(meta.execute_tool_description.as_deref(), Some("Run script"));
+    assert!(!meta.append_server_instructions);
+
+    let render_builder: RenderConfigBuilder = RenderConfig::builder();
+    let render = render_builder.pretty_json_result(false).build();
+    assert!(!render.pretty_json_result);
+    assert_eq!(SearchFormat::default(), SearchFormat::Concise);
+    assert!(!DEFAULT_ZH_STOP_WORDS.is_empty());
+
+    // Stateful shortcut `McpRouter::into_codemode_with_state` works with non-Dot separator
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cm = McpRouter::new()
+        .separator(Separator::Underscore)
+        .route("github.pr.create", tool!(create_pr))
+        .into_codemode_with_state(GitHubState { org: "driftcell".into(), calls });
+    assert_eq!(cm.catalog().entries["github_pr_create"].js_path, "tools.github.pr.create");
+
+    // `CodeModeBuilder::build()` fails fast (panics) on invalid configuration just like `into_codemode()`
+    let invalid_exec = ExecutionConfig::builder().max_concurrent_executions(usize::MAX).build();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = McpRouter::<()>::new()
+            .route("sys.ping", tool!(ping))
+            .into_server()
+            .codemode()
+            .execution(invalid_exec)
+            .build();
+    }));
+    assert!(panicked.is_err(), "CodeModeBuilder::build() must panic on validation errors");
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_builder_layer_intercepts_meta_tools_without_reentering_inner_calls() {
+    use rmcp::{
+        ErrorData as McpError, ServiceExt,
+        handler::server::tool::ToolCallContext,
+        model::{CallToolRequestParams, CallToolResponse},
+    };
+    use rmcp_router::{Next, middleware};
+    use serde_json::json;
+
+    #[derive(Clone)]
+    struct GateState {
+        allow_meta: bool,
+        outer_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        inner_calls: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    async fn outer_gate(
+        ctx: ToolCallContext<'_, GateState>,
+        next: Next<GateState>,
+    ) -> Result<CallToolResponse, McpError> {
+        ctx.service.outer_calls.lock().unwrap().push(ctx.name.to_string());
+        if !ctx.service.allow_meta && (ctx.name == "search_tools" || ctx.name == "execute_code") {
+            return Err(McpError::invalid_params("unauthorized", None));
+        }
+        next.run(ctx).await
+    }
+
+    async fn inner_audit(
+        ctx: ToolCallContext<'_, GateState>,
+        next: Next<GateState>,
+    ) -> Result<CallToolResponse, McpError> {
+        ctx.service.inner_calls.lock().unwrap().push(ctx.name.to_string());
+        next.run(ctx).await
+    }
+
+    run_compat(async {
+        // 1. Blocked when allow_meta = false
+        let blocked_state = GateState {
+            allow_meta: false,
+            outer_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inner_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let blocked_cm = McpRouter::<GateState>::new()
+            .route("db.ping", (bare_tool("ping", "Ping"), ok_handler))
+            .layer(middleware::from_fn(inner_audit))
+            .into_server_with_state(blocked_state.clone())
+            .codemode()
+            .layer(middleware::from_fn(outer_gate))
+            .build();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = blocked_cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let err = client
+            .call_tool(CallToolRequestParams::new("search_tools"))
+            .await
+            .expect_err("outer gate must reject search_tools");
+        assert!(err.to_string().contains("unauthorized"));
+        assert_eq!(*blocked_state.outer_calls.lock().unwrap(), vec!["search_tools".to_string()]);
+        assert!(blocked_state.inner_calls.lock().unwrap().is_empty());
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+
+        // 2. Allowed: outer layer runs once for execute_code; inner layer runs for db.ping inside JS
+        let allowed_state = GateState {
+            allow_meta: true,
+            outer_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            inner_calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let allowed_cm = McpRouter::<GateState>::new()
+            .route("db.ping", (bare_tool("ping", "Ping"), ok_handler))
+            .layer(middleware::from_fn(inner_audit))
+            .into_server_with_state(allowed_state.clone())
+            .codemode()
+            .layer(middleware::from_fn(outer_gate))
+            .build();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = allowed_cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let res = client
+            .call_tool(
+                CallToolRequestParams::new("execute_code").with_arguments(
+                    serde_json::from_value(json!({
+                        "code": "return await tools.db.ping({});"
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .expect("execute_code");
+        assert_ne!(res.is_error, Some(true));
+        assert_eq!(*allowed_state.outer_calls.lock().unwrap(), vec!["execute_code".to_string()]);
+        assert_eq!(*allowed_state.inner_calls.lock().unwrap(), vec!["db.ping".to_string()]);
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
 }
