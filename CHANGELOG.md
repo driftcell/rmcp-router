@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/driftcell/rmcp-router/compare/v0.11.0...v0.12.0) - 2026-12-14
+
+### Fixed
+
+- *(codemode)* [**breaking**] default RenderConfig execute results to compact JSON ([#36](https://github.com/driftcell/rmcp-router/pull/36))
+
+### Other
+
+- add overview image to readme ([#35](https://github.com/driftcell/rmcp-router/pull/35))
+
 ## [0.11.0](https://github.com/driftcell/rmcp-router/compare/v0.10.0...v0.11.0) - 2026-12-14
 
 ### Added
