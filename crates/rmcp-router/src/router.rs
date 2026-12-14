@@ -26,6 +26,11 @@ const MAX_TOOL_NAME_LEN: usize = 128;
 const MAX_L0_INSTRUCTIONS_GROUPS: usize = 12;
 
 /// Separator used when flattening logical path segments into MCP tool names.
+///
+/// Custom separators are validated when compiling the router via
+/// [`McpRouter::try_into_tool_router`] or [`McpRouter::try_into_server_with_state`]: empty
+/// strings and strings containing whitespace or control characters return
+/// [`RouterError::InvalidSeparator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Separator {
     /// Dot-separated names (e.g. `github.pr.create`). Default separator for hierarchical tool names.
@@ -35,7 +40,7 @@ pub enum Separator {
     Underscore,
     /// Dash-separated names (e.g. `github-pr-create`).
     Dash,
-    /// Custom separator string.
+    /// Custom separator string (must be non-empty and free of whitespace or control characters).
     Custom(&'static str),
 }
 
@@ -51,13 +56,14 @@ impl Separator {
     }
 }
 
-/// Strategy when two routes resolve to the same full path.
+/// Strategy when two routes or scoped fallbacks resolve to the same path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConflictPolicy {
-    /// Return [`RouterError::DuplicateRoute`] (or panic in infallible builder methods).
+    /// Return [`RouterError::DuplicateRoute`] or [`RouterError::DuplicateFallback`]
+    /// (or panic in infallible builder methods).
     #[default]
     Fail,
-    /// Replace the earlier route with the later one.
+    /// Replace the earlier route or scoped fallback with the later one.
     Overwrite,
 }
 
@@ -119,7 +125,61 @@ impl Default for RouterConfig {
 }
 
 /// An Axum-style hierarchical MCP tool router that compiles down to [`ToolRouter`],
-/// [`McpServer`], or (with the `codemode` feature) a built-in Code Mode server.
+/// [`McpServer`], or (with `codemode-core`) a built-in Code Mode server.
+///
+/// # Path format & validation
+///
+/// Route names and [`Self::nest`] prefixes use dot-separated segments (for example,
+/// `"github.pr.create"`). Each segment must be non-empty and contain only ASCII alphanumeric
+/// characters, `_`, or `-`. When compiled, segments are joined with the configured
+/// [`Separator`] (default [`Separator::Dot`]) and must not exceed MCP's 128-byte tool name
+/// limit.
+///
+/// # Policy inheritance & composition
+///
+/// - **Exposure**: leaf tool overrides (`#[tool_fn(exposure = ...)]` or
+///   [`ToolSpec::with_exposure`](crate::ToolSpec::with_exposure)) take precedence over closer
+///   child groups, which take precedence over parent groups.
+/// - **Annotations**: merged per-field from outermost group to leaf tool; parent defaults only
+///   fill `None` fields on children.
+/// - **Isolation on [`Self::merge`]**: merging materializes each side's existing group defaults
+///   onto its own routes so sibling routers do not leak policies into each other, while a
+///   subsequent [`Self::exposure`] or [`Self::annotations`] call on the combined router still
+///   applies as a new root fallback.
+///
+/// # Fallback routing
+///
+/// [`Self::fallback`] registers a handler for unregistered tool calls within the current
+/// router's namespace. Nested fallbacks are matched longest-prefix-first before the root
+/// fallback. Overlapping flattened prefixes under a custom or underscore separator are
+/// rejected with [`RouterError::AmbiguousFallback`].
+///
+/// # Group overview injection
+///
+/// When [`Self::inject_instructions`] is enabled (the default), compiling into [`McpServer`]
+/// appends up to 12 root-most described groups (using [`Self::summary`], or a derived first
+/// sentence from [`Self::description`]) to `ServerConfig::instructions`.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rmcp::model::{JsonObject, Tool};
+/// use rmcp_router::{McpRouter, Separator};
+///
+/// let list_tool = Tool::new("list", "List pull requests", Arc::new(JsonObject::new()));
+/// let pr_router = McpRouter::<()>::new()
+///     .summary("Pull request workflows")
+///     .route("list", (list_tool, || async { "[]".to_string() }));
+///
+/// let server = McpRouter::new()
+///     .separator(Separator::Dot)
+///     .nest("github.pr", pr_router)
+///     .try_into_server()?;
+///
+/// assert_eq!(server.manifest().routes[0].path, "github.pr.list");
+/// # Ok::<(), rmcp_router::RouterError>(())
+/// ```
 pub struct McpRouter<S = ()> {
     pub(crate) routes: BTreeMap<Vec<String>, RouteEntry<S>>,
     pub(crate) groups: BTreeMap<Vec<String>, GroupMeta>,
@@ -324,6 +384,9 @@ impl<S> McpRouter<S> {
     /// and `execute_code` meta-tools themselves, attach middleware on
     /// `CodeModeBuilder::layer`.
     ///
+    /// Stacking multiple `.layer(...)` calls wraps earlier layers inside later ones:
+    /// `.layer(a).layer(b)` runs `b` first on request entry and last on response exit.
+    ///
     /// For ergonomic async middleware, pair with [`crate::middleware::from_fn`] or
     /// [`crate::middleware::from_fn_with_state`].
     pub fn layer<F>(mut self, mut wrapper: F) -> Self
@@ -387,6 +450,12 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::route`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::EmptySegment`] or [`RouterError::InvalidSegment`] if `name` is
+    /// malformed, or [`RouterError::DuplicateRoute`] if the path already exists under
+    /// [`ConflictPolicy::Fail`].
     pub fn try_route<R, M>(mut self, name: impl AsRef<str>, route: R) -> Result<Self, RouterError>
     where
         R: IntoRouterRoute<S, M>,
@@ -421,6 +490,12 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::tool`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::EmptySegment`] or [`RouterError::InvalidSegment`] if the tool's
+    /// declared name is malformed, or [`RouterError::DuplicateRoute`] on conflict under
+    /// [`ConflictPolicy::Fail`].
     pub fn try_tool<R, M>(mut self, route: R) -> Result<Self, RouterError>
     where
         R: IntoRouterRoute<S, M>,
@@ -442,16 +517,35 @@ impl<S> McpRouter<S> {
 
     /// Registers a batch of tools using each tool's own declared name.
     ///
-    /// Pairs with `tools![fn_a, fn_b, ...]` for concise, explicit group registration:
+    /// Pairs with `tools![fn_a, fn_b, ...]` (under the default `macros` feature) for concise,
+    /// explicit group registration.
     ///
-    /// ```rust,ignore
-    /// McpRouter::new()
+    /// # Examples
+    ///
+    /// ```rust
+    /// # #[cfg(feature = "macros")]
+    /// # fn main() {
+    /// use rmcp_router::{McpRouter, tool_fn, tools};
+    ///
+    /// #[tool_fn]
+    /// async fn list_prs() -> String { "[]".into() }
+    ///
+    /// #[tool_fn]
+    /// async fn get_pr() -> String { "{}".into() }
+    ///
+    /// let router = McpRouter::<()>::new()
     ///     .summary("Pull request workflows")
-    ///     .tools(tools![list_prs, get_pr, create_pr])
+    ///     .tools(tools![list_prs, get_pr]);
+    /// assert_eq!(router.manifest().routes.len(), 2);
+    /// # }
+    /// # #[cfg(not(feature = "macros"))]
+    /// # fn main() {}
     /// ```
     ///
     /// # Panics
-    /// Panics if any tool name is invalid or conflicts with an existing route.
+    ///
+    /// Panics if any tool name is invalid or conflicts with an existing route under
+    /// [`ConflictPolicy::Fail`].
     pub fn tools<I, R, M>(self, routes: I) -> Self
     where
         I: IntoIterator<Item = R>,
@@ -461,6 +555,12 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::tools`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::EmptySegment`] or [`RouterError::InvalidSegment`] if any tool's
+    /// name is malformed, or [`RouterError::DuplicateRoute`] on conflict under
+    /// [`ConflictPolicy::Fail`].
     pub fn try_tools<I, R, M>(mut self, routes: I) -> Result<Self, RouterError>
     where
         I: IntoIterator<Item = R>,
@@ -481,6 +581,12 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::nest`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::EmptySegment`] or [`RouterError::InvalidSegment`] if `prefix` is
+    /// malformed, or [`RouterError::DuplicateRoute`] / [`RouterError::DuplicateFallback`] on
+    /// conflict under [`ConflictPolicy::Fail`].
     pub fn try_nest(
         mut self,
         prefix: impl AsRef<str>,
@@ -536,6 +642,11 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::merge`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::DuplicateRoute`] or [`RouterError::DuplicateFallback`] if `other`
+    /// collides with an existing route or scoped fallback under [`ConflictPolicy::Fail`].
     pub fn try_merge(mut self, mut other: McpRouter<S>) -> Result<Self, RouterError> {
         self.materialize_route_policies(&[]);
         other.materialize_route_policies(&[]);
@@ -581,6 +692,12 @@ impl<S> McpRouter<S> {
     }
 
     /// Fallible variant of [`Self::nest_tool_router`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::EmptySegment`] or [`RouterError::InvalidSegment`] if `prefix` or
+    /// any tool name in `router` is malformed, or [`RouterError::DuplicateRoute`] on conflict
+    /// under [`ConflictPolicy::Fail`].
     pub fn try_nest_tool_router(
         mut self,
         prefix: impl AsRef<str>,
@@ -851,6 +968,30 @@ where
 {
     /// Binds `state` into every route (and any configured [`Self::fallback`]) in this router,
     /// producing an [`McpRouter<NewS>`].
+    ///
+    /// `state` is wrapped once in an [`Arc`] and borrowed as `&S` by each route without
+    /// requiring `S: Clone`. This lets domain sub-routers encapsulate their own state and
+    /// convert to `McpRouter<()>` (or any outer state `NewS`) before being nested into a root
+    /// router.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rmcp::model::{JsonObject, Tool};
+    /// use rmcp_router::{McpRouter, State};
+    ///
+    /// #[derive(Clone)]
+    /// struct DbState { url: String }
+    ///
+    /// let tool = Tool::new("ping", "Ping database", Arc::new(JsonObject::new()));
+    /// let db_router: McpRouter<()> = McpRouter::new()
+    ///     .route("ping", (tool, |State(db): State<DbState>| async move { db.url }))
+    ///     .with_state(DbState { url: "postgres://localhost/app".into() });
+    ///
+    /// let root = McpRouter::new().nest("db", db_router);
+    /// assert_eq!(root.manifest().routes[0].path, "db.ping");
+    /// ```
     pub fn with_state<NewS>(self, state: S) -> McpRouter<NewS>
     where
         NewS: MaybeSend + 'static,
@@ -919,6 +1060,33 @@ where
 
     /// Maps an outer state `Outer` to `&S` for every route (and any configured [`Self::fallback`])
     /// in this router.
+    ///
+    /// Unlike [`Self::with_state`], `map_state` borrows a sub-slice from a shared root state
+    /// without duplicating or cloning it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rmcp::model::{JsonObject, Tool};
+    /// use rmcp_router::{McpRouter, State};
+    ///
+    /// struct AppState { billing: BillingState }
+    /// #[derive(Clone)]
+    /// struct BillingState { currency: String }
+    ///
+    /// let tool = Tool::new("currency", "Show currency", Arc::new(JsonObject::new()));
+    /// let billing = McpRouter::<BillingState>::new()
+    ///     .route("currency", (tool, |State(b): State<BillingState>| async move { b.currency }))
+    ///     .map_state(|app: &AppState| &app.billing);
+    ///
+    /// let server = McpRouter::new()
+    ///     .nest("billing", billing)
+    ///     .into_server_with_state(AppState {
+    ///         billing: BillingState { currency: "USD".into() },
+    ///     });
+    /// assert_eq!(server.manifest().routes[0].path, "billing.currency");
+    /// ```
     pub fn map_state<Outer, F>(self, mapper: F) -> McpRouter<Outer>
     where
         Outer: MaybeSend + 'static,
@@ -993,11 +1161,25 @@ where
     S: MaybeSend + 'static,
 {
     /// Compiles this router into a standard [`ToolRouter<S>`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if separator validation, tool name length validation, or flattened route
+    /// uniqueness validation fails. Use [`Self::try_into_tool_router`] for fallible compilation.
     pub fn into_tool_router(self) -> ToolRouter<S> {
         self.try_into_tool_router().unwrap_or_else(|e| panic!("failed to build ToolRouter: {e}"))
     }
 
     /// Fallible variant of [`Self::into_tool_router`].
+    ///
+    /// # Errors
+    ///
+    /// Returns:
+    /// - [`RouterError::InvalidSeparator`] if a custom separator is empty or contains
+    ///   whitespace/control characters.
+    /// - [`RouterError::ToolNameTooLong`] if any flattened tool name exceeds 128 bytes.
+    /// - [`RouterError::DuplicateRoute`] if two distinct logical paths flatten to the same
+    ///   name under [`ConflictPolicy::Fail`].
     pub fn try_into_tool_router(self) -> Result<ToolRouter<S>, RouterError> {
         let sep = self.config.separator.as_str();
         validate_separator(sep)?;
@@ -1046,6 +1228,12 @@ where
     }
 
     /// Compiles this router with `state` into a ready-to-serve [`McpServer<S>`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if separator validation, scoped fallback validation, tool name length validation,
+    /// or flattened route uniqueness validation fails. Use [`Self::try_into_server_with_state`]
+    /// for fallible compilation.
     pub fn into_server_with_state(self, state: S) -> McpServer<S>
     where
         S: Sync,
@@ -1055,6 +1243,12 @@ where
     }
 
     /// Fallible variant of [`Self::into_server_with_state`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RouterError::InvalidSeparator`], [`RouterError::AmbiguousFallback`],
+    /// [`RouterError::DuplicateFallback`], [`RouterError::ToolNameTooLong`], or
+    /// [`RouterError::DuplicateRoute`] if compilation validation fails.
     pub fn try_into_server_with_state(mut self, state: S) -> Result<McpServer<S>, RouterError>
     where
         S: Sync,
@@ -1106,11 +1300,20 @@ where
 
 impl McpRouter<()> {
     /// Compiles this stateless router into a ready-to-serve [`McpServer<()>`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if compilation validation fails. Use [`Self::try_into_server`] for fallible
+    /// compilation.
     pub fn into_server(self) -> McpServer<()> {
         self.into_server_with_state(())
     }
 
     /// Fallible variant of [`Self::into_server`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::try_into_server_with_state`].
     pub fn try_into_server(self) -> Result<McpServer<()>, RouterError> {
         self.try_into_server_with_state(())
     }

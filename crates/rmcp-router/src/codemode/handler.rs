@@ -1,7 +1,6 @@
 //! The [`CodeMode`] server wrapper and its fluent [`CodeModeBuilder`].
 //!
-//! [`CodeMode`] wraps a compiled [`McpServer`] and implements
-//! [`rmcp::ServerHandler`](https://docs.rs/rmcp/3.13.0/rmcp/handler/server/trait.ServerHandler.html)
+//! [`CodeMode`] wraps a compiled [`McpServer`] and implements [`rmcp::ServerHandler`]
 //! with progressive tool discovery (`search_tools`) and sandboxed JavaScript execution
 //! (`execute_code`).
 //!
@@ -965,10 +964,13 @@ impl<S> CodeModeBuilder<S> {
     /// Compiles the [`Catalog`] synchronously and validates it immediately.
     ///
     /// # Errors
-    /// Returns [`CodeModeError::Validation`] if the configuration or compiled catalog contains
-    /// structural errors, or [`CodeModeError::Search`] if an [`Embedder`] was configured (which
-    /// requires [`Self::try_build_async`]) or a custom searcher was combined with an embedder or
-    /// reranker.
+    ///
+    /// Returns:
+    /// - [`CodeModeError::Validation`] if the configuration (including
+    ///   `max_concurrent_executions`) or compiled catalog contains structural errors.
+    /// - [`CodeModeError::Search`] if an [`Embedder`] was configured (use
+    ///   [`Self::try_build_async`] instead), a custom searcher was combined with an embedder or
+    ///   reranker, or [`HybridSearchConfig`] validation fails.
     pub fn try_build(mut self) -> Result<CodeMode<S>, CodeModeError>
     where
         S: MaybeSend + Sync + 'static,
@@ -1029,23 +1031,49 @@ impl<S> CodeModeBuilder<S> {
     /// When an [`Embedder`] is configured, structural validation runs first so invalid catalogs
     /// fail fast before invoking the embedding backend.
     ///
-    /// # Example
+    /// # Examples
     ///
-    /// ```rust,ignore
+    /// ```rust
+    /// use std::sync::Arc;
+    /// use rmcp::model::{JsonObject, Tool};
+    /// use rmcp_router::{BoxFuture, McpRouter};
+    /// use rmcp_router::codemode::{
+    ///     CodeModeError, EmbedPurpose, Embedder, HybridSearchConfig,
+    /// };
+    ///
+    /// struct StubEmbedder;
+    /// impl Embedder for StubEmbedder {
+    ///     fn embed<'a>(
+    ///         &'a self,
+    ///         _purpose: EmbedPurpose,
+    ///         texts: &'a [&'a str],
+    ///     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, CodeModeError>> {
+    ///         Box::pin(async move { Ok(vec![vec![1.0_f32, 0.0]; texts.len()]) })
+    ///     }
+    /// }
+    ///
+    /// # async fn demo() -> Result<(), CodeModeError> {
+    /// let tool = Tool::new("list", "List invoices", Arc::new(JsonObject::new()));
+    /// let router = McpRouter::new().route("billing.list", (tool, || async { "[]".to_string() }));
+    ///
     /// let codemode = router
     ///     .try_into_server()?
     ///     .codemode()
-    ///     .embedder(my_embedder)
-    ///     .reranker(my_reranker)
+    ///     .embedder(StubEmbedder)
     ///     .hybrid_search(HybridSearchConfig::builder().min_vector_similarity(0.25).build())
     ///     .try_build_async()
     ///     .await?;
+    /// # let _ = codemode;
+    /// # Ok(())
+    /// # }
     /// ```
     ///
     /// # Errors
-    /// Returns [`CodeModeError::Validation`] for structural catalog errors or
-    /// [`CodeModeError::Search`] if startup embedding fails or a custom searcher is combined with
-    /// an embedder or reranker.
+    ///
+    /// Returns:
+    /// - [`CodeModeError::Validation`] for structural catalog or concurrency-limit errors.
+    /// - [`CodeModeError::Search`] if startup embedding fails, a custom searcher is combined
+    ///   with an embedder or reranker, or [`HybridSearchConfig`] validation fails.
     pub async fn try_build_async(mut self) -> Result<CodeMode<S>, CodeModeError>
     where
         S: MaybeSend + Sync + 'static,

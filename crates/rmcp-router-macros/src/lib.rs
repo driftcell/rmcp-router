@@ -4,7 +4,19 @@
 #![deny(rustdoc::bare_urls)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-//! Ergonomic procedural macros (`#[tool_fn]` and `tool!`) for `rmcp-router`.
+//! Procedural macros for defining and registering MCP tool handlers in `rmcp-router`.
+//!
+//! Most users should depend on `rmcp-router` directly rather than this crate: `rmcp-router`
+//! re-exports [`macro@tool_fn`], [`tool!`], and [`tools!`] under its default `macros` feature.
+//!
+//! # Provided macros
+//!
+//! - [`macro@tool_fn`]: annotates a standalone `fn` or `async fn` as an MCP tool handler while
+//!   leaving the original function untouched for direct unit testing.
+//! - [`tool!`]: expands a `#[tool_fn]` path into a `(ToolSpec, handler)` pair for
+//!   `McpRouter::tool` or `McpRouter::route`.
+//! - [`tools!`]: expands a comma-separated list of `#[tool_fn]` paths into a heterogeneous
+//!   `Vec<RouterRoute<_>>` for `McpRouter::tools` or `McpRouter::try_tools`.
 
 use darling::{FromMeta, ast::NestedMeta};
 use proc_macro::TokenStream;
@@ -41,15 +53,120 @@ struct ToolAnnotationsAttribute {
     open_world_hint: Option<bool>,
 }
 
-/// Marks a standalone `fn` or `async fn` as an MCP tool handler and generates companion
-/// `<fn_name>_tool_spec()` and `<fn_name>_tool_handler` items used by [`tool!`].
+/// Marks a standalone `fn` or `async fn` as an MCP tool handler.
 ///
-/// The original function is left completely untouched so it can be unit-tested directly
-/// with `&MyState` (zero-clone borrowed state) and registered on an `McpRouter` via
-/// `tool!(my_fn)`.
+/// The macro emits two `#[doc(hidden)]` companion items with the same visibility as the
+/// annotated function — `<fn_name>_tool_spec()` and `<fn_name>_tool_handler` — while leaving
+/// the original function completely untouched so you can call it directly in unit tests.
+/// Register the tool on an `McpRouter` with [`tool!`] or [`tools!`].
 ///
-/// Both `async fn(state: &MyState, ...)` and `fn(state: &MyState, ...)` borrow state
-/// directly from `ToolCallContext::service` without requiring `MyState: Clone`.
+/// # Function signatures & borrowed state
+///
+/// - Must be a standalone `fn` or `async fn`. Methods taking `self`, `&self`, or `&mut self`
+///   are rejected at compile time.
+/// - **Zero-clone borrowed state**: if the first parameter is a shared reference `state: &S`,
+///   the generated handler borrows `&S` directly from `ToolCallContext::service` without
+///   requiring `S: Clone`. Mutable references (`&mut S`) are rejected at compile time; use
+///   interior mutability (such as `Mutex`, `RwLock`, or atomics) instead.
+/// - **Input schema inference**: if any parameter has type `Parameters<T>`, the input JSON
+///   Schema is generated via `rmcp::handler::server::common::schema_for_input::<Parameters<T>>()`.
+///   Otherwise, an empty object schema is used unless `input_schema = ...` is provided.
+/// - **Output schema inference**: if neither `output` nor `output_schema` is set and the return
+///   type is `Json<T>` or `Result<Json<T>, E>`, the output JSON Schema is generated via
+///   `rmcp::handler::server::tool::schema_for_output::<T>()`.
+/// - **Schema caching**: for non-generic functions whose input/output schemas are type-derived,
+///   each generated `Arc<JsonObject>` is cached once in a process-wide `OnceLock`.
+/// - **Description extraction**: when `description = ...` is omitted, `///` doc comments (and
+///   macro doc attributes such as `#[doc = include_str!("...")]`) become the tool's MCP
+///   description, preserving intentional indentation and internal blank lines.
+///
+/// # Attributes
+///
+/// All arguments to `#[tool_fn(...)]` are optional:
+///
+/// | Attribute | Form | Description |
+/// | --- | --- | --- |
+/// | `name` | `name = "create"` | MCP tool name (defaults to the function name; supports dotted segments like `"pr.create"`). |
+/// | `title` | `title = "Create PR"` | Human-readable display title (`Tool::title`). |
+/// | `description` | `description = "..."` or expr | Overrides doc-comment extraction for `Tool::description`. |
+/// | `input_schema` | `input_schema = expr` | Custom `Arc<JsonObject>` overriding `Parameters<T>` schema inference. |
+/// | `output` | `output = MyOut` or `"path::MyOut"` | Shorthand for `schema_for_output::<MyOut>()`. Mutually exclusive with `output_schema`. |
+/// | `output_schema` | `output_schema = expr` | Custom `Arc<JsonObject>` output schema. Mutually exclusive with `output`. |
+/// | `annotations` | `annotations(read_only_hint = true, ...)` | Sets `ToolAnnotations` (`title`, `read_only_hint`, `destructive_hint`, `idempotent_hint`, `open_world_hint`). |
+/// | `icons` | `icons = expr` | Sets `Tool::icons`. |
+/// | `meta` | `meta = expr` | Sets MCP wire `Tool::meta`. |
+/// | `exposure` | `exposure = "direct"` or `Exposure` expr | Per-tool visibility override. String presets: `"direct"`, `"code_mode_only"` (alias `"code_mode"`), `"all"`, `"internal_code_only"`, `"hidden"`. Defaults to inheriting from parent router groups. |
+/// | `search_keywords` | `search_keywords = ["pr", "merge"]` | Search-only keywords/aliases indexed by Code Mode without polluting MCP wire `Tool::description` or `_meta`. |
+///
+/// # Examples
+///
+/// Basic stateless tool with `Parameters<T>` and doc-comment description:
+///
+/// ```rust,ignore
+/// use rmcp::handler::server::wrapper::Parameters;
+/// use rmcp_router::{McpRouter, tool, tool_fn};
+/// use schemars::JsonSchema;
+/// use serde::Deserialize;
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct GreetInput {
+///     /// Name of the person to greet.
+///     name: String,
+/// }
+///
+/// /// Greet a user by name.
+/// #[tool_fn(annotations(read_only_hint = true, idempotent_hint = true))]
+/// async fn greet(Parameters(input): Parameters<GreetInput>) -> String {
+///     format!("Hello, {}!", input.name)
+/// }
+///
+/// let router = McpRouter::new().tool(tool!(greet));
+/// ```
+///
+/// Stateful tool borrowing `&AppState` (no `Clone` required), with structured JSON output,
+/// exposure policy, and search-only keywords:
+///
+/// ```rust,ignore
+/// use rmcp::handler::server::wrapper::{Json, Parameters};
+/// use rmcp_router::{McpRouter, tool, tool_fn};
+/// use schemars::JsonSchema;
+/// use serde::{Deserialize, Serialize};
+///
+/// struct AppState {
+///     org: String,
+/// }
+///
+/// #[derive(Deserialize, JsonSchema)]
+/// struct CreateIssueInput {
+///     title: String,
+/// }
+///
+/// #[derive(Serialize, JsonSchema)]
+/// struct IssueOutput {
+///     url: String,
+/// }
+///
+/// /// Create a new issue in the configured organization.
+/// #[tool_fn(
+///     name = "create",
+///     title = "Create Issue",
+///     annotations(read_only_hint = false, destructive_hint = false),
+///     exposure = "code_mode_only",
+///     search_keywords = ["bug", "ticket", "issue tracker"],
+/// )]
+/// async fn create_issue(
+///     state: &AppState,
+///     Parameters(input): Parameters<CreateIssueInput>,
+/// ) -> Json<IssueOutput> {
+///     Json(IssueOutput {
+///         url: format!("https://example.com/{}/issues?title={}", state.org, input.title),
+///     })
+/// }
+///
+/// let router = McpRouter::new()
+///     .nest("issues", McpRouter::new().tool(tool!(create_issue)))
+///     .with_state(AppState { org: "driftcell".into() });
+/// ```
 #[proc_macro_attribute]
 pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
     let attr_ts: TokenStream2 = attr.into();
@@ -57,10 +174,33 @@ pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
     expand_tool_fn(attr_ts, input_ts).unwrap_or_else(|err| err.to_compile_error()).into()
 }
 
-/// Expands `tool!(path::to::handler_fn)` into
-/// `(path::to::handler_fn_tool_spec(), path::to::handler_fn_tool_handler)`.
+/// Expands a [`macro@tool_fn`] function path into a `(ToolSpec, handler)` pair for
+/// `McpRouter::tool` or `McpRouter::route`.
 ///
-/// Pairs seamlessly with [`macro@tool_fn`] and `McpRouter::tool` / `McpRouter::route`.
+/// Specifically, `tool!(path::to::handler_fn)` expands to:
+///
+/// ```text
+/// (path::to::handler_fn_tool_spec(), path::to::handler_fn_tool_handler)
+/// ```
+///
+/// Use `McpRouter::tool(tool!(my_fn))` to register under the tool's declared name (function
+/// name or `#[tool_fn(name = "...")]`), or `McpRouter::route("alias", tool!(my_fn))` to
+/// override the route path.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use rmcp_router::{McpRouter, tool, tool_fn};
+///
+/// #[tool_fn]
+/// async fn ping() -> String {
+///     "pong".into()
+/// }
+///
+/// let router = McpRouter::new()
+///     .tool(tool!(ping))
+///     .route("health.check", tool!(ping));
+/// ```
 #[proc_macro]
 pub fn tool(input: TokenStream) -> TokenStream {
     let path = parse_macro_input!(input as Path);
@@ -77,11 +217,35 @@ pub fn tool(input: TokenStream) -> TokenStream {
     quote! { (#spec_path(), #handler_path) }.into()
 }
 
-/// Expands `tools![fn_a, mod_b::fn_b, ...]` into a heterogeneous `Vec` of normalized routes
-/// ready to pass into `McpRouter::tools` / `McpRouter::try_tools`.
+/// Expands a comma-separated list of [`macro@tool_fn`] paths into a `Vec<RouterRoute<_>>`
+/// ready for `McpRouter::tools` or `McpRouter::try_tools`.
 ///
-/// Each function's tool name is taken from its `#[tool_fn]` metadata (defaulting to the
-/// function name, or overridden via `#[tool_fn(name = "...")]`).
+/// Each handler is normalized via `IntoRouterRoute::into_router_route`, allowing functions
+/// with different parameter extractors and return types to be registered in a single slice
+/// without manual boxing. Each tool's route name comes from its `#[tool_fn]` metadata
+/// (defaulting to the function name, or overridden via `#[tool_fn(name = "...")]`).
+///
+/// Passing an empty list (`tools![]`) produces an empty `Vec<RouterRoute<_>>`.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use rmcp_router::{McpRouter, tool_fn, tools};
+///
+/// #[tool_fn]
+/// async fn list() -> String {
+///     "[]".into()
+/// }
+///
+/// #[tool_fn(name = "get")]
+/// async fn get_item() -> String {
+///     "{}".into()
+/// }
+///
+/// let router = McpRouter::new()
+///     .summary("Item operations")
+///     .tools(tools![list, get_item]);
+/// ```
 #[proc_macro]
 pub fn tools(input: TokenStream) -> TokenStream {
     let paths = parse_macro_input!(input with Punctuated::<Path, Token![,]>::parse_terminated);
