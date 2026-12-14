@@ -5,6 +5,7 @@ use std::{
 };
 
 use rmcp::{
+    RoleServer,
     handler::server::{
         common::schema_for_empty_input,
         router::tool::{ToolRoute, ToolRouter},
@@ -14,7 +15,7 @@ use rmcp::{
         CallToolRequestParams, Implementation, ServerCapabilities, ServerConfig, Tool,
         ToolAnnotations,
     },
-    service::MaybeSend,
+    service::{MaybeSend, RequestContext},
 };
 
 use crate::{
@@ -313,6 +314,10 @@ impl<S> McpRouter<S> {
     }
 
     /// Builds a read-only [`RouterManifest`] snapshot of all groups and flattened routes.
+    ///
+    /// Note that `manifest()` is a non-validating snapshot: separator validity, 128-byte tool
+    /// name limits, and flattened-name collisions under [`ConflictPolicy::Fail`] are enforced
+    /// when compiling via [`Self::try_into_tool_router`] or [`Self::try_into_server_with_state`].
     pub fn manifest(&self) -> RouterManifest {
         let sep = self.config.separator.as_str();
         let groups = self
@@ -1008,12 +1013,9 @@ where
                         let inner_call = Arc::clone(&inner_call);
                         let state = Arc::clone(&state);
                         Box::pin(async move {
-                            let mut params = CallToolRequestParams::new(ctx.name);
-                            params.arguments = ctx.arguments;
-                            params.input_responses = ctx.input_responses;
-                            params.request_state = ctx.request_state;
+                            let (params, request_context) = into_call_parts(ctx);
                             let inner_ctx =
-                                ToolCallContext::new(state.as_ref(), params, ctx.request_context);
+                                ToolCallContext::new(state.as_ref(), params, request_context);
                             (inner_call)(inner_ctx).await
                         })
                     });
@@ -1041,12 +1043,9 @@ where
                         let inner_fb = Arc::clone(&inner_fb);
                         let state = Arc::clone(&state);
                         Box::pin(async move {
-                            let mut params = CallToolRequestParams::new(ctx.name);
-                            params.arguments = ctx.arguments;
-                            params.input_responses = ctx.input_responses;
-                            params.request_state = ctx.request_state;
+                            let (params, request_context) = into_call_parts(ctx);
                             let inner_ctx =
-                                ToolCallContext::new(state.as_ref(), params, ctx.request_context);
+                                ToolCallContext::new(state.as_ref(), params, request_context);
                             (inner_fb)(inner_ctx).await
                         })
                     },
@@ -1104,12 +1103,9 @@ where
                         let mapper = mapper.clone();
                         Box::pin(async move {
                             let inner_service = mapper(ctx.service);
-                            let mut params = CallToolRequestParams::new(ctx.name);
-                            params.arguments = ctx.arguments;
-                            params.input_responses = ctx.input_responses;
-                            params.request_state = ctx.request_state;
+                            let (params, request_context) = into_call_parts(ctx);
                             let inner_ctx =
-                                ToolCallContext::new(inner_service, params, ctx.request_context);
+                                ToolCallContext::new(inner_service, params, request_context);
                             (inner_call)(inner_ctx).await
                         })
                     });
@@ -1138,12 +1134,9 @@ where
                         let mapper = mapper.clone();
                         Box::pin(async move {
                             let inner_service = mapper(ctx.service);
-                            let mut params = CallToolRequestParams::new(ctx.name);
-                            params.arguments = ctx.arguments;
-                            params.input_responses = ctx.input_responses;
-                            params.request_state = ctx.request_state;
+                            let (params, request_context) = into_call_parts(ctx);
                             let inner_ctx =
-                                ToolCallContext::new(inner_service, params, ctx.request_context);
+                                ToolCallContext::new(inner_service, params, request_context);
                             (inner_fb)(inner_ctx).await
                         })
                     },
@@ -1374,4 +1367,23 @@ fn merge_annotations(
             Some(child)
         }
     }
+}
+
+pub(crate) fn into_call_parts<S>(
+    ctx: ToolCallContext<'_, S>,
+) -> (CallToolRequestParams, RequestContext<RoleServer>) {
+    let ToolCallContext {
+        service: _,
+        name,
+        arguments,
+        request_context,
+        input_responses,
+        request_state,
+        ..
+    } = ctx;
+    let mut params = CallToolRequestParams::new(name);
+    params.arguments = arguments;
+    params.input_responses = input_responses;
+    params.request_state = request_state;
+    (params, request_context)
 }
