@@ -31,10 +31,29 @@ impl<S> Clone for ScopedFallback<S> {
     }
 }
 
-/// A ready-to-serve [`ServerHandler`] produced by [`crate::McpRouter::into_server`].
+/// A ready-to-serve [`ServerHandler`] produced by [`crate::McpRouter::into_server`] or
+/// [`crate::McpRouter::into_server_with_state`].
 ///
 /// Cloning `McpServer` is O(1) via internal [`Arc`] handles, making it cheap for
 /// `StreamableHttpService` session factories.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rmcp::ServerHandler;
+/// use rmcp::model::{JsonObject, Tool};
+/// use rmcp_router::McpRouter;
+///
+/// let ping = Tool::new("ping", "Health check", Arc::new(JsonObject::new()));
+/// let server = McpRouter::new()
+///     .route("system.ping", (ping, || async { "pong".to_string() }))
+///     .try_into_server()?;
+///
+/// assert!(server.get_tool("system.ping").is_some());
+/// assert_eq!(server.manifest().routes.len(), 1);
+/// # Ok::<(), rmcp_router::RouterError>(())
+/// ```
 pub struct McpServer<S = ()> {
     pub(crate) router: Arc<ToolRouter<S>>,
     pub(crate) state: Arc<S>,
@@ -110,6 +129,12 @@ impl<S> McpServer<S> {
     }
 
     /// Fallible variant of [`Self::into_codemode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::codemode::CodeModeError::Validation`] if the compiled catalog contains
+    /// structural errors (such as identifier collisions, unreachable exposure, or dangling
+    /// `$ref` pointers).
     #[cfg(feature = "codemode-core")]
     #[cfg_attr(docsrs, doc(cfg(feature = "codemode-core")))]
     pub fn try_into_codemode(

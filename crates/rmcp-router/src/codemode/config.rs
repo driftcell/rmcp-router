@@ -397,6 +397,7 @@ impl SearchConfigBuilder {
 /// | `max_tool_calls` | 50 | `max_console_entries` | 200 |
 /// | `max_console_bytes` | 32 KiB | `strip_typescript` | `true` |
 /// | `read_only_only` | `false` | `deny_destructive` | `false` |
+/// | `max_concurrent_executions` | `0` (unlimited) | | |
 ///
 /// `max_steps = 0` disables the step limit, `max_tool_calls = 0` denies every tool call, and a
 /// zero console entry/byte budget starts truncation immediately. Within `ExecutionConfig`, other

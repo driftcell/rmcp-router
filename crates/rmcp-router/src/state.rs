@@ -19,6 +19,25 @@ use rmcp::{
 /// - When an owned handle is required (for example, in non-macro closures or when spawning
 ///   detached tasks), store `Arc<MyState>` on the router and extract `State<Arc<MyState>>`
 ///   so cloning only increments a reference count.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rmcp::model::{JsonObject, Tool};
+/// use rmcp_router::{McpRouter, State};
+///
+/// struct Config {
+///     env: String,
+/// }
+///
+/// let tool = Tool::new("env", "Return current environment", Arc::new(JsonObject::new()));
+/// let router = McpRouter::new()
+///     .route("env", (tool, |State(cfg): State<Arc<Config>>| async move { cfg.env.clone() }))
+///     .with_state::<()>(Arc::new(Config { env: "prod".into() }));
+///
+/// assert_eq!(router.manifest().routes.len(), 1);
+/// ```
 #[derive(Debug, Clone, Copy, Default)]
 pub struct State<S>(pub S);
 

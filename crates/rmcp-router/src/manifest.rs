@@ -7,6 +7,28 @@ use crate::{Exposure, Separator};
 const MAX_DERIVED_SUMMARY_CHARS: usize = 100;
 
 /// Read-only snapshot of an [`crate::McpRouter`]'s hierarchical groups and flattened routes.
+///
+/// Produced by [`crate::McpRouter::manifest`] or [`crate::McpServer::manifest`], and implements
+/// [`fmt::Display`] for human-readable startup summaries and snapshot testing.
+///
+/// # Examples
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rmcp::model::{JsonObject, Tool};
+/// use rmcp_router::McpRouter;
+///
+/// let tool = Tool::new("list", "List open pull requests", Arc::new(JsonObject::new()));
+/// let pr = McpRouter::<()>::new()
+///     .summary("Pull request tools")
+///     .route("list", (tool, || async { "[]".to_string() }));
+/// let manifest = McpRouter::new().nest("github.pr", pr).manifest();
+///
+/// assert_eq!(manifest.groups.len(), 1);
+/// assert_eq!(manifest.groups[0].path, "github.pr");
+/// assert_eq!(manifest.routes[0].path, "github.pr.list");
+/// assert!(manifest.to_string().contains("github.pr.list"));
+/// ```
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct RouterManifest {

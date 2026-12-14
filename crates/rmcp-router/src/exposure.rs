@@ -12,9 +12,32 @@ use serde::{Deserialize, Serialize};
 
 /// Orthogonal visibility and invocation controls for one MCP tool.
 ///
-/// Always available in core `rmcp-router` with zero runtime overhead when the
-/// `codemode` feature is disabled. When `codemode` is enabled, this policy is
-/// consumed directly from the router manifest without polluting `Tool._meta`.
+/// Always available in core `rmcp-router` with zero runtime overhead when `codemode-core` is
+/// disabled. When Code Mode is enabled, this policy is read directly from
+/// [`RouterManifest`](crate::RouterManifest) without polluting MCP wire `Tool._meta`.
+///
+/// # Presets
+///
+/// | Preset | `direct` | `search` | `code_mode` | Use case |
+/// | --- | :---: | :---: | :---: | --- |
+/// | [`Self::CODE_MODE_ONLY`] *(default)* | `false` | `true` | `true` | Progressive discovery & sandboxed execution |
+/// | [`Self::DIRECT`] | `true` | `false` | `false` | Classic MCP `tools/list` + `tools/call` only |
+/// | [`Self::ALL`] | `true` | `true` | `true` | Available both directly and in Code Mode |
+/// | [`Self::INTERNAL_CODE_ONLY`] | `false` | `false` | `true` | Hidden from search, callable by known JS path |
+/// | [`Self::HIDDEN`] | `false` | `false` | `false` | Disabled across all surfaces |
+///
+/// # Examples
+///
+/// ```rust
+/// use rmcp_router::Exposure;
+///
+/// let custom = Exposure::DIRECT.with_search(true);
+/// assert!(custom.is_valid());
+///
+/// // A tool that is searchable but callable nowhere is invalid:
+/// let invalid = Exposure::HIDDEN.with_search(true);
+/// assert!(!invalid.is_valid());
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exposure {
     /// If `true`, the tool is listed in MCP `tools/list` and directly callable via `tools/call`.
@@ -78,6 +101,22 @@ impl Default for Exposure {
 
 /// First-class router metadata produced by `#[tool_fn]` / `tool!()`, keeping
 /// [`Exposure`] and search-only keywords separate from MCP wire [`Tool::_meta`](Tool::meta).
+///
+/// # Examples
+///
+/// ```rust
+/// use std::sync::Arc;
+/// use rmcp::model::{JsonObject, Tool};
+/// use rmcp_router::{Exposure, ToolSpec};
+///
+/// let tool = Tool::new("create_pr", "Create a pull request", Arc::new(JsonObject::new()));
+/// let spec = ToolSpec::new(tool)
+///     .with_exposure(Exposure::CODE_MODE_ONLY)
+///     .with_search_keywords(["merge request", "pr", "  "]);
+///
+/// assert_eq!(spec.exposure, Some(Exposure::CODE_MODE_ONLY));
+/// assert_eq!(spec.search_keywords, vec!["merge request", "pr"]);
+/// ```
 #[derive(Debug, Clone)]
 pub struct ToolSpec {
     /// Pure MCP tool declaration (with clean `_meta`).

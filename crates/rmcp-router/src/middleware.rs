@@ -5,6 +5,11 @@
 //! and stateless [`crate::McpRouter<()>`] without requiring manual `Box::pin`, `ToolRoute::new_dyn`,
 //! or `Arc::clone` boilerplate. Write a plain named `async fn` borrowing `ToolCallContext<'_, S>`
 //! and pass it directly to [`from_fn`] or [`from_fn_with_state`].
+//!
+//! # Layer ordering
+//!
+//! Each [`crate::McpRouter::layer`] call wraps all previously registered routes and layers, so
+//! `.layer(inner).layer(outer)` runs `outer` first on request entry and last on response exit.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 

@@ -58,7 +58,7 @@ pub enum RouterError {
         len: usize,
     },
 
-    /// A custom separator was empty or contained whitespace.
+    /// A custom separator was empty or contained whitespace or control characters.
     #[error("invalid separator `{separator}`: separator cannot be empty or contain whitespace")]
     InvalidSeparator {
         /// The invalid separator string.
