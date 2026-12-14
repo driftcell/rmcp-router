@@ -1589,6 +1589,8 @@ async fn quickjs_with_namespace_shadowing_global_gets_suffix() {
     let executor = QuickJsExecutor::with_namespace("console");
     assert_eq!(executor.root_namespace(), "console_");
     assert_eq!(QuickJsExecutor::with_namespace("Object").root_namespace(), "Object_");
+    assert_eq!(QuickJsExecutor::with_namespace("Uint8Array").root_namespace(), "Uint8Array_");
+    assert_eq!(QuickJsExecutor::with_namespace("ArrayBuffer").root_namespace(), "ArrayBuffer_");
     assert_eq!(QuickJsExecutor::with_namespace("my-tools").root_namespace(), "my_tools");
 
     let cfg = ExecutionConfig::default();
