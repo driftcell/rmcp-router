@@ -3822,7 +3822,7 @@ async fn audit_verified_empty_bindings_custom_namespace_and_browse_ci_and_hidden
             .expect("execute_code");
         let text = res.content[0].as_text().unwrap().text.as_str();
         assert!(
-            text.contains("\"hasApi\": true") && text.contains("\"hasTools\": false"),
+            text.contains("\"hasApi\":true") && text.contains("\"hasTools\":false"),
             "custom namespace must be initialized instead of hardcoded tools: {text}"
         );
 

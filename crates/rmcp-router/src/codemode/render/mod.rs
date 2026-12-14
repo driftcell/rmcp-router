@@ -31,7 +31,7 @@
 //!     "execute_code",
 //!     &RenderConfig::default(),
 //! )?;
-//! assert!(text.contains("\"answer\": 42"));
+//! assert!(text.contains("\"answer\":42"));
 //! # Ok::<(), rmcp_router::codemode::CodeModeError>(())
 //! ```
 
