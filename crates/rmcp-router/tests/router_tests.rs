@@ -1585,6 +1585,29 @@ async fn quickjs_dag_shared_references_serialize_without_false_circular() {
 
 #[cfg(feature = "codemode")]
 #[tokio::test]
+async fn quickjs_with_namespace_shadowing_global_gets_suffix() {
+    let executor = QuickJsExecutor::with_namespace("console");
+    assert_eq!(executor.root_namespace(), "console_");
+    assert_eq!(QuickJsExecutor::with_namespace("Object").root_namespace(), "Object_");
+    assert_eq!(QuickJsExecutor::with_namespace("my-tools").root_namespace(), "my_tools");
+
+    let cfg = ExecutionConfig::default();
+    let out = executor
+        .execute(
+            "console.log('ready'); return Object.keys(console_);",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(out.ok, "empty-bindings execution failed: {:?}", out.error);
+    assert_eq!(out.result, json!([]));
+    assert_eq!(out.logs.len(), 1);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
 async fn quickjs_survives_user_mutating_builtins_and_validates_non_object_tool_args() {
     let executor = QuickJsExecutor::new();
     let cfg = ExecutionConfig::default();

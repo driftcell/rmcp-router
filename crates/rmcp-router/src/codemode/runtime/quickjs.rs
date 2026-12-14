@@ -228,10 +228,15 @@ impl QuickJsExecutor {
     }
 
     /// Creates a stateless executor with a custom root namespace used when initializing
-    /// an empty bindings object (sanitized to a valid JavaScript identifier).
+    /// an empty bindings object (sanitized to a valid JavaScript identifier). Names that
+    /// would shadow a runtime global (such as `console` or `Object`) gain a trailing `_`
+    /// suffix, mirroring reserved-word sanitization; see [`Self::root_namespace`].
     #[must_use]
     pub fn with_namespace(namespace: impl Into<String>) -> Self {
-        let sanitized = crate::codemode::schema::sanitize_identifier(&namespace.into());
+        let mut sanitized = crate::codemode::schema::sanitize_identifier(&namespace.into());
+        if crate::codemode::schema::sanitize::is_shadowed_global(&sanitized) {
+            sanitized.push('_');
+        }
         Self { root_namespace: sanitized }
     }
 
