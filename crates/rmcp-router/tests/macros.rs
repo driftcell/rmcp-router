@@ -1,4 +1,4 @@
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod common;
 
 use common::*;

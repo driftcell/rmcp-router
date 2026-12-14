@@ -1,6 +1,6 @@
 #![cfg(feature = "codemode-core")]
 
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod common;
 
 use common::*;
