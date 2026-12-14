@@ -680,7 +680,7 @@ impl MetaToolsConfigBuilder {
 
 /// Output formatting, optional structured content, and rendered-result truncation.
 ///
-/// Structured-content flags default to `false`, JSON pretty-printing to `true`, and
+/// Structured-content flags default to `false`, JSON pretty-printing to `false`, and
 /// `max_result_bytes` to 64 KiB. Structured keyword/exact search content has `total_matched`,
 /// `hits`, `not_found`, and `group` fields. Hierarchical browse responses instead include `mode`,
 /// visible `subgroups` and `tools`, entry counts, and truncation state. Structured execution
@@ -694,7 +694,8 @@ pub struct RenderConfig {
     pub include_structured_execute_result: bool,
     /// Whether to also populate `CallToolResult::structured_content` alongside rendered text for `search_tools`.
     pub include_structured_search_result: bool,
-    /// Whether to pretty-print rendered result JSON (default `true`).
+    /// Whether to pretty-print rendered result JSON (default `false`; compact JSON is
+    /// smaller for agent-visible output and parses identically).
     pub pretty_json_result: bool,
     /// Maximum UTF-8 byte length of the serialized JSON return payload rendered into text output.
     ///
@@ -709,7 +710,7 @@ impl Default for RenderConfig {
         Self {
             include_structured_execute_result: false,
             include_structured_search_result: false,
-            pretty_json_result: true,
+            pretty_json_result: false,
             max_result_bytes: 64 * 1024,
         }
     }
