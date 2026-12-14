@@ -187,6 +187,10 @@ pub fn tool_fn(attr: TokenStream, input: TokenStream) -> TokenStream {
 /// name or `#[tool_fn(name = "...")]`), or `McpRouter::route("alias", tool!(my_fn))` to
 /// override the route path.
 ///
+/// Because `#[tool_fn]` emits `<fn_name>_tool_spec` and `<fn_name>_tool_handler` in the
+/// defining module, reference handlers through their defining module path (or glob-reexport
+/// with `pub use module::*;`) rather than single-item `pub use module::handler_fn;`.
+///
 /// # Examples
 ///
 /// ```rust,ignore

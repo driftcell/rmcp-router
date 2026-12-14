@@ -289,10 +289,16 @@ impl CompiledCatalogParts {
             );
         }
 
-        // Prefix collision check: e.g. `tools.github` vs `tools.github.create_pr`.
-        for (segs_a, path_a, name_a) in &all_paths {
-            for (segs_b, path_b, name_b) in &all_paths {
-                if segs_a.len() < segs_b.len() && segs_b.starts_with(segs_a.as_slice()) {
+        // Prefix collision check in O(N log N): e.g. `tools.github` vs `tools.github.create_pr`.
+        // Sorting by path segments places every descendant contiguously after its prefix.
+        all_paths.sort_by(|a, b| a.0.cmp(&b.0));
+        for i in 0..all_paths.len() {
+            let (segs_a, path_a, name_a) = &all_paths[i];
+            for (segs_b, path_b, name_b) in &all_paths[i + 1..] {
+                if !segs_b.starts_with(segs_a.as_slice()) {
+                    break;
+                }
+                if segs_b.len() > segs_a.len() {
                     validation_errors.push(ValidationError::NamespacePathCollision {
                         prefix_tool: name_a.clone(),
                         prefix_path: path_a.clone(),
@@ -394,6 +400,9 @@ impl Catalog {
         hybrid_config: HybridSearchConfig,
     ) -> Result<Self, CodeModeError> {
         let mut parts = CompiledCatalogParts::compile(manifest, config, true, true);
+        if !parts.validation_errors.is_empty() {
+            return Err(CodeModeError::Validation(parts.validation_errors));
+        }
         let indexed_tools = std::mem::take(&mut parts.indexed_tools);
         let root_ident = parts.root_ident.clone();
         #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]

@@ -749,7 +749,6 @@ pub struct CodeModeBuilder<S = ()> {
     custom_searcher: Option<Arc<dyn AsyncToolSearcher>>,
     embedder: Option<Arc<dyn Embedder>>,
     reranker: Option<Arc<dyn Reranker>>,
-    hybrid_search: HybridSearchConfig,
     executor: Option<Arc<dyn CodeExecutor>>,
     renderer: Option<Arc<dyn OutputRenderer>>,
     layers: Vec<CodeModeLayer<S>>,
@@ -766,14 +765,16 @@ impl<S> CodeModeBuilder<S> {
             custom_searcher: None,
             embedder: None,
             reranker: None,
-            hybrid_search: HybridSearchConfig::default(),
             executor: None,
             renderer: None,
             layers: Vec::new(),
         }
     }
 
-    /// Replaces all common configuration with a pre-built [`CodeModeConfig`].
+    /// Replaces all configuration with a pre-built [`CodeModeConfig`].
+    ///
+    /// Note that this overwrites any individual builder settings (such as [`Self::namespace`] or
+    /// [`Self::inject_instructions`]) chained before it; prefer calling `.config(...)` first.
     #[must_use]
     pub fn config(mut self, config: CodeModeConfig) -> Self {
         self.config = CodeModeConfig::builder()
@@ -784,6 +785,7 @@ impl<S> CodeModeBuilder<S> {
             .inject_instructions(config.inject_instructions)
             .meta_tools(config.meta_tools)
             .search(config.search)
+            .hybrid_search(config.hybrid_search)
             .execution(config.execution)
             .render(config.render);
         self
@@ -843,7 +845,7 @@ impl<S> CodeModeBuilder<S> {
     /// Sets the [`HybridSearchConfig`] used when an [`Embedder`] or [`Reranker`] is configured.
     #[must_use]
     pub fn hybrid_search(mut self, hybrid_search: HybridSearchConfig) -> Self {
-        self.hybrid_search = hybrid_search;
+        self.config = self.config.hybrid_search(hybrid_search);
         self
     }
 
@@ -923,6 +925,10 @@ impl<S> CodeModeBuilder<S> {
     /// Pairs with [`crate::middleware::from_fn`] and [`crate::middleware::from_fn_with_state`].
     /// Tools invoked from inside `execute_code` still run [`crate::McpRouter::layer`]
     /// middleware without re-entering this outer layer.
+    ///
+    /// Note that this outer layer wraps a single synthetic dispatch route (`route.attr.name ==
+    /// "__codemode"`): inspect `ctx.name` at call time to distinguish `search_tools`,
+    /// `execute_code`, and direct tools rather than relying on `route.attr` at build time.
     #[cfg(not(feature = "local"))]
     #[must_use]
     pub fn layer<F>(mut self, wrapper: F) -> Self
@@ -987,18 +993,17 @@ impl<S> CodeModeBuilder<S> {
             ));
         }
 
-        if self.reranker.is_some() {
-            self.hybrid_search.validate(false)?;
-        }
-
         let config = self.validate_config()?;
+        if self.custom_searcher.is_none() {
+            config.hybrid_search.validate(false)?;
+        }
         #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let catalog = if let Some(reranker) = self.reranker.take() {
             Arc::new(Catalog::from_manifest_with_reranker(
                 self.inner.manifest(),
                 &config,
                 reranker,
-                self.hybrid_search.clone(),
+                config.hybrid_search.clone(),
             )?)
         } else {
             Arc::new(Catalog::from_manifest_with_async_searcher(
@@ -1084,11 +1089,10 @@ impl<S> CodeModeBuilder<S> {
             ));
         }
 
-        if self.embedder.is_some() || self.reranker.is_some() {
-            self.hybrid_search.validate(self.embedder.is_some())?;
-        }
-
         let config = self.validate_config()?;
+        if self.custom_searcher.is_none() {
+            config.hybrid_search.validate(self.embedder.is_some())?;
+        }
         #[cfg_attr(feature = "local", expect(clippy::arc_with_non_send_sync))]
         let catalog = if let Some(custom) = self.custom_searcher.take() {
             Arc::new(Catalog::from_manifest_with_async_searcher(
@@ -1103,7 +1107,7 @@ impl<S> CodeModeBuilder<S> {
                     &config,
                     self.embedder.take(),
                     self.reranker.take(),
-                    self.hybrid_search.clone(),
+                    config.hybrid_search.clone(),
                 )
                 .await?,
             )
@@ -1195,11 +1199,8 @@ impl<S> CodeModeBuilder<S> {
                 move |ctx: ToolCallContext<'_, S>| {
                     let cm = base.clone();
                     Box::pin(async move {
-                        let mut req = CallToolRequestParams::new(ctx.name);
-                        req.arguments = ctx.arguments;
-                        req.input_responses = ctx.input_responses;
-                        req.request_state = ctx.request_state;
-                        cm.dispatch_call_tool(req, ctx.request_context).await
+                        let (req, request_context) = crate::router::into_call_parts(ctx);
+                        cm.dispatch_call_tool(req, request_context).await
                     })
                 },
             );

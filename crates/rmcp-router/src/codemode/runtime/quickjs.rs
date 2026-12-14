@@ -21,6 +21,7 @@
 //! shares the server process. Use external isolation for hostile multi-tenant workloads. Tool
 //! policies depend on accurate MCP annotations and are not authorization. See the module and crate documentation for sandbox boundaries and threat model notes.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 #[cfg(feature = "local")]
 use std::future::Future;
@@ -206,16 +207,43 @@ const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
 /// let executor = QuickJsExecutor::new();
 /// # let _ = executor;
 /// ```
-#[derive(Debug, Default, Clone, Copy)]
-pub struct QuickJsExecutor;
+#[derive(Debug, Clone)]
+pub struct QuickJsExecutor {
+    root_namespace: String,
+}
+
+impl Default for QuickJsExecutor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl QuickJsExecutor {
-    /// Creates a stateless executor.
+    /// Creates a stateless executor using the default `"tools"` root namespace.
     ///
     /// Runtime state is created per execution, not stored in this value.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub fn new() -> Self {
+        Self { root_namespace: "tools".to_string() }
+    }
+
+    /// Creates a stateless executor with a custom root namespace used when initializing
+    /// an empty bindings object (sanitized to a valid JavaScript identifier). Names that
+    /// would shadow a runtime global (such as `console` or `Object`) gain a trailing `_`
+    /// suffix, mirroring reserved-word sanitization; see [`Self::root_namespace`].
+    #[must_use]
+    pub fn with_namespace(namespace: impl Into<String>) -> Self {
+        let mut sanitized = crate::codemode::schema::sanitize_identifier(&namespace.into());
+        if crate::codemode::schema::sanitize::is_shadowed_global(&sanitized) {
+            sanitized.push('_');
+        }
+        Self { root_namespace: sanitized }
+    }
+
+    /// Returns the configured fallback root namespace.
+    #[must_use]
+    pub fn root_namespace(&self) -> &str {
+        &self.root_namespace
     }
 }
 
@@ -340,31 +368,21 @@ fn execute_quickjs<'a>(
 
         let blocking_fut = tokio::task::spawn_blocking(move || {
             let _worker_permit = worker_permit;
-            let local_rt = match tokio::runtime::Builder::new_current_thread().enable_time().build()
-            {
-                Ok(rt) => rt,
-                Err(e) => {
-                    return Err(ExecuteError {
-                        kind: ExecutionErrorKind::Internal,
-                        message: format!("failed to create local runtime: {e}"),
-                        stack: None,
-                    });
-                }
-            };
-
-            local_rt.block_on(run_in_quickjs(
-                processed_code,
-                bindings,
-                root_namespace,
-                bridge,
-                config_clone,
-                deadline,
-                run_cancel_clone,
-                console_clone,
-                tool_calls_clone,
-                interrupt_clone,
-                tool_errors_clone,
-            ))
+            with_local_runtime(|local_rt| {
+                local_rt.block_on(run_in_quickjs(
+                    processed_code,
+                    bindings,
+                    root_namespace,
+                    bridge,
+                    config_clone,
+                    deadline,
+                    run_cancel_clone,
+                    console_clone,
+                    tool_calls_clone,
+                    interrupt_clone,
+                    tool_errors_clone,
+                ))
+            })
         });
 
         // Race blocking execution against wall-clock timeout and caller cancellation.
@@ -463,6 +481,42 @@ fn execute_quickjs<'a>(
     })
 }
 
+thread_local! {
+    static LOCAL_QUICKJS_RT: RefCell<Option<tokio::runtime::Runtime>> = const { RefCell::new(None) };
+}
+
+fn with_local_runtime<F>(f: F) -> Result<Value, ExecuteError>
+where
+    F: FnOnce(&tokio::runtime::Runtime) -> Result<Value, ExecuteError>,
+{
+    LOCAL_QUICKJS_RT.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            if slot.is_none() {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_time()
+                    .build()
+                    .map_err(|e| ExecuteError {
+                        kind: ExecutionErrorKind::Internal,
+                        message: format!("failed to create local runtime: {e}"),
+                        stack: None,
+                    })?;
+                *slot = Some(rt);
+            }
+            return f(slot.as_ref().expect("local runtime initialized above"));
+        }
+        // Fallback if somehow re-entered on the same OS thread.
+        let rt =
+            tokio::runtime::Builder::new_current_thread().enable_time().build().map_err(|e| {
+                ExecuteError {
+                    kind: ExecutionErrorKind::Internal,
+                    message: format!("failed to create local runtime: {e}"),
+                    stack: None,
+                }
+            })?;
+        f(&rt)
+    })
+}
+
 impl CodeExecutor for QuickJsExecutor {
     fn execute<'a>(
         &'a self,
@@ -472,7 +526,12 @@ impl CodeExecutor for QuickJsExecutor {
         config: &'a ExecutionConfig,
         cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput> {
-        execute_quickjs(code, bindings, invoker, config, cancel, None, "tools".to_string())
+        let root_namespace = bindings
+            .first()
+            .and_then(|binding| binding.path_segments.first())
+            .cloned()
+            .unwrap_or_else(|| self.root_namespace.clone());
+        execute_quickjs(code, bindings, invoker, config, cancel, None, root_namespace)
     }
 }
 

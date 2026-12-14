@@ -421,6 +421,24 @@ impl HybridSearchConfig {
                 }
             }
         }
+        if !self.min_vector_similarity.is_finite()
+            || !(-1.0..=1.0).contains(&self.min_vector_similarity)
+        {
+            return Err(CodeModeError::Search(
+                "HybridSearchConfig::min_vector_similarity must be finite and within [-1.0, 1.0]"
+                    .to_string(),
+            ));
+        }
+        if self.stage1_candidates == 0 {
+            return Err(CodeModeError::Search(
+                "HybridSearchConfig::stage1_candidates must be at least 1".to_string(),
+            ));
+        }
+        if self.embed_batch_size == 0 {
+            return Err(CodeModeError::Search(
+                "HybridSearchConfig::embed_batch_size must be at least 1".to_string(),
+            ));
+        }
         Ok(())
     }
 

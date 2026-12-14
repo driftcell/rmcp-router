@@ -17,6 +17,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 pub use crate::Exposure;
+use crate::codemode::search::HybridSearchConfig;
 
 pub(crate) fn normalize_group_key(raw: &str) -> String {
     let mut key = raw.trim();
@@ -397,7 +398,7 @@ impl SearchConfigBuilder {
 /// | `max_tool_calls` | 50 | `max_console_entries` | 200 |
 /// | `max_console_bytes` | 32 KiB | `strip_typescript` | `true` |
 /// | `read_only_only` | `false` | `deny_destructive` | `false` |
-/// | `max_concurrent_executions` | `0` (unlimited) | | |
+/// | `max_concurrent_executions` | `16` (`0` = unlimited) | | |
 ///
 /// `max_steps = 0` disables the step limit, `max_tool_calls = 0` denies every tool call, and a
 /// zero console entry/byte budget starts truncation immediately. Within `ExecutionConfig`, other
@@ -459,8 +460,8 @@ pub struct ExecutionConfig {
     pub strip_typescript: bool,
     /// Maximum number of concurrent `execute_code` runs allowed by [`CodeMode`](crate::codemode::CodeMode).
     ///
-    /// `0` disables the concurrency cap (default). Setting a positive bound prevents burst
-    /// timeouts from saturating Tokio's blocking thread pool or QuickJS heap memory.
+    /// Defaults to `16` to prevent burst timeouts from saturating Tokio's blocking thread pool
+    /// or QuickJS heap memory. Set to `0` to disable the concurrency cap.
     pub max_concurrent_executions: usize,
 }
 
@@ -477,7 +478,7 @@ impl Default for ExecutionConfig {
             read_only_only: false,
             deny_destructive: false,
             strip_typescript: true,
-            max_concurrent_executions: 0,
+            max_concurrent_executions: 16,
         }
     }
 }
@@ -789,6 +790,9 @@ pub struct CodeModeConfig {
     pub meta_tools: MetaToolsConfig,
     /// BM25F search configuration.
     pub search: SearchConfig,
+    /// Hybrid / vector search configuration used when an [`Embedder`](crate::codemode::Embedder)
+    /// or [`Reranker`](crate::codemode::Reranker) is configured.
+    pub hybrid_search: HybridSearchConfig,
     /// Sandboxed JavaScript execution configuration.
     pub execution: ExecutionConfig,
     /// Output template rendering configuration.
@@ -805,6 +809,7 @@ impl Default for CodeModeConfig {
             inject_instructions: true,
             meta_tools: MetaToolsConfig::default(),
             search: SearchConfig::default(),
+            hybrid_search: HybridSearchConfig::default(),
             execution: ExecutionConfig::default(),
             render: RenderConfig::default(),
         }
@@ -873,6 +878,13 @@ impl CodeModeConfigBuilder {
     #[must_use]
     pub fn search(mut self, search: SearchConfig) -> Self {
         self.inner.search = search;
+        self
+    }
+
+    /// Sets the [`HybridSearchConfig`].
+    #[must_use]
+    pub fn hybrid_search(mut self, hybrid_search: HybridSearchConfig) -> Self {
+        self.inner.hybrid_search = hybrid_search;
         self
     }
 
