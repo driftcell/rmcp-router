@@ -7,6 +7,8 @@
 
 Axum-style hierarchical tool routing, zero-clone borrowed state, typed middleware, first-class exposure control, manifest introspection, and optional built-in Code Mode for [`rmcp`](https://github.com/modelcontextprotocol/rust-sdk) 3.13+ MCP servers.
 
+![rmcp-router overview: hierarchical MCP tool routing, zero-clone borrowed state, typed middleware, Exposure, and optional Code Mode](https://raw.githubusercontent.com/driftcell/rmcp-router/main/docs/assets/rmcp-router-overview.png)
+
 - **Edition**: Rust 2024
 - **MSRV**: Rust 1.88
 - **Workspace crates**:
