@@ -133,9 +133,9 @@ impl HeadTailText {
             let chunk = text[..chunk_end].to_string();
             self.tail_bytes += chunk.len();
             self.tail.push_back(chunk);
+            self.trim_tail();
             text = &text[chunk_end..];
         }
-        self.trim_tail();
     }
 
     fn trim_tail(&mut self) {
