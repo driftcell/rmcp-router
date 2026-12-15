@@ -420,20 +420,14 @@ impl<S> CodeMode<S> {
             match acquired {
                 Some(permit) => Some(permit),
                 None => {
-                    let output = crate::codemode::runtime::ExecuteOutput {
-                        ok: false,
-                        result: Value::Null,
-                        error: Some(crate::codemode::runtime::ExecuteError {
+                    let output = crate::codemode::runtime::ExecuteOutput::failure(
+                        crate::codemode::runtime::ExecuteError {
                             kind: ExecutionErrorKind::Cancelled,
                             message: "execution cancelled while waiting for concurrency slot"
                                 .to_string(),
                             stack: None,
-                        }),
-                        logs: Vec::new(),
-                        logs_truncated: false,
-                        duration_ms: 0,
-                        tool_calls: 0,
-                    };
+                        },
+                    );
                     let rendered = self
                         .renderer
                         .render_execute(

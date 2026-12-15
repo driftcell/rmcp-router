@@ -401,7 +401,8 @@ impl SearchConfigBuilder {
 /// | `max_concurrent_executions` | `16` (`0` = unlimited) | | |
 ///
 /// `max_steps = 0` disables the step limit, `max_tool_calls = 0` denies every tool call, and a
-/// zero console entry/byte budget starts truncation immediately. Within `ExecutionConfig`, other
+/// zero console entry/byte budget omits every entry. Console collection retains a prefix plus a
+/// rolling tail so failures near the end remain visible. Within `ExecutionConfig`, other
 /// zero values are passed to
 /// the executor without builder normalization; do not treat them as portable “unlimited” flags.
 ///
@@ -439,11 +440,13 @@ pub struct ExecutionConfig {
     pub max_stack_size: usize,
     /// Maximum MCP tool invocations per execution. `0` denies every tool call.
     pub max_tool_calls: usize,
-    /// Maximum captured `console.*` entries. `0` marks log output truncated before the first entry.
+    /// Maximum retained `console.*` entries across the prefix and rolling tail. `0` omits every entry.
     pub max_console_entries: usize,
     /// Maximum total UTF-8 message bytes retained across `console.*` entries.
     ///
-    /// A truncation marker is additional to this budget. Zero starts truncation immediately.
+    /// The collector retains an early prefix using at most half of this budget and a rolling tail
+    /// using the remainder. Truncation markers are additional to this budget. Zero omits every
+    /// entry.
     pub max_console_bytes: usize,
     /// Whether to permit only tools explicitly annotated `read_only_hint = true`.
     ///
@@ -697,10 +700,12 @@ pub struct RenderConfig {
     /// Whether to pretty-print rendered result JSON (default `false`; compact JSON is
     /// smaller for agent-visible output and parses identically).
     pub pretty_json_result: bool,
-    /// Maximum UTF-8 byte length of the serialized JSON return payload rendered into text output.
+    /// Maximum retained UTF-8 byte length of the serialized JSON return payload rendered into text
+    /// output.
     ///
-    /// Helps bound LLM context usage. Set to `0` for unlimited. The truncation marker is appended
-    /// outside this budget. Structured content, console logs, and errors are not limited by it.
+    /// Helps bound LLM context usage. Set to `0` for unlimited. When exceeded, the head and tail of
+    /// the serialized JSON are retained and an omission notice is inserted between them outside
+    /// this budget. Structured content, console logs, and errors are not limited by it.
     /// Default is `64 KiB` (`65_536` bytes).
     pub max_result_bytes: usize,
 }
