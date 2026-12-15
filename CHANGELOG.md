@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0](https://github.com/driftcell/rmcp-router/compare/v0.12.0...v0.13.0) - 2026-12-15
+
+### Added
+
+- *(codemode)* [**breaking**] retain head and rolling tail for truncated output ([#39](https://github.com/driftcell/rmcp-router/pull/39))
+
+### Other
+
+- use expect instead of allow for shared fixtures ([#38](https://github.com/driftcell/rmcp-router/pull/38))
+
 ## [0.12.0](https://github.com/driftcell/rmcp-router/compare/v0.11.0...v0.12.0) - 2026-12-14
 
 ### Fixed
