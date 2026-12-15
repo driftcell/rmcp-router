@@ -275,19 +275,11 @@ fn execute_quickjs<'a>(
 
     Box::pin(async move {
         if cancel.is_cancelled() {
-            return ExecuteOutput {
-                ok: false,
-                result: Value::Null,
-                error: Some(ExecuteError {
-                    kind: ExecutionErrorKind::Cancelled,
-                    message: "execution cancelled before start".to_string(),
-                    stack: None,
-                }),
-                logs: Vec::new(),
-                logs_truncated: false,
-                duration_ms: 0,
-                tool_calls: 0,
-            };
+            return ExecuteOutput::failure(ExecuteError {
+                kind: ExecutionErrorKind::Cancelled,
+                message: "execution cancelled before start".to_string(),
+                stack: None,
+            });
         }
 
         let worker_permit = if let Some(semaphore) = exec_semaphore {
@@ -296,20 +288,11 @@ fn execute_quickjs<'a>(
                 () = cancel.cancelled() => None,
             };
             let Some(permit) = acquired else {
-                return ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError {
-                        kind: ExecutionErrorKind::Cancelled,
-                        message: "execution cancelled while waiting for concurrency slot"
-                            .to_string(),
-                        stack: None,
-                    }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 0,
-                };
+                return ExecuteOutput::failure(ExecuteError {
+                    kind: ExecutionErrorKind::Cancelled,
+                    message: "execution cancelled while waiting for concurrency slot".to_string(),
+                    stack: None,
+                });
             };
             Some(permit)
         } else {
@@ -318,19 +301,11 @@ fn execute_quickjs<'a>(
         let processed_code = match try_preprocess_code(code, config.strip_typescript) {
             Ok(code) => code,
             Err(message) => {
-                return ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError {
-                        kind: ExecutionErrorKind::StepLimit,
-                        message,
-                        stack: None,
-                    }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 0,
-                };
+                return ExecuteOutput::failure(ExecuteError {
+                    kind: ExecutionErrorKind::StepLimit,
+                    message,
+                    stack: None,
+                });
             }
         };
         let bindings = bindings.to_vec();
@@ -455,7 +430,7 @@ fn execute_quickjs<'a>(
         };
 
         let duration_ms = started.elapsed().as_millis() as u64;
-        let (logs, logs_truncated) = console.snapshot();
+        let snapshot = console.snapshot_with_omission();
         let calls_count = tool_calls.load(Ordering::Relaxed);
 
         match outcome {
@@ -463,8 +438,9 @@ fn execute_quickjs<'a>(
                 ok: true,
                 result,
                 error: None,
-                logs,
-                logs_truncated,
+                logs: snapshot.entries,
+                logs_truncated: snapshot.truncated,
+                logs_omission: snapshot.omission,
                 duration_ms,
                 tool_calls: calls_count,
             },
@@ -472,8 +448,9 @@ fn execute_quickjs<'a>(
                 ok: false,
                 result: Value::Null,
                 error: Some(error),
-                logs,
-                logs_truncated,
+                logs: snapshot.entries,
+                logs_truncated: snapshot.truncated,
+                logs_omission: snapshot.omission,
                 duration_ms,
                 tool_calls: calls_count,
             },

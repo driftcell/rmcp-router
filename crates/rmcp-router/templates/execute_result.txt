@@ -19,11 +19,17 @@
 ```
 {%- endif -%}
 {%- endif -%}
-{%- if !logs.is_empty() %}
+{%- if show_logs %}
 
 ### Console Logs{% if logs_truncated %} (truncated){% endif %}
 ```text
-{%- for entry in logs %}
+{%- for entry in logs_head %}
+[{{ entry.level }}] {{ entry.message }}
+{%- endfor %}
+{%- if let Some(notice) = logs_omission_notice %}
+{{ notice }}
+{%- endif %}
+{%- for entry in logs_tail %}
 [{{ entry.level }}] {{ entry.message }}
 {%- endfor %}
 ```

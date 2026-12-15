@@ -38,10 +38,13 @@
 //! [`ToolInvoker`] is a host capability, not a sandbox. Review the runtime sandbox boundaries before executing untrusted code.
 
 pub mod console;
+pub mod omission;
 pub mod preprocess;
 #[cfg(feature = "quickjs")]
 #[cfg_attr(docsrs, doc(cfg(feature = "quickjs")))]
 pub mod quickjs;
+
+pub use omission::{LogsOmission, OutputOmission};
 
 use std::fmt;
 use std::sync::Arc;
@@ -164,6 +167,7 @@ impl ExecuteError {
 /// values into [`ExecuteOutput::result`] is runtime-specific; `QuickJsExecutor` documents its
 /// conversions for values JSON cannot represent directly.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ExecuteOutput {
     /// Whether the script completed without uncaught errors or resource violations.
     pub ok: bool,
@@ -172,10 +176,13 @@ pub struct ExecuteOutput {
     /// Failure details when `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<ExecuteError>,
-    /// All `console.*` logs captured before completion or failure.
+    /// Retained `console.*` logs captured before completion or failure, ordered head then tail.
     pub logs: Vec<ConsoleEntry>,
     /// `true` if `console.*` output was truncated due to entry or byte limits.
     pub logs_truncated: bool,
+    /// Exact console omission counts and the head/tail split in [`ExecuteOutput::logs`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_omission: Option<LogsOmission>,
     /// Wall-clock execution duration in milliseconds.
     pub duration_ms: u64,
     /// Number of MCP tool invocations attempted during this run.
@@ -192,6 +199,7 @@ impl ExecuteOutput {
             error: None,
             logs: Vec::new(),
             logs_truncated: false,
+            logs_omission: None,
             duration_ms: 0,
             tool_calls: 0,
         }
@@ -206,6 +214,7 @@ impl ExecuteOutput {
             error: Some(error),
             logs: Vec::new(),
             logs_truncated: false,
+            logs_omission: None,
             duration_ms: 0,
             tool_calls: 0,
         }
@@ -288,7 +297,9 @@ pub trait ToolInvoker {
 /// - Return expected script/tool/resource failures in [`ExecuteOutput::error`] rather than
 ///   panicking. Preserve [`ExecutionErrorKind`] from [`ToolInvokeError`] where possible.
 /// - Apply output bounds and serialization rules appropriate to the runtime, and populate
-///   duration, tool-call count, logs, and truncation metadata accurately.
+///   duration, tool-call count, logs, and truncation metadata accurately. When logs are truncated,
+///   set [`ExecuteOutput::logs_omission`] so renderers can place the omission notice between the
+///   retained head and tail entries.
 ///
 /// The source string is passed **before** preprocessing. Use [`preprocess_code`](crate::codemode::runtime::preprocess::preprocess_code) when Markdown
 /// fences and lightweight TypeScript erasure should match the default executor.
@@ -348,18 +359,10 @@ impl CodeExecutor for UnavailableExecutor {
         _config: &'a ExecutionConfig,
         _cancel: CancellationToken,
     ) -> crate::BoxFuture<'a, ExecuteOutput> {
-        Box::pin(std::future::ready(ExecuteOutput {
-            ok: false,
-            result: Value::Null,
-            error: Some(ExecuteError {
-                kind: ExecutionErrorKind::Internal,
-                message: "no CodeExecutor is configured: enable the `quickjs` feature or install a custom executor via `CodeModeBuilder::executor(...)`".to_string(),
-                stack: None,
-            }),
-            logs: Vec::new(),
-            logs_truncated: false,
-            duration_ms: 0,
-            tool_calls: 0,
-        }))
+        Box::pin(std::future::ready(ExecuteOutput::failure(ExecuteError {
+            kind: ExecutionErrorKind::Internal,
+            message: "no CodeExecutor is configured: enable the `quickjs` feature or install a custom executor via `CodeModeBuilder::executor(...)`".to_string(),
+            stack: None,
+        })))
     }
 }

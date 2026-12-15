@@ -57,7 +57,7 @@ pub use render::{AskamaRenderer, OutputRenderer, PlainTextRenderer};
 pub use runtime::QuickJsExecutor;
 pub use runtime::{
     CodeExecutor, ConsoleEntry, ConsoleLevel, ExecuteCodeParams, ExecuteError, ExecuteOutput,
-    ToolBinding, ToolInvokeError, ToolInvoker,
+    LogsOmission, OutputOmission, ToolBinding, ToolInvokeError, ToolInvoker,
     preprocess::{preprocess_code, strip_markdown_fence},
 };
 pub use schema::{TsGenOptions, generate_dts, sanitize_identifier};

@@ -59,59 +59,39 @@ impl CodeExecutor for JsonPlanExecutor {
             let parsed: Value = match serde_json::from_str(&code) {
                 Ok(v) => v,
                 Err(e) => {
-                    return ExecuteOutput {
-                        ok: false,
-                        result: Value::Null,
-                        error: Some(ExecuteError {
-                            kind: ExecutionErrorKind::SyntaxError,
-                            message: format!("expected JSON plan: {e}"),
-                            stack: None,
-                        }),
-                        logs: Vec::new(),
-                        logs_truncated: false,
-                        duration_ms: 0,
-                        tool_calls: 0,
-                    };
+                    return ExecuteOutput::failure(ExecuteError {
+                        kind: ExecutionErrorKind::SyntaxError,
+                        message: format!("expected JSON plan: {e}"),
+                        stack: None,
+                    });
                 }
             };
 
             let tool = parsed["tool"].as_str().unwrap_or_default();
             if !allowed.iter().any(|name| name == tool) {
-                return ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError {
-                        kind: ExecutionErrorKind::PolicyDenied,
-                        message: format!("tool `{tool}` is not in allowed bindings"),
-                        stack: None,
-                    }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 0,
-                };
+                return ExecuteOutput::failure(ExecuteError {
+                    kind: ExecutionErrorKind::PolicyDenied,
+                    message: format!("tool `{tool}` is not in allowed bindings"),
+                    stack: None,
+                });
             }
 
             let args: Option<Map<String, Value>> = parsed["args"].as_object().cloned();
             match invoker.invoke(tool, args).await {
-                Ok(result) => ExecuteOutput {
-                    ok: true,
-                    result,
-                    error: None,
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 1,
-                },
-                Err(err) => ExecuteOutput {
-                    ok: false,
-                    result: Value::Null,
-                    error: Some(ExecuteError { kind: err.kind, message: err.message, stack: None }),
-                    logs: Vec::new(),
-                    logs_truncated: false,
-                    duration_ms: 0,
-                    tool_calls: 1,
-                },
+                Ok(result) => {
+                    let mut output = ExecuteOutput::success(result);
+                    output.tool_calls = 1;
+                    output
+                }
+                Err(err) => {
+                    let mut output = ExecuteOutput::failure(ExecuteError {
+                        kind: err.kind,
+                        message: err.message,
+                        stack: None,
+                    });
+                    output.tool_calls = 1;
+                    output
+                }
             }
         })
     }

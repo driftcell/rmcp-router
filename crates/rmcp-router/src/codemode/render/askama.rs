@@ -10,9 +10,11 @@ use crate::codemode::config::RenderConfig;
 use crate::codemode::error::CodeModeError;
 use crate::codemode::render::{
     BrowseSubgroupView, BrowseToolView, BrowseToolsView, ConciseToolView, OutputRenderer,
-    SearchConciseView, SearchDetailedView, format_result_json,
+    SearchConciseView, SearchDetailedView, format_result_json, split_logs,
 };
-use crate::codemode::runtime::{ConsoleEntry, ExecuteOutput};
+use crate::codemode::runtime::ConsoleEntry;
+use crate::codemode::runtime::ExecuteOutput;
+use crate::codemode::runtime::omission::format_logs_omission;
 
 #[derive(Template)]
 #[template(path = "search_concise.txt", escape = "none")]
@@ -61,7 +63,10 @@ struct ExecuteResultTemplate<'a> {
     error_kind: String,
     error_message: &'a str,
     error_stack: Option<&'a str>,
-    logs: &'a [ConsoleEntry],
+    logs_head: &'a [ConsoleEntry],
+    logs_tail: &'a [ConsoleEntry],
+    logs_omission_notice: Option<&'a str>,
+    show_logs: bool,
     logs_truncated: bool,
     execute_tool_name: &'a str,
 }
@@ -127,6 +132,11 @@ impl OutputRenderer for AskamaRenderer {
             None => (String::new(), "", None),
         };
 
+        let (logs_head, logs_tail, logs_omission) = split_logs(output);
+        let logs_omission_notice = logs_omission.map(|omission| format_logs_omission(&omission));
+        let logs_truncated = output.logs_truncated || logs_omission.is_some();
+        let show_logs = !output.logs.is_empty() || logs_truncated;
+
         let tpl = ExecuteResultTemplate {
             ok: output.ok,
             duration_ms: output.duration_ms,
@@ -136,8 +146,11 @@ impl OutputRenderer for AskamaRenderer {
             error_kind,
             error_message,
             error_stack,
-            logs: &output.logs,
-            logs_truncated: output.logs_truncated,
+            logs_head,
+            logs_tail,
+            logs_omission_notice: logs_omission_notice.as_deref(),
+            show_logs,
+            logs_truncated,
             execute_tool_name,
         };
         tpl.render().map_err(|e| CodeModeError::Render(e.to_string()))

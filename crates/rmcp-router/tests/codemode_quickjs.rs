@@ -86,6 +86,30 @@ async fn quickjs_with_namespace_shadowing_global_gets_suffix() {
 }
 #[cfg(feature = "codemode")]
 #[tokio::test]
+async fn quickjs_console_logs_keep_head_and_rolling_tail() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::builder().max_console_entries(4).max_console_bytes(10_000).build();
+    let out = executor
+        .execute(
+            "for (const word of ['zero', 'one', 'two', 'three', 'four', 'five']) console.log(word); return 'done';",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(out.ok, "console execution failed: {:?}", out.error);
+    let messages: Vec<&str> = out.logs.iter().map(|entry| entry.message.as_str()).collect();
+    assert_eq!(messages, ["zero", "one", "four", "five"]);
+    assert!(out.logs_truncated);
+    let omission = out.logs_omission.expect("missing logs omission metadata");
+    assert_eq!(omission.omitted_entries, 2);
+    assert_eq!(omission.omitted_bytes, "two".len() + "three".len());
+    assert_eq!(omission.head_entries, 2);
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
 async fn quickjs_survives_user_mutating_builtins_and_validates_non_object_tool_args() {
     let executor = QuickJsExecutor::new();
     let cfg = ExecutionConfig::default();
