@@ -127,7 +127,20 @@ impl HeadTailText {
         }
     }
 
-    fn push_tail(&mut self, mut text: &str) {
+    fn push_tail(&mut self, text: &str) {
+        if text.len() >= self.tail_cap {
+            self.omitted_bytes += self.tail_bytes;
+            self.tail.clear();
+            self.tail_bytes = 0;
+            let suffix_start = ceil_char_boundary(text, text.len() - self.tail_cap);
+            self.omitted_bytes += suffix_start;
+            self.push_tail_chunks(&text[suffix_start..]);
+            return;
+        }
+        self.push_tail_chunks(text);
+    }
+
+    fn push_tail_chunks(&mut self, mut text: &str) {
         while !text.is_empty() {
             let chunk_end = floor_char_boundary(text, text.len().min(CHUNK_SIZE));
             let chunk = text[..chunk_end].to_string();
@@ -240,6 +253,18 @@ mod tests {
         assert!(parts.head.len() + parts.tail.len() <= 5000);
         assert!(parts.head.chars().all(|c| c == 'x'));
         assert!(parts.tail.chars().all(|c| c == 'x'));
+    }
+
+    #[test]
+    fn streaming_head_tail_skips_discarded_middle_of_large_push() {
+        let text = "a".repeat(CHUNK_SIZE * 4 + 13);
+        let mut buffer = HeadTailText::new(100);
+        buffer.push_str(&text);
+        let parts = buffer.finish();
+        assert_eq!(parts.head.len(), 50);
+        assert_eq!(parts.tail.len(), 50);
+        assert_eq!(parts.omission.omitted_bytes, text.len() - 100);
+        assert_eq!(parts.head.len() + parts.tail.len() + parts.omission.omitted_bytes, text.len());
     }
 
     #[test]
