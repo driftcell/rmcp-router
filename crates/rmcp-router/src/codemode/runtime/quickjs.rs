@@ -38,8 +38,8 @@ use rquickjs::context::intrinsic::{
 };
 use rquickjs::function::Async;
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, Exception, Function,
-    Promise, Value as JsValue,
+    AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Coerced, Ctx, Exception, FromJs,
+    Function, Promise, Value as JsValue,
 };
 use serde_json::{Map, Value};
 #[cfg(not(feature = "local"))]
@@ -192,7 +192,8 @@ const TOOL_ERROR_ID_PROP: &str = "__codemode_tool_error_id";
 /// pattern and flags); `Map`
 /// becomes an object with stringified keys; `Set` becomes an array; `Error` becomes an object;
 /// and circular references become `"[Circular]"`. Object properties containing functions,
-/// symbols, or `undefined` are omitted. These conversions favor predictable agent-facing JSON
+/// symbols, or `undefined`, and properties whose getters throw, are omitted. Array elements whose
+/// reads throw become `null`. These conversions favor predictable agent-facing JSON
 /// over preserving JavaScript identity.
 ///
 /// # Cancellation
@@ -298,16 +299,7 @@ fn execute_quickjs<'a>(
         } else {
             None
         };
-        let processed_code = match try_preprocess_code(code, config.strip_typescript) {
-            Ok(code) => code,
-            Err(message) => {
-                return ExecuteOutput::failure(ExecuteError {
-                    kind: ExecutionErrorKind::StepLimit,
-                    message,
-                    stack: None,
-                });
-            }
-        };
+        let raw_code = code.to_string();
         let bindings = bindings.to_vec();
         let started = Instant::now();
         let deadline = started + config.timeout;
@@ -341,8 +333,14 @@ fn execute_quickjs<'a>(
         let config_clone = config.clone();
         let run_cancel_clone = run_cancel.clone();
 
-        let blocking_fut = tokio::task::spawn_blocking(move || {
+        let blocking_fut = tokio::task::spawn_blocking(move || -> Result<Value, ExecuteError> {
             let _worker_permit = worker_permit;
+            let processed_code = try_preprocess_code(&raw_code, config_clone.strip_typescript)
+                .map_err(|message| ExecuteError {
+                    kind: ExecutionErrorKind::StepLimit,
+                    message,
+                    stack: None,
+                })?;
             with_local_runtime(|local_rt| {
                 local_rt.block_on(run_in_quickjs(
                     processed_code,
@@ -680,13 +678,20 @@ async fn run_in_quickjs(
             .map_err(|e| internal_err("failed to bind tool invoker", e))?;
 
             // 3. Bootstrap `globalThis.console` and frozen `globalThis.<namespace>.*` inside a
-            //    private closure; returns a private `serializeResult` helper without exposing any
+            //    private closure; returns private serialization helpers without exposing any
             //    host hooks on `globalThis`.
             let bootstrap_fn: Function = ctx.eval(BOOTSTRAP_JS).catch(&ctx).map_err(|e| {
-                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+                map_caught_error(
+                    e,
+                    CaughtPhase::Runtime,
+                    &interrupt_reason,
+                    &tool_errors,
+                    &config,
+                    None,
+                )
             })?;
 
-            let serialize_fn: Function = bootstrap_fn
+            let helpers: rquickjs::Object = bootstrap_fn
                 .call((log_fn, invoke_fn, specs_json, root_namespace.as_str()))
                 .catch(&ctx)
                 .map_err(|e| {
@@ -696,15 +701,29 @@ async fn run_in_quickjs(
                         &interrupt_reason,
                         &tool_errors,
                         &config,
+                        None,
                     )
                 })?;
+            let serialize_fn: Function = helpers
+                .get("serialize")
+                .map_err(|e| internal_err("missing bootstrap serializer", e))?;
+            let safe_stringify_fn: Function = helpers
+                .get("safeStringify")
+                .map_err(|e| internal_err("missing bootstrap stringifier", e))?;
 
             // 4. Wrap and evaluate user code in an async IIFE on line 1 so stack trace line
             //    numbers align directly with the user's source.
             let wrapped = format!("(async () => {{ {code}\n}})()");
 
             let promise: Promise = ctx.eval(wrapped.as_bytes()).catch(&ctx).map_err(|e| {
-                map_caught_error(e, CaughtPhase::Compile, &interrupt_reason, &tool_errors, &config)
+                map_caught_error(
+                    e,
+                    CaughtPhase::Compile,
+                    &interrupt_reason,
+                    &tool_errors,
+                    &config,
+                    Some(&safe_stringify_fn),
+                )
             })?;
 
             let js_val: JsValue = tokio::select! {
@@ -716,6 +735,7 @@ async fn run_in_quickjs(
                             &interrupt_reason,
                             &tool_errors,
                             &config,
+                            Some(&safe_stringify_fn),
                         )
                     })?
                 }
@@ -739,7 +759,14 @@ async fn run_in_quickjs(
             };
 
             let json_str: String = serialize_fn.call((js_val,)).catch(&ctx).map_err(|e| {
-                map_caught_error(e, CaughtPhase::Runtime, &interrupt_reason, &tool_errors, &config)
+                map_caught_error(
+                    e,
+                    CaughtPhase::Runtime,
+                    &interrupt_reason,
+                    &tool_errors,
+                    &config,
+                    Some(&safe_stringify_fn),
+                )
             })?;
 
             serde_json::from_str::<Value>(&json_str).map_err(|e| ExecuteError {
@@ -756,11 +783,40 @@ async fn run_in_quickjs(
     let _ = tokio::time::timeout(std::time::Duration::from_millis(50), runtime.idle()).await;
     match result {
         Ok(inner) => inner,
-        Err(job_err) => Err(ExecuteError {
-            kind: ExecutionErrorKind::Internal,
-            message: format!("QuickJS async job error: {job_err}"),
-            stack: None,
-        }),
+        Err(job_err) => {
+            if let Some(err) = interrupt_execute_error(&interrupt_reason, &config) {
+                return Err(err);
+            }
+            context
+                .with(|ctx| {
+                    let value = match job_err.into_value(&ctx) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return Err(ExecuteError {
+                                kind: ExecutionErrorKind::RuntimeError,
+                                message: format!("QuickJS async job failed: {job_err}"),
+                                stack: None,
+                            });
+                        }
+                    };
+                    let caught = if let Some(exc) =
+                        value.as_object().and_then(|obj| Exception::from_object(obj.clone()))
+                    {
+                        CaughtError::Exception(exc)
+                    } else {
+                        CaughtError::Value(value)
+                    };
+                    Err(map_caught_error(
+                        caught,
+                        CaughtPhase::Runtime,
+                        &interrupt_reason,
+                        &tool_errors,
+                        &config,
+                        None,
+                    ))
+                })
+                .await
+        }
     }
 }
 
@@ -960,27 +1016,66 @@ fn is_oom_exception(exc: &Exception<'_>, message: &str) -> bool {
         && message.eq_ignore_ascii_case("out of memory")
 }
 
-fn map_caught_error(
-    caught: CaughtError<'_>,
+fn interrupt_execute_error(
+    interrupt_reason: &Mutex<Option<ExecutionErrorKind>>,
+    config: &ExecutionConfig,
+) -> Option<ExecuteError> {
+    let kind = (*interrupt_reason.lock().ok()?)?;
+    let message = match kind {
+        ExecutionErrorKind::Timeout => {
+            format!("execution timed out after {}ms", config.timeout.as_millis())
+        }
+        ExecutionErrorKind::StepLimit => {
+            format!("execution exceeded max_steps budget ({})", config.max_steps)
+        }
+        ExecutionErrorKind::Cancelled => "execution cancelled by client".to_string(),
+        other => format!("execution interrupted ({other})"),
+    };
+    Some(ExecuteError { kind, message, stack: None })
+}
+
+fn describe_thrown_value<'js>(
+    val: &JsValue<'js>,
+    safe_stringify: Option<&Function<'js>>,
+) -> String {
+    let ctx = val.ctx();
+    if let Some(safe_stringify) = safe_stringify
+        && let Ok(s) = safe_stringify.call::<_, String>((val.clone(),)).catch(ctx)
+        && !s.is_empty()
+    {
+        return s;
+    }
+
+    if val.is_null() {
+        return "null".to_string();
+    }
+    if val.is_undefined() {
+        return "undefined".to_string();
+    }
+    if let Some(s) = val.as_string()
+        && let Ok(s) = s.to_string()
+        && !s.is_empty()
+    {
+        return s;
+    }
+    if let Ok(Coerced(s)) = Coerced::<String>::from_js(ctx, val.clone()).catch(ctx)
+        && !s.is_empty()
+    {
+        return s;
+    }
+    "uncaught thrown value".to_string()
+}
+
+fn map_caught_error<'js>(
+    caught: CaughtError<'js>,
     phase: CaughtPhase,
     interrupt_reason: &Mutex<Option<ExecutionErrorKind>>,
     tool_errors: &Mutex<HashMap<u64, ExecutionErrorKind>>,
     config: &ExecutionConfig,
+    safe_stringify: Option<&Function<'js>>,
 ) -> ExecuteError {
-    if let Ok(guard) = interrupt_reason.lock()
-        && let Some(kind) = *guard
-    {
-        let message = match kind {
-            ExecutionErrorKind::Timeout => {
-                format!("execution timed out after {}ms", config.timeout.as_millis())
-            }
-            ExecutionErrorKind::StepLimit => {
-                format!("execution exceeded max_steps budget ({})", config.max_steps)
-            }
-            ExecutionErrorKind::Cancelled => "execution cancelled by client".to_string(),
-            other => format!("execution interrupted ({other})"),
-        };
-        return ExecuteError { kind, message, stack: None };
+    if let Some(err) = interrupt_execute_error(interrupt_reason, config) {
+        return err;
     }
 
     match caught {
@@ -1019,7 +1114,7 @@ fn map_caught_error(
             } else {
                 ExecuteError {
                     kind: ExecutionErrorKind::RuntimeError,
-                    message: format!("uncaught thrown value: {val:?}"),
+                    message: describe_thrown_value(&val, safe_stringify),
                     stack: None,
                 }
             }
@@ -1138,14 +1233,31 @@ const BOOTSTRAP_JS: &str = r#"
       }
       if (_Array_isArray(val)) {
         const arr = [];
-        for (let i = 0; i < val.length; i++) {
-          _Array_push.call(arr, normalizeForJson(val[i], seen, nextDepth));
+        let len = 0;
+        try {
+          const rawLen = val.length;
+          if (typeof rawLen === "number" && rawLen > 0) len = rawLen >>> 0;
+        } catch (_e) {}
+        for (let i = 0; i < len; i++) {
+          let item;
+          try {
+            item = val[i];
+          } catch (_e) {
+            _Array_push.call(arr, null);
+            continue;
+          }
+          _Array_push.call(arr, normalizeForJson(item, seen, nextDepth));
         }
         return arr;
       }
       const out = _Object_create(null);
       for (const k of _Object_keys(val)) {
-        const v = val[k];
+        let v;
+        try {
+          v = val[k];
+        } catch (_e) {
+          continue;
+        }
         if (v !== undefined && typeof v !== "function" && typeof v !== "symbol") {
           out[k] = normalizeForJson(v, seen, nextDepth);
         }
@@ -1163,7 +1275,12 @@ const BOOTSTRAP_JS: &str = r#"
       const s = _JSON_stringify(normalized);
       return s === undefined ? "null" : s;
     } catch (_e) {
-      return _JSON_stringify(_String(val));
+      try {
+        const s = _JSON_stringify(_String(val));
+        return s === undefined ? "null" : s;
+      } catch (_e2) {
+        return "null";
+      }
     }
   }
 
@@ -1174,9 +1291,13 @@ const BOOTSTRAP_JS: &str = r#"
     if (typeof val === "bigint") return _BigInt_toString.call(val) + "n";
     if (val instanceof _Error) return val.stack || (val.name + ": " + val.message);
     try {
-      return _JSON_stringify(normalizeForJson(val, new _WeakSet(), 0));
-    } catch (_e) {
+      const s = _JSON_stringify(normalizeForJson(val, new _WeakSet(), 0));
+      if (s !== undefined) return s;
+    } catch (_e) {}
+    try {
       return _String(val);
+    } catch (_e2) {
+      return "unprintable value";
     }
   }
 
@@ -1256,7 +1377,7 @@ const BOOTSTRAP_JS: &str = r#"
     }
   }
 
-  return serializeReturnValue;
+  return { serialize: serializeReturnValue, safeStringify: safeStringify };
 })
 "#;
 

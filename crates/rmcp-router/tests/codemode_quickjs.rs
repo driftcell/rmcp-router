@@ -890,3 +890,299 @@ async fn audit_verified_quickjs_unresolved_promise_releases_permit_and_thread() 
     })
     .await;
 }
+
+struct SlowToolInvoker;
+
+impl ToolInvoker for SlowToolInvoker {
+    fn invoke<'a>(
+        &'a self,
+        _mcp_tool_name: &'a str,
+        _arguments: Option<Map<String, Value>>,
+    ) -> rmcp_router::BoxFuture<'a, Result<Value, ToolInvokeError>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(json!({ "ok": true }))
+        })
+    }
+}
+
+fn slow_tool_binding() -> ToolBinding {
+    ToolBinding {
+        mcp_name: "slow".to_string(),
+        path_segments: vec!["tools".to_string(), "slow".to_string()],
+        annotations: Some(read_only_annotations()),
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_deeply_nested_parens_execute_without_false_step_limit() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+    let depth = 500;
+    let code = format!("return {}42{};", "(".repeat(depth), ")".repeat(depth));
+
+    let out =
+        executor.execute(&code, &[], Arc::new(AddInvoker), &cfg, CancellationToken::new()).await;
+    assert!(out.ok, "deeply nested parens failed: {:?}", out.error);
+    assert_eq!(out.result, json!(42));
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_typescript_preprocessing_is_bounded_by_timeout() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::builder().timeout(Duration::from_millis(1)).max_steps(0).build();
+    let code = format!("/*{}*/ return 42;", "a".repeat(8 * 1024 * 1024));
+
+    let start = std::time::Instant::now();
+    let out =
+        executor.execute(&code, &[], Arc::new(AddInvoker), &cfg, CancellationToken::new()).await;
+    assert!(!out.ok, "8MB source must not complete within 1ms timeout");
+    assert_eq!(
+        out.error.expect("timeout error").kind,
+        ExecutionErrorKind::Timeout,
+        "expected Timeout including preprocessing time"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "execution took {:?}, timeout did not bound preprocessing promptly",
+        start.elapsed()
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_microtask_loop_interrupts_map_to_timeout_and_step_limit() {
+    let executor = QuickJsExecutor::new();
+    let bindings = [slow_tool_binding()];
+    let source = "queueMicrotask(() => { while (true) {} }); return await tools.slow({});";
+
+    let timeout_cfg =
+        ExecutionConfig::builder().timeout(Duration::from_millis(300)).max_steps(0).build();
+    let out = executor
+        .execute(
+            source,
+            &bindings,
+            Arc::new(SlowToolInvoker),
+            &timeout_cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!out.ok);
+    let err = out.error.expect("timeout error");
+    assert_eq!(err.kind, ExecutionErrorKind::Timeout, "unexpected error: {err:?}");
+
+    let steps_cfg =
+        ExecutionConfig::builder().timeout(Duration::from_secs(5)).max_steps(2_000).build();
+    let out = executor
+        .execute(source, &bindings, Arc::new(SlowToolInvoker), &steps_cfg, CancellationToken::new())
+        .await;
+    assert!(!out.ok);
+    let err = out.error.expect("step limit error");
+    assert_eq!(err.kind, ExecutionErrorKind::StepLimit, "unexpected error: {err:?}");
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_microtask_thrown_values_and_cancellation_are_classified() {
+    let executor = QuickJsExecutor::new();
+    let bindings = [slow_tool_binding()];
+    let source = "queueMicrotask(() => { while (true) {} }); return await tools.slow({});";
+
+    for (microtask_src, expected_fragment) in [
+        (
+            "queueMicrotask(() => { throw 'microtask boom'; }); return await tools.slow({});",
+            "microtask boom",
+        ),
+        (
+            "queueMicrotask(() => { throw new Error('async job failure'); }); return await tools.slow({});",
+            "async job failure",
+        ),
+    ] {
+        let out = executor
+            .execute(
+                microtask_src,
+                &bindings,
+                Arc::new(SlowToolInvoker),
+                &ExecutionConfig::default(),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!out.ok);
+        let err = out.error.expect("job error");
+        assert_eq!(err.kind, ExecutionErrorKind::RuntimeError, "unexpected error: {err:?}");
+        assert!(
+            err.message.contains(expected_fragment),
+            "expected '{expected_fragment}' in message: {}",
+            err.message
+        );
+    }
+
+    let cancel_token = CancellationToken::new();
+    let cancel_bg = cancel_token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_bg.cancel();
+    });
+    let cancel_cfg =
+        ExecutionConfig::builder().timeout(Duration::from_secs(5)).max_steps(0).build();
+    let out = executor
+        .execute(source, &bindings, Arc::new(SlowToolInvoker), &cancel_cfg, cancel_token)
+        .await;
+    assert!(!out.ok);
+    let err = out.error.expect("cancellation error");
+    assert_eq!(err.kind, ExecutionErrorKind::Cancelled, "unexpected error: {err:?}");
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_non_error_thrown_values_format_cleanly_without_pointers() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+
+    let obj_out = executor
+        .execute(
+            "throw { code: 123, detail: 'bad input' };",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!obj_out.ok);
+    let obj_err = obj_out.error.expect("object throw error");
+    assert_eq!(obj_err.kind, ExecutionErrorKind::RuntimeError);
+    assert!(
+        obj_err.message.contains("\"code\":123") || obj_err.message.contains("123"),
+        "expected object contents in message: {}",
+        obj_err.message
+    );
+    assert!(!obj_err.message.contains("0x"), "pointer leaked in message: {}", obj_err.message);
+
+    let str_out = executor
+        .execute(
+            "throw 'plain string failure';",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!str_out.ok);
+    let str_err = str_out.error.expect("string throw error");
+    assert_eq!(str_err.kind, ExecutionErrorKind::RuntimeError);
+    assert!(
+        str_err.message.contains("plain string failure"),
+        "unexpected message: {}",
+        str_err.message
+    );
+    assert!(
+        !str_err.message.contains("String(Ok(") && !str_err.message.contains("0x"),
+        "debug representation leaked: {}",
+        str_err.message
+    );
+
+    let hostile_out = executor
+        .execute(
+            r#"
+            globalThis.JSON = null;
+            throw {
+                code: 123,
+                toString() { throw new Error('toString trap'); }
+            };
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!hostile_out.ok);
+    let hostile_err = hostile_out.error.expect("hostile throw error");
+    assert_eq!(hostile_err.kind, ExecutionErrorKind::RuntimeError);
+    assert!(
+        hostile_err.message.contains("123") && !hostile_err.message.contains("0x"),
+        "hostile object not serialized cleanly: {}",
+        hostile_err.message
+    );
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn quickjs_serialization_throwing_getters_and_proxy_traps_preserve_return() {
+    let executor = QuickJsExecutor::new();
+    let cfg = ExecutionConfig::default();
+
+    let getter_out = executor
+        .execute(
+            "return { ok: 1, get bad() { throw new Error('x'); } };",
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(getter_out.ok, "getter case failed: {:?}", getter_out.error);
+    assert_eq!(getter_out.result, json!({ "ok": 1 }));
+
+    let proxy_arr_out = executor
+        .execute(
+            r#"
+            return new Proxy([1, 2, 3], {
+                get(t, k) {
+                    if (k === 'length') throw new Error('len');
+                    return Reflect.get(t, k);
+                }
+            });
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(proxy_arr_out.ok, "proxy array failed: {:?}", proxy_arr_out.error);
+    assert!(proxy_arr_out.result.is_array(), "expected array result: {}", proxy_arr_out.result);
+
+    let elem_trap_out = executor
+        .execute(
+            r#"
+            return new Proxy([1, 2, 3], {
+                get(t, k) {
+                    if (k === '1') throw new Error('idx');
+                    return Reflect.get(t, k);
+                }
+            });
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(elem_trap_out.ok, "element trap proxy array failed: {:?}", elem_trap_out.error);
+    assert_eq!(elem_trap_out.result, json!([1, null, 3]));
+
+    let both_throw_out = executor
+        .execute(
+            r#"
+            return new Proxy({}, {
+                ownKeys() { throw new Error('ownKeys trap'); },
+                get(t, k) {
+                    if (k === Symbol.toPrimitive || k === 'toString' || k === 'valueOf') {
+                        return () => { throw new Error('string trap'); };
+                    }
+                    return Reflect.get(t, k);
+                }
+            });
+            "#,
+            &[],
+            Arc::new(AddInvoker),
+            &cfg,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(both_throw_out.ok, "fallback must not throw: {:?}", both_throw_out.error);
+    assert_eq!(both_throw_out.result, Value::Null);
+}
