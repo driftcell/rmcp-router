@@ -82,6 +82,7 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
 pub(crate) struct HeadTailText {
     head: String,
     head_cap: usize,
+    head_sealed: bool,
     tail: VecDeque<String>,
     tail_bytes: usize,
     tail_cap: usize,
@@ -102,6 +103,7 @@ impl HeadTailText {
         Self {
             head: String::with_capacity(head_cap),
             head_cap,
+            head_sealed: false,
             tail: VecDeque::new(),
             tail_bytes: 0,
             tail_cap,
@@ -113,13 +115,12 @@ impl HeadTailText {
     pub(crate) fn push_str(&mut self, mut text: &str) {
         self.total_bytes += text.len();
 
-        let head_remaining = self.head_cap.saturating_sub(self.head.len());
-        if head_remaining > 0 && !text.is_empty() {
+        if !self.head_sealed && !text.is_empty() {
+            let head_remaining = self.head_cap.saturating_sub(self.head.len());
             let prefix_end = floor_char_boundary(text, head_remaining);
-            if prefix_end > 0 {
-                self.head.push_str(&text[..prefix_end]);
-                text = &text[prefix_end..];
-            }
+            self.head.push_str(&text[..prefix_end]);
+            text = &text[prefix_end..];
+            self.head_sealed = self.head.len() == self.head_cap || !text.is_empty();
         }
 
         if !text.is_empty() {
@@ -265,6 +266,88 @@ mod tests {
         assert_eq!(parts.tail.len(), 50);
         assert_eq!(parts.omission.omitted_bytes, text.len() - 100);
         assert_eq!(parts.head.len() + parts.tail.len() + parts.omission.omitted_bytes, text.len());
+    }
+
+    #[test]
+    fn streaming_head_tail_does_not_reopen_head_after_boundary_gap() {
+        let input = "éé中ZZ";
+        let mut buffer = HeadTailText::new(7);
+        for chunk in ["éé", "中", "ZZ"] {
+            buffer.push_str(chunk);
+        }
+        let parts = buffer.finish();
+        assert_eq!(parts.head, "é");
+        assert_eq!(parts.tail, "ZZ");
+        assert_eq!(parts.omission, OutputOmission::bytes(5));
+        assert_eq!(parts.head.len() + parts.tail.len() + parts.omission.omitted_bytes, input.len());
+        assert!(input.starts_with(&parts.head));
+        assert!(input.ends_with(&parts.tail));
+        assert_eq!(&input[parts.head.len()..input.len() - parts.tail.len()], "é中");
+    }
+
+    #[test]
+    fn streaming_head_tail_matches_reference_across_random_chunks() {
+        const ALPHABET: &[&str] = &["a", "b", "é", "ß", "中", "日", "😀", "🦀", " "];
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_rand = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        for budget in 0..40 {
+            for _ in 0..200 {
+                let target_len = (next_rand() % 120) as usize;
+                let mut text = String::new();
+                while text.len() < target_len {
+                    text.push_str(ALPHABET[(next_rand() as usize) % ALPHABET.len()]);
+                }
+                let boundaries: Vec<usize> = text
+                    .char_indices()
+                    .map(|(index, _)| index)
+                    .chain(std::iter::once(text.len()))
+                    .collect();
+
+                let mut buffer = HeadTailText::new(budget);
+                let mut boundary_index = 0;
+                while boundary_index + 1 < boundaries.len() {
+                    let next_index = if next_rand().is_multiple_of(16) {
+                        boundaries.len() - 1
+                    } else {
+                        (boundary_index + 1 + (next_rand() as usize) % 7).min(boundaries.len() - 1)
+                    };
+                    buffer.push_str(&text[boundaries[boundary_index]..boundaries[next_index]]);
+                    boundary_index = next_index;
+                }
+                let parts = buffer.finish();
+                let context = format!("budget={budget}, text={text:?}");
+                assert!(text.starts_with(&parts.head), "{context}");
+                assert!(text.ends_with(&parts.tail), "{context}");
+                assert!(parts.head.len() + parts.tail.len() <= budget, "{context}");
+                assert_eq!(
+                    parts.head.len() + parts.tail.len() + parts.omission.omitted_bytes,
+                    text.len(),
+                    "{context}"
+                );
+                assert_eq!(
+                    parts.omission.omitted_bytes,
+                    text.len() - parts.head.len() - parts.tail.len(),
+                    "{context}"
+                );
+                let omitted = &text[parts.head.len()..text.len() - parts.tail.len()];
+                assert_eq!(omitted.len(), parts.omission.omitted_bytes, "{context}");
+                assert_eq!(format!("{}{}{}", parts.head, omitted, parts.tail), text, "{context}");
+
+                let (expected_head, expected_tail, expected_omission) =
+                    split_head_tail(&text, budget);
+                if text.len() > budget {
+                    assert_eq!(parts.head, expected_head, "{context}");
+                    assert_eq!(parts.tail, expected_tail, "{context}");
+                    assert_eq!(parts.omission, expected_omission, "{context}");
+                }
+            }
+        }
     }
 
     #[test]
