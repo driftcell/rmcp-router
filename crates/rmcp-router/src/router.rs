@@ -86,6 +86,7 @@ pub(crate) struct RouteEntry<S> {
     pub(crate) route: ToolRoute<S>,
     pub(crate) exposure: Option<Exposure>,
     pub(crate) search_keywords: Vec<String>,
+    seq: u64,
     // Exclusive upper bound on ancestor group length this route may inherit from per axis.
     // `None` = unrestricted; `Some(0)` = frozen; `Some(1)` = root group only; etc.
     exposure_inherit_limit: Option<usize>,
@@ -98,10 +99,16 @@ impl<S> Clone for RouteEntry<S> {
             route: self.route.clone(),
             exposure: self.exposure,
             search_keywords: self.search_keywords.clone(),
+            seq: self.seq,
             exposure_inherit_limit: self.exposure_inherit_limit,
             annotations_inherit_limit: self.annotations_inherit_limit,
         }
     }
+}
+
+pub(crate) struct FallbackEntry<S> {
+    pub(crate) seq: u64,
+    pub(crate) handler: Arc<DynCallToolHandler<S>>,
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +160,8 @@ impl Default for RouterConfig {
 /// [`Self::fallback`] registers a handler for unregistered tool calls within the current
 /// router's namespace. Nested fallbacks are matched longest-prefix-first before the root
 /// fallback. Overlapping flattened prefixes under a custom or underscore separator are
-/// rejected with [`RouterError::AmbiguousFallback`].
+/// rejected with [`RouterError::AmbiguousFallback`], except that identical flattened fallback
+/// prefixes replace the earlier fallback under [`ConflictPolicy::Overwrite`].
 ///
 /// # Group overview injection
 ///
@@ -185,7 +193,8 @@ pub struct McpRouter<S = ()> {
     pub(crate) routes: BTreeMap<Vec<String>, RouteEntry<S>>,
     pub(crate) groups: BTreeMap<Vec<String>, GroupMeta>,
     pub(crate) config: RouterConfig,
-    pub(crate) fallbacks: BTreeMap<Vec<String>, Arc<DynCallToolHandler<S>>>,
+    pub(crate) fallbacks: BTreeMap<Vec<String>, FallbackEntry<S>>,
+    next_seq: u64,
 }
 
 impl<S> Default for McpRouter<S> {
@@ -200,7 +209,14 @@ impl<S> Clone for McpRouter<S> {
             routes: self.routes.clone(),
             groups: self.groups.clone(),
             config: self.config.clone(),
-            fallbacks: self.fallbacks.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect(),
+            fallbacks: self
+                .fallbacks
+                .iter()
+                .map(|(k, v)| {
+                    (k.clone(), FallbackEntry { seq: v.seq, handler: Arc::clone(&v.handler) })
+                })
+                .collect(),
+            next_seq: self.next_seq,
         }
     }
 }
@@ -213,6 +229,7 @@ impl<S> McpRouter<S> {
             groups: BTreeMap::new(),
             config: RouterConfig::default(),
             fallbacks: BTreeMap::new(),
+            next_seq: 0,
         }
     }
 
@@ -344,7 +361,11 @@ impl<S> McpRouter<S> {
 
         let mut routes: Vec<RouteInfo> = Vec::with_capacity(self.routes.len());
         let mut seen_flattened: HashMap<String, usize> = HashMap::new();
-        for (segments, entry) in &self.routes {
+        let mut ordered_routes: Vec<_> = self.routes.iter().collect();
+        if self.config.conflict_policy == ConflictPolicy::Overwrite {
+            ordered_routes.sort_by_key(|(_, entry)| entry.seq);
+        }
+        for (segments, entry) in ordered_routes {
             let path = segments.join(sep);
             let mut tool = entry.route.attr.clone();
             tool.name = Cow::Owned(path.clone());
@@ -411,11 +432,12 @@ impl<S> McpRouter<S> {
             .fallbacks
             .into_iter()
             .map(|(prefix, fb)| {
+                let inner_fb = fb.handler;
                 let synthetic = ToolRoute::new_dyn(
                     Tool::new("__fallback", "", schema_for_empty_input()),
-                    move |ctx: ToolCallContext<'_, S>| (fb)(ctx),
+                    move |ctx: ToolCallContext<'_, S>| (inner_fb)(ctx),
                 );
-                (prefix, wrapper(synthetic).call)
+                (prefix, FallbackEntry { seq: fb.seq, handler: wrapper(synthetic).call })
             })
             .collect();
         self
@@ -439,7 +461,8 @@ impl<S> McpRouter<S> {
         H: CallToolHandler<S, A> + MaybeSend + Clone + 'static,
     {
         let route = ToolRoute::new(Tool::new("__fallback", "", schema_for_empty_input()), handler);
-        self.fallbacks.insert(Vec::new(), route.call);
+        let seq = self.next_sequence();
+        self.fallbacks.insert(Vec::new(), FallbackEntry { seq, handler: route.call });
         self
     }
 
@@ -473,6 +496,7 @@ impl<S> McpRouter<S> {
                 route: normalized.route,
                 exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
+                seq: 0,
                 exposure_inherit_limit: None,
                 annotations_inherit_limit: None,
             },
@@ -513,6 +537,7 @@ impl<S> McpRouter<S> {
                 route: normalized.route,
                 exposure: normalized.exposure,
                 search_keywords: normalized.search_keywords,
+                seq: 0,
                 exposure_inherit_limit: None,
                 annotations_inherit_limit: None,
             },
@@ -620,16 +645,20 @@ impl<S> McpRouter<S> {
             entry.default_exposure = meta.default_exposure.or(entry.default_exposure);
         }
 
-        for (sub_path, entry) in sub.routes {
+        let mut sub_routes: Vec<_> = sub.routes.into_iter().collect();
+        sub_routes.sort_by_key(|(_, entry)| entry.seq);
+        for (sub_path, entry) in sub_routes {
             let mut full_path = prefix_segs.clone();
             full_path.extend(sub_path);
             self.insert_route(full_path, entry)?;
         }
 
-        for (sub_fb_prefix, fb) in sub.fallbacks {
+        let mut sub_fallbacks: Vec<_> = sub.fallbacks.into_iter().collect();
+        sub_fallbacks.sort_by_key(|(_, fb)| fb.seq);
+        for (sub_fb_prefix, fb) in sub_fallbacks {
             let mut full_prefix = prefix_segs.clone();
             full_prefix.extend(sub_fb_prefix);
-            self.insert_fallback(full_prefix, fb)?;
+            self.insert_fallback(full_prefix, fb.handler)?;
         }
 
         Ok(self)
@@ -672,15 +701,19 @@ impl<S> McpRouter<S> {
             }
         }
 
-        for (path, entry) in other.routes {
+        let mut other_routes: Vec<_> = other.routes.into_iter().collect();
+        other_routes.sort_by_key(|(_, entry)| entry.seq);
+        for (path, entry) in other_routes {
             self.insert_route(path, entry)?;
         }
 
-        for (fb_prefix, fb) in other.fallbacks {
+        let mut other_fallbacks: Vec<_> = other.fallbacks.into_iter().collect();
+        other_fallbacks.sort_by_key(|(_, fb)| fb.seq);
+        for (fb_prefix, fb) in other_fallbacks {
             if fb_prefix.is_empty() && self.fallbacks.contains_key(&fb_prefix) {
                 continue;
             }
-            self.insert_fallback(fb_prefix, fb)?;
+            self.insert_fallback(fb_prefix, fb.handler)?;
         }
 
         Ok(self)
@@ -720,6 +753,7 @@ impl<S> McpRouter<S> {
                     route,
                     exposure: None,
                     search_keywords: Vec::new(),
+                    seq: 0,
                     exposure_inherit_limit: None,
                     annotations_inherit_limit: None,
                 },
@@ -848,12 +882,23 @@ impl<S> McpRouter<S> {
         }
     }
 
-    fn insert_route(&mut self, path: Vec<String>, entry: RouteEntry<S>) -> Result<(), RouterError> {
+    fn next_sequence(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        seq
+    }
+
+    fn insert_route(
+        &mut self,
+        path: Vec<String>,
+        mut entry: RouteEntry<S>,
+    ) -> Result<(), RouterError> {
         if self.config.conflict_policy == ConflictPolicy::Fail && self.routes.contains_key(&path) {
             return Err(RouterError::DuplicateRoute {
                 path: path.join(self.config.separator.as_str()),
             });
         }
+        entry.seq = self.next_sequence();
         self.routes.insert(path, entry);
         Ok(())
     }
@@ -870,12 +915,14 @@ impl<S> McpRouter<S> {
                 prefix: prefix.join(self.config.separator.as_str()),
             });
         }
-        self.fallbacks.insert(prefix, handler);
+        let seq = self.next_sequence();
+        self.fallbacks.insert(prefix, FallbackEntry { seq, handler });
         Ok(())
     }
 
     fn validate_scoped_fallback_namespaces(&self) -> Result<(), RouterError> {
         let sep = self.config.separator.as_str();
+        let overwrite = self.config.conflict_policy == ConflictPolicy::Overwrite;
         let mut paths = BTreeSet::new();
         paths.extend(self.groups.keys().cloned());
         paths.extend(self.fallbacks.keys().cloned());
@@ -893,6 +940,12 @@ impl<S> McpRouter<S> {
                     return false;
                 }
                 let flattened_path = path.join(sep);
+                if overwrite
+                    && flattened_path == flattened_prefix
+                    && self.fallbacks.contains_key(path.as_slice())
+                {
+                    return false;
+                }
                 let path_with_sep = format!("{flattened_path}{sep}");
                 prefix_with_sep.starts_with(&path_with_sep)
                     || path_with_sep.starts_with(&prefix_with_sep)
@@ -1025,6 +1078,7 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
+                        seq: entry.seq,
                         exposure_inherit_limit: entry.exposure_inherit_limit,
                         annotations_inherit_limit: entry.annotations_inherit_limit,
                     },
@@ -1035,7 +1089,8 @@ where
         let fallbacks = self
             .fallbacks
             .into_iter()
-            .map(|(prefix, inner_fb)| {
+            .map(|(prefix, fb)| {
+                let inner_fb = fb.handler;
                 let state = Arc::clone(&state);
                 let wrapped = ToolRoute::new_dyn(
                     Tool::new("__fallback", "", schema_for_empty_input()),
@@ -1050,11 +1105,17 @@ where
                         })
                     },
                 );
-                (prefix, wrapped.call)
+                (prefix, FallbackEntry { seq: fb.seq, handler: wrapped.call })
             })
             .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config, fallbacks }
+        McpRouter {
+            routes,
+            groups: self.groups,
+            config: self.config,
+            fallbacks,
+            next_seq: self.next_seq,
+        }
     }
 
     /// Maps an outer state `Outer` to `&S` for every route (and any configured [`Self::fallback`])
@@ -1115,6 +1176,7 @@ where
                         route: wrapped,
                         exposure: entry.exposure,
                         search_keywords: entry.search_keywords,
+                        seq: entry.seq,
                         exposure_inherit_limit: entry.exposure_inherit_limit,
                         annotations_inherit_limit: entry.annotations_inherit_limit,
                     },
@@ -1125,7 +1187,8 @@ where
         let fallbacks = self
             .fallbacks
             .into_iter()
-            .map(|(prefix, inner_fb)| {
+            .map(|(prefix, fb)| {
+                let inner_fb = fb.handler;
                 let mapper = mapper.clone();
                 let wrapped = ToolRoute::new_dyn(
                     Tool::new("__fallback", "", schema_for_empty_input()),
@@ -1141,11 +1204,17 @@ where
                         })
                     },
                 );
-                (prefix, wrapped.call)
+                (prefix, FallbackEntry { seq: fb.seq, handler: wrapped.call })
             })
             .collect();
 
-        McpRouter { routes, groups: self.groups, config: self.config, fallbacks }
+        McpRouter {
+            routes,
+            groups: self.groups,
+            config: self.config,
+            fallbacks,
+            next_seq: self.next_seq,
+        }
     }
 }
 
@@ -1199,7 +1268,12 @@ where
                 merge_annotations(acc.as_ref(), leaf)
             };
 
-        for (segments, mut entry) in self.routes {
+        let mut ordered_routes: Vec<_> = self.routes.into_iter().collect();
+        if conflict_policy == ConflictPolicy::Overwrite {
+            ordered_routes.sort_by_key(|(_, entry)| entry.seq);
+        }
+
+        for (segments, mut entry) in ordered_routes {
             let full_name = segments.join(sep);
             if full_name.len() > MAX_TOOL_NAME_LEN {
                 return Err(RouterError::ToolNameTooLong { len: full_name.len(), name: full_name });
@@ -1255,22 +1329,32 @@ where
         let conflict_policy = self.config.conflict_policy;
         let manifest = Arc::new(self.manifest());
         let mut raw_fallbacks = std::mem::take(&mut self.fallbacks);
-        let root_fallback = raw_fallbacks.remove(&Vec::new());
+        let root_fallback = raw_fallbacks.remove(&Vec::new()).map(|fb| fb.handler);
         let router = self.try_into_tool_router()?;
 
+        let mut ordered_fallbacks: Vec<_> = raw_fallbacks.into_iter().collect();
+        if conflict_policy == ConflictPolicy::Overwrite {
+            ordered_fallbacks.sort_by_key(|(_, fb)| fb.seq);
+        }
+
         let mut seen_fallbacks: HashMap<String, usize> = HashMap::new();
-        let mut scoped_fallbacks: Vec<ScopedFallback<S>> = Vec::with_capacity(raw_fallbacks.len());
-        for (segments, handler) in raw_fallbacks {
+        let mut scoped_fallbacks: Vec<ScopedFallback<S>> =
+            Vec::with_capacity(ordered_fallbacks.len());
+        for (segments, fb) in ordered_fallbacks {
             let prefix = segments.join(sep);
             if let Some(&existing_idx) = seen_fallbacks.get(&prefix) {
                 if conflict_policy == ConflictPolicy::Fail {
                     return Err(RouterError::DuplicateFallback { prefix });
                 }
-                scoped_fallbacks[existing_idx].handler = handler;
+                scoped_fallbacks[existing_idx].handler = fb.handler;
             } else {
                 let prefix_with_sep = format!("{prefix}{sep}");
                 seen_fallbacks.insert(prefix.clone(), scoped_fallbacks.len());
-                scoped_fallbacks.push(ScopedFallback { prefix, prefix_with_sep, handler });
+                scoped_fallbacks.push(ScopedFallback {
+                    prefix,
+                    prefix_with_sep,
+                    handler: fb.handler,
+                });
             }
         }
         scoped_fallbacks.sort_by(|a, b| {
