@@ -561,6 +561,7 @@ fn strip_typescript_syntax(
     work_budget: &mut usize,
 ) -> Result<String, String> {
     let tokens = tokenize(src, template_depth, work_budget)?;
+    let paren_matches = matching_parens(&tokens, src, work_budget)?;
     let mut out = src.as_bytes().to_vec();
     let n = tokens.len();
     let mut i = 0usize;
@@ -722,7 +723,7 @@ fn strip_typescript_syntax(
 
         // 5. Arrow function parameter & return types: `(a: string, b?: number): number => ...`
         if txt == "("
-            && let Some(close_paren) = find_matching_delim(&tokens, src, i, "(", ")", work_budget)?
+            && let Some(Some(close_paren)) = paren_matches.get(i).copied()
             && is_arrow_after_paren(&tokens, src, close_paren, work_budget)?
         {
             strip_param_list(&tokens, src, i, &mut out, work_budget)?;
@@ -921,6 +922,32 @@ fn skip_balanced_angles(
         i += 1;
     }
     Ok(None)
+}
+
+fn matching_parens(
+    tokens: &[Token],
+    src: &str,
+    work_budget: &mut usize,
+) -> Result<Vec<Option<usize>>, String> {
+    let mut matches = vec![None; tokens.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        consume_work(work_budget, 1)?;
+        if is_trivia(token) {
+            continue;
+        }
+        match token.text(src) {
+            "(" => stack.push(i),
+            ")" => {
+                if let Some(open) = stack.pop() {
+                    matches[open] = Some(i);
+                    matches[i] = Some(open);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(matches)
 }
 
 fn find_matching_delim(
@@ -1426,6 +1453,19 @@ return { first: fmt(first), ids: res.map(mapper) };"#;
             !processed.contains(": number"),
             "postfix broke interpolation scanning: {processed}"
         );
+    }
+
+    #[cfg(feature = "quickjs")]
+    #[test]
+    fn handles_deeply_nested_parens_within_budget() {
+        for depth in [62, 500, 2_000] {
+            let src = format!("return {}42{};", "(".repeat(depth), ")".repeat(depth));
+            let expected = src.clone();
+            let public = preprocess_code(&src, true);
+            let strict = try_preprocess_code(&src, true).expect("within budget");
+            assert_eq!(public, expected);
+            assert_eq!(strict, public);
+        }
     }
 
     #[cfg(feature = "quickjs")]
