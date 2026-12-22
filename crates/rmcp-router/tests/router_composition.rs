@@ -268,6 +268,7 @@ fn summarize_description_preserves_inline_code_and_versions() {
 #[test]
 fn router_overwrite_deduplicates_manifest_skips_empty_groups_and_rejects_control_separator() {
     // 1. ConflictPolicy::Overwrite deduplicates colliding flattened names in manifest().
+    // The later nested route ("Second") wins over the earlier direct route ("First").
     let router: McpRouter<()> = McpRouter::new()
         .separator(Separator::Underscore)
         .conflict_policy(ConflictPolicy::Overwrite)
@@ -275,7 +276,7 @@ fn router_overwrite_deduplicates_manifest_skips_empty_groups_and_rejects_control
         .nest("a", McpRouter::new().route("b", (bare_tool("b", "Second"), ok_handler)));
     let manifest = router.manifest();
     assert_eq!(manifest.routes.len(), 1, "overwritten flattened route should be deduplicated");
-    assert_eq!(manifest.routes[0].tool.description.as_deref(), Some("First"));
+    assert_eq!(manifest.routes[0].tool.description.as_deref(), Some("Second"));
 
     // 2. Empty described group is omitted from L0 server instructions.
     let srv = McpRouter::<()>::new()
@@ -388,4 +389,251 @@ fn merge_pinning_keeps_exposure_and_annotations_axes_independent() {
         exp_only.routes.iter().find(|route| route.path == "db.imported").expect("db.imported");
     assert_eq!(imported_exp.exposure, Some(Exposure::HIDDEN));
     assert!(imported_exp.tool.annotations.is_none());
+}
+
+async fn serve_and_call(server: rmcp_router::McpServer<()>, names: &[&str]) -> Vec<String> {
+    use rmcp::{ServiceExt, model::CallToolRequestParams};
+
+    let (server_io, client_io) = tokio::io::duplex(4096);
+    let server_task = spawn_server_task(async move {
+        let running = server.serve(server_io).await.expect("server serve");
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.expect("client serve");
+    let mut outputs = Vec::new();
+    for name in names {
+        let res = client
+            .call_tool(CallToolRequestParams::new((*name).to_string()))
+            .await
+            .expect("call_tool");
+        outputs.push(format!("{res:?}"));
+    }
+    let _ = client.cancel().await;
+    server_task.abort();
+    outputs
+}
+
+fn tagged_tool(desc: &str, read_only: bool) -> rmcp::model::Tool {
+    bare_tool("ignored", desc).annotate(ToolAnnotations::new().read_only(read_only))
+}
+
+#[tokio::test]
+async fn overwrite_route_collisions_follow_registration_order() {
+    type RouteCase = (McpRouter<()>, &'static str, Vec<String>, bool, &'static str);
+
+    run_compat(async {
+        let cases: Vec<RouteCase> = vec![
+            (
+                McpRouter::new()
+                    .separator(Separator::Underscore)
+                    .conflict_policy(ConflictPolicy::Overwrite)
+                    .route(
+                        "a_b",
+                        (tagged_tool("first_registered", false), || async {
+                            "route_a_b".to_string()
+                        }),
+                    )
+                    .route(
+                        "a.b",
+                        (tagged_tool("second_registered", true), || async {
+                            "route_a.b".to_string()
+                        }),
+                    ),
+                "second_registered",
+                vec!["a".to_string(), "b".to_string()],
+                true,
+                "route_a.b",
+            ),
+            (
+                McpRouter::new()
+                    .separator(Separator::Underscore)
+                    .conflict_policy(ConflictPolicy::Overwrite)
+                    .route(
+                        "a.b",
+                        (tagged_tool("second_registered", true), || async {
+                            "route_a.b".to_string()
+                        }),
+                    )
+                    .route(
+                        "a_b",
+                        (tagged_tool("first_registered", false), || async {
+                            "route_a_b".to_string()
+                        }),
+                    ),
+                "first_registered",
+                vec!["a_b".to_string()],
+                false,
+                "route_a_b",
+            ),
+            (
+                McpRouter::new()
+                    .separator(Separator::Underscore)
+                    .conflict_policy(ConflictPolicy::Overwrite)
+                    .route(
+                        "a_b",
+                        (tagged_tool("direct_a_b", false), || async { "direct_a_b".to_string() }),
+                    )
+                    .nest(
+                        "a",
+                        McpRouter::new().route(
+                            "b",
+                            (tagged_tool("nested_b", true), || async { "nested_b".to_string() }),
+                        ),
+                    ),
+                "nested_b",
+                vec!["a".to_string(), "b".to_string()],
+                true,
+                "nested_b",
+            ),
+            (
+                McpRouter::new()
+                    .separator(Separator::Underscore)
+                    .conflict_policy(ConflictPolicy::Overwrite)
+                    .nest(
+                        "a",
+                        McpRouter::new().route(
+                            "b",
+                            (tagged_tool("nested_b", true), || async { "nested_b".to_string() }),
+                        ),
+                    )
+                    .route(
+                        "a_b",
+                        (tagged_tool("direct_a_b", false), || async { "direct_a_b".to_string() }),
+                    ),
+                "direct_a_b",
+                vec!["a_b".to_string()],
+                false,
+                "direct_a_b",
+            ),
+        ];
+
+        for (router, expected_desc, expected_segments, expected_read_only, expected_marker) in cases
+        {
+            let manifest = router.manifest();
+            assert_eq!(manifest.routes.len(), 1, "flattened collision must be deduplicated");
+            let info = &manifest.routes[0];
+            assert_eq!(info.path, "a_b");
+            assert_eq!(info.segments, expected_segments);
+            assert_eq!(info.tool.description.as_deref(), Some(expected_desc));
+            assert_eq!(
+                info.tool.annotations.as_ref().and_then(|ann| ann.read_only_hint),
+                Some(expected_read_only),
+            );
+
+            let tool_router = router.clone().into_tool_router();
+            let compiled_tool = tool_router.get("a_b").expect("compiled route a_b");
+            assert_eq!(compiled_tool.description.as_deref(), Some(expected_desc));
+            assert_eq!(
+                compiled_tool.annotations.as_ref().and_then(|ann| ann.read_only_hint),
+                Some(expected_read_only),
+            );
+
+            let server = router.into_server();
+            assert_eq!(server.manifest().routes.len(), 1);
+            assert_eq!(
+                server.manifest().routes[0].tool.description.as_deref(),
+                Some(expected_desc)
+            );
+            assert_eq!(
+                server.get_tool("a_b").and_then(|t| t.description.map(|d| d.to_string())),
+                Some(expected_desc.to_string()),
+            );
+            let outputs = serve_and_call(server, &["a_b"]).await;
+            assert!(
+                outputs[0].contains(expected_marker),
+                "expected dispatch marker {expected_marker}, got {}",
+                outputs[0],
+            );
+        }
+
+        for fail_router in [
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .route("a_b", (bare_tool("a_b", "one"), ok_handler))
+                .route("a.b", (bare_tool("b", "two"), ok_handler)),
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .route("a.b", (bare_tool("b", "two"), ok_handler))
+                .route("a_b", (bare_tool("a_b", "one"), ok_handler)),
+        ] {
+            assert!(matches!(
+                fail_router.clone().try_into_tool_router(),
+                Err(RouterError::DuplicateRoute { .. })
+            ));
+            assert!(matches!(
+                fail_router.try_into_server(),
+                Err(RouterError::DuplicateRoute { .. })
+            ));
+        }
+    })
+    .await;
+}
+
+async fn fb_alpha() -> String {
+    "fallback_alpha_won".to_string()
+}
+
+async fn fb_beta() -> String {
+    "fallback_beta_won".to_string()
+}
+
+#[tokio::test]
+async fn overwrite_scoped_fallback_collisions_follow_registration_order() {
+    run_compat(async {
+        let alpha_first = || {
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .conflict_policy(ConflictPolicy::Overwrite)
+                .nest("a_b", McpRouter::new().fallback(fb_alpha))
+                .nest("a.b", McpRouter::new().fallback(fb_beta))
+        };
+        let beta_first = || {
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .conflict_policy(ConflictPolicy::Overwrite)
+                .nest("a.b", McpRouter::new().fallback(fb_beta))
+                .nest("a_b", McpRouter::new().fallback(fb_alpha))
+        };
+
+        for (router, winner) in
+            [(alpha_first(), "fallback_beta_won"), (beta_first(), "fallback_alpha_won")]
+        {
+            let server = router
+                .try_into_server()
+                .expect("Overwrite must allow flattened fallback replacement");
+            let outputs = serve_and_call(server, &["a_b_unregistered"]).await;
+            assert!(
+                outputs[0].contains(winner),
+                "expected {winner} to handle a_b_unregistered, got {}",
+                outputs[0]
+            );
+        }
+
+        for fail_router in [
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .nest("a_b", McpRouter::new().fallback(fb_alpha))
+                .nest("a.b", McpRouter::new().fallback(fb_beta)),
+            McpRouter::new()
+                .separator(Separator::Underscore)
+                .nest("a.b", McpRouter::new().fallback(fb_beta))
+                .nest("a_b", McpRouter::new().fallback(fb_alpha)),
+        ] {
+            assert!(matches!(
+                fail_router.try_into_server(),
+                Err(RouterError::AmbiguousFallback { .. })
+            ));
+        }
+
+        let fallback_vs_route = McpRouter::new()
+            .separator(Separator::Underscore)
+            .conflict_policy(ConflictPolicy::Overwrite)
+            .nest("a_b", McpRouter::new().fallback(fb_alpha))
+            .nest("a.b", McpRouter::new().route("ping", tool!(ping)));
+        assert!(matches!(
+            fallback_vs_route.try_into_server(),
+            Err(RouterError::AmbiguousFallback { .. })
+        ));
+    })
+    .await;
 }
