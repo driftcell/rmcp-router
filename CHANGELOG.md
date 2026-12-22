@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1](https://github.com/driftcell/rmcp-router/compare/v0.13.0...v0.13.1) - 2026-12-22
+
+### Fixed
+
+- *(codemode)* fix schema edge cases in TypeScript declarations ([#49](https://github.com/driftcell/rmcp-router/pull/49))
+- *(codemode)* harden QuickJS preprocessing and error reporting ([#51](https://github.com/driftcell/rmcp-router/pull/51))
+- *(router)* honor registration order for Overwrite collisions ([#50](https://github.com/driftcell/rmcp-router/pull/50))
+- *(server)* return fallback argument errors as tool results ([#48](https://github.com/driftcell/rmcp-router/pull/48))
+- *(macros)* preserve lifetimes in borrowed-state tool wrappers ([#45](https://github.com/driftcell/rmcp-router/pull/45))
+- *(codemode)* preserve chronological order in streaming head-tail text ([#46](https://github.com/driftcell/rmcp-router/pull/46))
+- *(codemode)* align group filter and inline browse limit handling ([#47](https://github.com/driftcell/rmcp-router/pull/47))
+
 ## [0.13.0](https://github.com/driftcell/rmcp-router/compare/v0.12.0...v0.13.0) - 2026-12-15
 
 ### Added
