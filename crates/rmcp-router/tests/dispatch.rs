@@ -355,6 +355,93 @@ async fn nested_fallback_longest_prefix_and_conflict_handling() {
     })
     .await;
 }
+#[tokio::test]
+async fn fallback_argument_errors_match_route_tool_errors() {
+    run_compat(async {
+        use rmcp::{
+            ErrorData as McpError, ServiceExt,
+            model::{CallToolRequestParams, ErrorCode},
+            service::ServiceError,
+        };
+
+        #[derive(Deserialize, schemars::JsonSchema)]
+        struct CountInput {
+            x: u32,
+        }
+
+        #[tool_fn]
+        async fn typed_count(Parameters(input): Parameters<CountInput>) -> String {
+            format!("count={}", input.x)
+        }
+
+        async fn typed_fallback(
+            Parameters(input): Parameters<CountInput>,
+        ) -> Result<String, McpError> {
+            match input.x {
+                1 => Err(McpError::internal_error("fallback internal failure", None)),
+                2 => Err(McpError::invalid_params("custom invalid params", None)),
+                _ => Ok(format!("count={}", input.x)),
+            }
+        }
+
+        fn request(name: &'static str, arg: serde_json::Value) -> CallToolRequestParams {
+            let mut req = CallToolRequestParams::new(name);
+            req.arguments = serde_json::json!({ "x": arg }).as_object().cloned();
+            req
+        }
+
+        let server = McpRouter::new()
+            .route("typed.count", tool!(typed_count))
+            .fallback(typed_fallback)
+            .into_server();
+
+        let (server_io, client_io) = tokio::io::duplex(4096);
+        let server_task = spawn_server_task(async move {
+            let running = server.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let route_err = client
+            .call_tool(request("typed.count", serde_json::json!("not_a_number")))
+            .await
+            .expect("route argument error should be a tool result");
+        assert_eq!(route_err.is_error, Some(true));
+
+        let fallback_err = client
+            .call_tool(request("unregistered.count", serde_json::json!("not_a_number")))
+            .await
+            .expect("fallback argument error should be a tool result like normal routes");
+        assert_eq!(fallback_err.is_error, Some(true));
+        let route_text = route_err.content[0].as_text().expect("text content").text.as_str();
+        let fallback_text = fallback_err.content[0].as_text().expect("text content").text.as_str();
+        assert_eq!(fallback_text, route_text);
+
+        let internal = client
+            .call_tool(request("unregistered.count", serde_json::json!(1)))
+            .await
+            .expect_err("non-deserialization internal error must remain protocol Err");
+        assert!(matches!(
+            internal,
+            ServiceError::McpError(ref err) if err.code == ErrorCode::INTERNAL_ERROR
+        ));
+
+        let custom_invalid = client
+            .call_tool(request("unregistered.count", serde_json::json!(2)))
+            .await
+            .expect_err("custom INVALID_PARAMS without deserialization prefix must remain Err");
+        assert!(matches!(
+            custom_invalid,
+            ServiceError::McpError(ref err) if err.code == ErrorCode::INVALID_PARAMS
+                && err.message == "custom invalid params"
+        ));
+
+        let _ = client.cancel().await;
+        server_task.abort();
+    })
+    .await;
+}
+
 #[test]
 fn scoped_fallback_rejects_ambiguous_flattened_namespaces() {
     for separator in [Separator::Underscore, Separator::Dash, Separator::Custom("__")] {

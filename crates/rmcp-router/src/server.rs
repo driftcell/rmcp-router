@@ -7,13 +7,30 @@ use rmcp::{
         tool::{DynCallToolHandler, ToolCallContext},
     },
     model::{
-        CallToolRequestParams, CallToolResponse, ListToolsResult, PaginatedRequestParams,
-        ServerConfig, Tool,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorCode,
+        ListToolsResult, PaginatedRequestParams, ServerConfig, Tool,
     },
     service::{MaybeSend, MaybeSendFuture, RequestContext},
 };
 
 use crate::RouterManifest;
+
+// Match rmcp's private argument-error conversion in `ToolRouter::call`, including its message prefix check.
+const TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX: &str = "failed to deserialize parameters:";
+
+fn into_tool_argument_error(
+    result: Result<CallToolResponse, McpError>,
+) -> Result<CallToolResponse, McpError> {
+    match result {
+        Err(err)
+            if err.code == ErrorCode::INVALID_PARAMS
+                && err.message.starts_with(TOOL_ARGUMENT_DESERIALIZATION_ERROR_PREFIX) =>
+        {
+            Ok(CallToolResult::error(vec![ContentBlock::text(err.message)]).into())
+        }
+        other => other,
+    }
+}
 
 pub(crate) struct ScopedFallback<S> {
     pub(crate) prefix: String,
@@ -172,7 +189,7 @@ where
         if !route_registered && let Some(fallback) = self.resolve_fallback(ctx.name()) {
             #[cfg(feature = "tracing")]
             tracing::debug!(target: "rmcp_router::server", tool = "<unregistered>", fallback = true, route_registered, "dispatching tool to fallback");
-            let res = (fallback)(ctx).await;
+            let res = into_tool_argument_error((fallback)(ctx).await);
             #[cfg(feature = "tracing")]
             if let Err(ref err) = res {
                 tracing::warn!(target: "rmcp_router::server", tool = "<unregistered>", fallback = true, route_registered, error_code = err.code.0, "fallback tool call failed");
