@@ -44,6 +44,7 @@ examples:
     @cargo run --locked --package rmcp-router --example basic_router
     @cargo run --locked --package rmcp-router --features codemode --example codemode_workspace
     @cargo run --locked --package rmcp-router --features codemode-zh --example codemode_zh_search
+    @cargo run --locked --package rmcp-router --features codemode --example codemode_hybrid_search
     @cargo run --locked --package rmcp-router --features local,codemode --example local_with_codemode
     @cargo run --locked --package rmcp-router --no-default-features --features macros,codemode-core --example codemode_core_custom_executor
 

@@ -53,6 +53,9 @@ jobs:
       - name: Test
         run: just test
 
+      - name: Examples
+        run: just examples
+
   docs:
     name: Docs
     runs-on: ubuntu-latest
