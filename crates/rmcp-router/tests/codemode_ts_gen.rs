@@ -294,6 +294,142 @@ fn ts_gen_preserves_literal_and_nullable_semantics_and_bounds_cycles() {
     assert!(cyclic_dts.contains("export interface D24"), "missing cyclic DAG root");
     assert!(cyclic_dts.contains("next?: D0 | null;"), "lost recursive declaration:\n{cyclic_dts}");
 }
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_non_object_and_constrained_inputs_keep_input_param() {
+    let non_empty_cases = [
+        (
+            json!({ "type": "array", "items": { "type": "string" } }),
+            "export type DemoInput = string[];",
+        ),
+        (json!({ "enum": ["a", "b"] }), "export type DemoInput = \"a\" | \"b\";"),
+        (json!({ "type": "string" }), "export type DemoInput = string;"),
+        (json!({ "const": "hello" }), "export type DemoInput = \"hello\";"),
+        (json!({ "type": ["object", "string"] }), "input: DemoInput"),
+        (json!({ "not": { "type": "string" } }), "input: DemoInput"),
+        (json!({ "if": { "type": "string" }, "then": { "minLength": 1 } }), "input: DemoInput"),
+        (json!({ "patternProperties": { "^x": { "type": "string" } } }), "input: DemoInput"),
+        (json!({ "items": { "type": "string" } }), "input: DemoInput"),
+    ];
+    for (schema, expected) in non_empty_cases {
+        let schema: rmcp::model::JsonObject = serde_json::from_value(schema).unwrap();
+        let tool = Tool::new("demo", "Demo", Arc::new(schema));
+        let dts = generate_dts(&[&tool], &TsGenOptions::default());
+        assert!(
+            dts.contains("export function demo(input: DemoInput): Promise<unknown>;"),
+            "non-empty input schema dropped input param:\n{dts}"
+        );
+        assert!(dts.contains(expected), "missing `{expected}`:\n{dts}");
+    }
+
+    for schema in [
+        json!({}),
+        json!({ "type": "object" }),
+        json!({ "type": ["object"] }),
+        json!({ "type": "object", "additionalProperties": false }),
+    ] {
+        let schema: rmcp::model::JsonObject = serde_json::from_value(schema).unwrap();
+        let tool = Tool::new("demo", "Demo", Arc::new(schema));
+        let dts = generate_dts(&[&tool], &TsGenOptions::default());
+        assert!(
+            dts.contains("export function demo(): Promise<unknown>;"),
+            "empty object schema should omit input param:\n{dts}"
+        );
+    }
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_distinguishes_dollar_defs_and_definitions_refs() {
+    let both_schema: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": {
+            "a": { "$ref": "#/$defs/X" },
+            "b": { "$ref": "#/definitions/X" }
+        },
+        "required": ["a", "b"],
+        "$defs": { "X": { "type": "string" } },
+        "definitions": { "X": { "type": "number" } }
+    }))
+    .unwrap();
+    assert!(find_dangling_refs(&both_schema).is_empty());
+    let tool = Tool::new("demo", "Demo", Arc::new(both_schema));
+    let dts = generate_dts(&[&tool], &TsGenOptions::default());
+    assert!(dts.contains("export type X = string;"), "missing $defs X:\n{dts}");
+    assert!(dts.contains("a: X;"), "property a should use $defs X:\n{dts}");
+    assert!(dts.contains("b: DemoX;"), "property b should use distinct definitions X:\n{dts}");
+    assert!(dts.contains("export type DemoX = number;"), "missing definitions X:\n{dts}");
+
+    let only_dollar_defs: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/definitions/X" } },
+        "$defs": { "X": { "type": "string" } }
+    }))
+    .unwrap();
+    assert_eq!(find_dangling_refs(&only_dollar_defs), vec!["#/definitions/X".to_string()]);
+    let only_dollar_tool = Tool::new("demo", "Demo", Arc::new(only_dollar_defs));
+    let only_dollar_dts = generate_dts(&[&only_dollar_tool], &TsGenOptions::default());
+    assert!(
+        only_dollar_dts.contains("x?: unknown;"),
+        "cross-section ref leaked:\n{only_dollar_dts}"
+    );
+
+    let only_definitions: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "x": { "$ref": "#/$defs/X" } },
+        "definitions": { "X": { "type": "string" } }
+    }))
+    .unwrap();
+    assert_eq!(find_dangling_refs(&only_definitions), vec!["#/$defs/X".to_string()]);
+}
+
+#[cfg(feature = "codemode")]
+#[test]
+fn ts_gen_recursive_map_and_union_cycles_avoid_circular_aliases() {
+    let map_cycle: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "root": { "$ref": "#/$defs/Tree" } },
+        "$defs": {
+            "Tree": {
+                "type": "object",
+                "additionalProperties": { "$ref": "#/$defs/Tree" }
+            }
+        }
+    }))
+    .unwrap();
+    let map_tool = Tool::new("demo", "Demo", Arc::new(map_cycle));
+    let map_dts = generate_dts(&[&map_tool], &TsGenOptions::default());
+    assert!(
+        map_dts.contains("export type Tree = { [key: string]: Tree };"),
+        "recursive map should use index signature object type:\n{map_dts}"
+    );
+
+    let union_cycle: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "v": { "$ref": "#/$defs/A" } },
+        "$defs": {
+            "A": { "anyOf": [{ "$ref": "#/$defs/B" }, { "type": "null" }] },
+            "B": { "anyOf": [{ "$ref": "#/$defs/A" }, { "type": "string" }] }
+        }
+    }))
+    .unwrap();
+    let union_tool = Tool::new("demo", "Demo", Arc::new(union_cycle));
+    let union_dts = generate_dts(&[&union_tool], &TsGenOptions::default());
+    let has_circular_ab = union_dts.contains("export type A = B | null;")
+        && union_dts.contains("export type B = A | string;");
+    assert!(!has_circular_ab, "mutual union aliases circularly reference each other:\n{union_dts}");
+
+    let self_alias: rmcp::model::JsonObject = serde_json::from_value(json!({
+        "type": "object",
+        "properties": { "v": { "$ref": "#/$defs/A" } },
+        "$defs": { "A": { "$ref": "#/$defs/A" } }
+    }))
+    .unwrap();
+    let self_tool = Tool::new("demo", "Demo", Arc::new(self_alias));
+    let self_dts = generate_dts(&[&self_tool], &TsGenOptions::default());
+    assert!(!self_dts.contains("export type A = A;"), "self alias emitted:\n{self_dts}");
+}
+
 #[cfg(feature = "codemode-core")]
 #[test]
 fn audit_verified_catalog_policy_and_ts_gen_fixes() {
