@@ -26,7 +26,6 @@ struct DocFields {
 struct IndexedMeta {
     mcp_name: String,
     js_path: String,
-    group_segments: Vec<String>,
 }
 
 /// Pure-Rust fielded BM25F searcher with group filters and exact tool lookup.
@@ -115,11 +114,7 @@ impl Bm25fSearcher {
                 *df.entry(term.to_string()).or_insert(0) += 1;
             }
             docs.push(fields);
-            metas.push(IndexedMeta {
-                mcp_name,
-                js_path: entry.js_path,
-                group_segments: entry.group_segments,
-            });
+            metas.push(IndexedMeta { mcp_name, js_path: entry.js_path });
         }
 
         let n = metas.len().max(1) as f64;
@@ -211,20 +206,18 @@ impl Bm25fSearcher {
         if prefix.is_empty() {
             return true;
         }
+        let path = entry
+            .js_path
+            .strip_prefix(&format!("{}.", self.root_namespace))
+            .unwrap_or(&entry.js_path);
         if prefix.iter().any(|seg| seg.contains('*')) {
-            let full_segs: Vec<String> = entry
-                .js_path
-                .strip_prefix(&format!("{}.", self.root_namespace))
-                .unwrap_or(&entry.js_path)
-                .split('.')
-                .map(ToString::to_string)
-                .collect();
+            let full_segs: Vec<String> = path.split('.').map(ToString::to_string).collect();
             return crate::codemode::browse::matches_glob_ci(&full_segs, prefix);
         }
-        if entry.group_segments.len() < prefix.len() {
-            return false;
-        }
-        entry.group_segments.iter().zip(prefix.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        let mut segments = path.split('.');
+        prefix
+            .iter()
+            .all(|segment| segments.next().is_some_and(|seg| seg.eq_ignore_ascii_case(segment)))
     }
 
     fn score_doc(&self, doc_idx: usize, query_terms: &[String]) -> f64 {

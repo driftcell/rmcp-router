@@ -8,7 +8,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, Tool, Too
 use rmcp::{ServerHandler, ServiceExt};
 #[cfg(feature = "codemode")]
 use rmcp_router::codemode::{
-    CodeMode, CodeModeConfig, ExecutionConfig, MetaToolsConfig, schema::TsGenOptions,
+    CodeMode, CodeModeConfig, ExecutionConfig, MetaToolsConfig, RenderConfig, schema::TsGenOptions,
     schema::generate_dts,
 };
 use rmcp_router::{Exposure, McpRouter, Separator, tool, tool_fn};
@@ -656,6 +656,142 @@ async fn codemode_search_and_browse_group_normalization_collapse_and_limit_clamp
     })
     .await;
 }
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_regression_search_group_matches_tool_leaf() {
+    run_compat(async {
+        let router: McpRouter<()> = McpRouter::new().nest(
+            "github",
+            McpRouter::new().nest(
+                "pr",
+                McpRouter::new()
+                    .route("create", (bare_tool("create", "Create a pull request"), ok_handler))
+                    .route("list", (bare_tool("list", "List pull requests"), ok_handler)),
+            ),
+        );
+        let config = CodeModeConfig::builder()
+            .render(RenderConfig::builder().include_structured_search_result(true).build())
+            .build();
+        let cm = router.into_server().codemode().config(config).try_build().expect("valid codemode");
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let browse = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(json!({ "group": "github.pr.create" }).as_object().unwrap().clone()),
+            )
+            .await
+            .expect("browse exact tool path");
+        let browse_structured = browse.structured_content.as_ref().expect("browse structured");
+        assert_eq!(browse_structured["total_matched"], 1);
+        assert_eq!(browse_structured["hits"][0]["js_path"], "tools.github.pr.create");
+
+        for group in ["github.pr.create", "tools.github.pr.create", "GITHUB.PR.CREATE"] {
+            let res = client
+                .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                    json!({ "query": "create", "group": group }).as_object().unwrap().clone(),
+                ))
+                .await
+                .expect("keyword search with exact tool group");
+            let structured = res.structured_content.as_ref().expect("search structured");
+            assert_eq!(
+                structured["total_matched"],
+                1,
+                "group `{group}` should match tools.github.pr.create in keyword search: {structured}"
+            );
+            assert_eq!(structured["hits"].as_array().unwrap().len(), 1);
+            assert_eq!(structured["hits"][0]["js_path"], "tools.github.pr.create");
+        }
+
+        for (group, expected_total) in [("github", 2), ("github.pr", 2), ("github.pr.cre", 0)] {
+            let res = client
+                .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                    json!({ "query": "pull", "group": group }).as_object().unwrap().clone(),
+                ))
+                .await
+                .expect("keyword search with group prefix");
+            let structured = res.structured_content.as_ref().expect("search structured");
+            assert_eq!(
+                structured["total_matched"], expected_total,
+                "unexpected prefix match count for `{group}`: {structured}"
+            );
+        }
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
+#[cfg(feature = "codemode")]
+#[tokio::test]
+async fn codemode_regression_inline_browse_respects_limit() {
+    run_compat(async {
+        let router: McpRouter<()> = McpRouter::new().nest(
+            "github",
+            McpRouter::new().nest(
+                "pr",
+                McpRouter::new()
+                    .route("create", (bare_tool("create", "Create a pull request"), ok_handler))
+                    .route("list", (bare_tool("list", "List pull requests"), ok_handler))
+                    .route("merge", (bare_tool("merge", "Merge pull requests"), ok_handler)),
+            ),
+        );
+        let config = CodeModeConfig::builder()
+            .render(RenderConfig::builder().include_structured_search_result(true).build())
+            .build();
+        let cm =
+            router.into_server().codemode().config(config).try_build().expect("valid codemode");
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = spawn_server_task(async move {
+            let running = cm.serve(server_io).await.expect("serve");
+            let _ = running.waiting().await;
+        });
+        let client = ().serve(client_io).await.expect("client");
+
+        let unlimited = client
+            .call_tool(
+                CallToolRequestParams::new("search_tools")
+                    .with_arguments(json!({ "group": "github.pr" }).as_object().unwrap().clone()),
+            )
+            .await
+            .expect("default inline browse");
+        let unlimited_structured =
+            unlimited.structured_content.as_ref().expect("browse structured");
+        assert_eq!(unlimited_structured["total_matched"], 3);
+        assert_eq!(unlimited_structured["hits"].as_array().unwrap().len(), 3);
+
+        for (limit, expected_hits) in [(1, 1), (0, 1), (2, 2), (10, 3)] {
+            let res = client
+                .call_tool(CallToolRequestParams::new("search_tools").with_arguments(
+                    json!({ "group": "github.pr", "limit": limit }).as_object().unwrap().clone(),
+                ))
+                .await
+                .expect("limited inline browse");
+            let structured = res.structured_content.as_ref().expect("browse structured");
+            assert_eq!(
+                structured["total_matched"], 3,
+                "limit {limit} should preserve total matches before truncation: {structured}"
+            );
+            assert_eq!(
+                structured["hits"].as_array().unwrap().len(),
+                expected_hits,
+                "limit {limit} should bound displayed inline browse hits: {structured}"
+            );
+        }
+
+        client.cancel().await.expect("cancel");
+        server_task.await.expect("join");
+    })
+    .await;
+}
+
 #[cfg(feature = "codemode")]
 #[tokio::test]
 async fn codemode_execute_timeout_cancels_inner_tool_context_token() {
