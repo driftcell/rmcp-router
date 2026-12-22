@@ -229,6 +229,7 @@ fn render_namespace_body(node: &NamespaceNode<'_>, indent: usize, out: &mut Stri
                         tool_prefix: fn_name,
                         root_type_name: None,
                         in_progress: HashMap::new(),
+                        boundary_depth: 0,
                     };
                     schema_to_ts_type(&output_val, &mut ctx)
                 }
@@ -296,6 +297,7 @@ fn hoist_top_level_type(
         tool_prefix,
         root_type_name: Some(type_name.clone()),
         in_progress: HashMap::new(),
+        boundary_depth: 0,
     };
     let body = build_type_decl_body(schema, &mut ctx);
     ctx.scope.types.push(HoistedType { name: type_name.clone(), doc, body });
@@ -304,12 +306,21 @@ fn hoist_top_level_type(
 
 struct ResolveCtx<'a> {
     scope: &'a mut NamespaceScope,
+    /// Local definitions keyed by full JSON Pointer (`#/$defs/...` or `#/definitions/...`).
     defs: &'a BTreeMap<String, Value>,
     tool_prefix: &'a str,
     /// Allocated name of the enclosing root schema type (used to resolve self-root `"#"` refs).
     root_type_name: Option<String>,
-    /// Tracks `$ref` keys currently being expanded to prevent infinite recursion on cyclic schemas.
-    in_progress: HashMap<String, String>,
+    /// Tracks local `$ref` pointers currently being expanded to prevent infinite recursion.
+    in_progress: HashMap<String, InProgressRef>,
+    /// Nesting depth of TypeScript-deferred positions (object properties, index signatures, array
+    /// elements). Cycles closed without entering a deferred position would be TS2456 aliases.
+    boundary_depth: usize,
+}
+
+struct InProgressRef {
+    name: String,
+    boundary_depth: usize,
 }
 
 fn has_additional_properties(schema: &Value) -> bool {
@@ -343,6 +354,7 @@ fn extract_interface_fields(schema: &Value, ctx: &mut ResolveCtx<'_>) -> Vec<Int
         .unwrap_or_default();
 
     let mut fields = Vec::new();
+    ctx.boundary_depth += 1;
     if let Some(props) = schema.get("properties").and_then(Value::as_object) {
         let mut keys: Vec<&String> = props.keys().collect();
         keys.sort();
@@ -358,6 +370,7 @@ fn extract_interface_fields(schema: &Value, ctx: &mut ResolveCtx<'_>) -> Vec<Int
             });
         }
     }
+    ctx.boundary_depth -= 1;
     fields
 }
 
@@ -477,23 +490,28 @@ fn primitive_or_compound_type(ty: &str, schema: &Value, ctx: &mut ResolveCtx<'_>
         "boolean" => "boolean".to_string(),
         "null" => "null".to_string(),
         "array" => {
+            ctx.boundary_depth += 1;
             if let Some(prefix_items) = schema.get("prefixItems").and_then(Value::as_array) {
                 let elems: Vec<String> =
                     prefix_items.iter().map(|s| schema_to_ts_type(s, ctx)).collect();
+                ctx.boundary_depth -= 1;
                 return format!("[{}]", elems.join(", "));
             }
             if let Some(items) = schema.get("items") {
                 if let Some(tuple_arr) = items.as_array() {
                     let elems: Vec<String> =
                         tuple_arr.iter().map(|s| schema_to_ts_type(s, ctx)).collect();
+                    ctx.boundary_depth -= 1;
                     return format!("[{}]", elems.join(", "));
                 }
                 let inner = schema_to_ts_type(items, ctx);
+                ctx.boundary_depth -= 1;
                 if inner.contains(" | ") || inner.contains(" & ") {
                     return format!("({inner})[]");
                 }
                 return format!("{inner}[]");
             }
+            ctx.boundary_depth -= 1;
             "unknown[]".to_string()
         }
         "object" => inline_object_type(schema, ctx),
@@ -506,8 +524,11 @@ fn inline_object_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
     let addl_record = match schema.get("additionalProperties") {
         Some(Value::Bool(true)) => Some("Record<string, unknown>".to_string()),
         Some(addl @ Value::Object(_)) => {
+            // Index-signature literals defer value resolution (unlike `Record<K, V>` aliases).
+            ctx.boundary_depth += 1;
             let val_t = schema_to_ts_type(addl, ctx);
-            Some(format!("Record<string, {val_t}>"))
+            ctx.boundary_depth -= 1;
+            Some(format!("{{ [key: string]: {val_t} }}"))
         }
         Some(Value::Bool(false)) if !has_props => Some("Record<string, never>".to_string()),
         _ => None,
@@ -535,22 +556,30 @@ fn inline_object_type(schema: &Value, ctx: &mut ResolveCtx<'_>) -> String {
 
 fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
     if ref_str == "#" {
+        if ctx.boundary_depth == 0 {
+            return "unknown".to_string();
+        }
         return ctx.root_type_name.clone().unwrap_or_else(|| "unknown".to_string());
     }
 
-    let Some(def_key) = extract_local_def_key(ref_str) else {
+    let Some(def_pointer) = extract_local_def_pointer(ref_str) else {
         return "unknown".to_string();
     };
 
-    if let Some(existing) = ctx.in_progress.get(&def_key) {
-        return existing.clone();
+    if let Some(existing) = ctx.in_progress.get(def_pointer) {
+        // TS2456 rejects alias cycles closed through unions, intersections, or bare references.
+        return if ctx.boundary_depth > existing.boundary_depth {
+            existing.name.clone()
+        } else {
+            "unknown".to_string()
+        };
     }
 
-    let Some(def_schema) = ctx.defs.get(&def_key).cloned() else {
+    let Some(def_schema) = ctx.defs.get(def_pointer).cloned() else {
         return "unknown".to_string();
     };
 
-    let mut visiting = vec![def_key.clone()];
+    let mut visiting = vec![def_pointer.to_string()];
     let canonical = resolved_canonical_fingerprint(
         &def_schema,
         ctx.defs,
@@ -558,18 +587,22 @@ fn resolve_ref(ref_str: &str, ctx: &mut ResolveCtx<'_>) -> String {
         &mut visiting,
     );
     if let Some(existing_name) = ctx.scope.canonical_to_name.get(&canonical)
-        && !ctx.in_progress.values().any(|name| name == existing_name)
+        && !ctx.in_progress.values().any(|entry| entry.name == *existing_name)
     {
         return existing_name.clone();
     }
 
-    let allocated = ctx.scope.allocate_name(&def_key, ctx.tool_prefix);
+    let preferred_name = local_def_display_name(def_pointer);
+    let allocated = ctx.scope.allocate_name(&preferred_name, ctx.tool_prefix);
     ctx.scope.canonical_to_name.insert(canonical, allocated.clone());
-    ctx.in_progress.insert(def_key.clone(), allocated.clone());
+    ctx.in_progress.insert(
+        def_pointer.to_string(),
+        InProgressRef { name: allocated.clone(), boundary_depth: ctx.boundary_depth },
+    );
 
     let doc = extract_schema_doc(&def_schema);
     let body = build_type_decl_body(&def_schema, ctx);
-    ctx.in_progress.remove(&def_key);
+    ctx.in_progress.remove(def_pointer);
 
     ctx.scope.types.push(HoistedType { name: allocated.clone(), doc, body });
     allocated
@@ -726,24 +759,39 @@ fn write_indent(level: usize, out: &mut String) {
 
 fn collect_defs(schema: &JsonObject) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
-    for key in ["$defs", "definitions"] {
-        if let Some(Value::Object(map)) = schema.get(key) {
+    for section in ["$defs", "definitions"] {
+        if let Some(Value::Object(map)) = schema.get(section) {
             for (k, v) in map {
-                out.insert(k.clone(), v.clone());
+                out.insert(format!("#/{section}/{}", escape_json_pointer_token(k)), v.clone());
             }
         }
     }
     out
 }
 
+fn escape_json_pointer_token(token: &str) -> String {
+    token.replace('~', "~0").replace('/', "~1")
+}
+
 fn unescape_json_pointer_token(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
-fn extract_local_def_key(ref_str: &str) -> Option<String> {
+fn extract_local_def_pointer(ref_str: &str) -> Option<&str> {
     let raw =
         ref_str.strip_prefix("#/$defs/").or_else(|| ref_str.strip_prefix("#/definitions/"))?;
-    Some(unescape_json_pointer_token(raw))
+    if raw.is_empty() || raw.contains('/') {
+        return None;
+    }
+    Some(ref_str)
+}
+
+fn local_def_display_name(pointer: &str) -> String {
+    let raw = pointer
+        .strip_prefix("#/$defs/")
+        .or_else(|| pointer.strip_prefix("#/definitions/"))
+        .unwrap_or(pointer);
+    unescape_json_pointer_token(raw)
 }
 
 fn collect_dangling_refs_inner(val: &Value, defs: &BTreeMap<String, Value>, out: &mut Vec<String>) {
@@ -752,8 +800,8 @@ fn collect_dangling_refs_inner(val: &Value, defs: &BTreeMap<String, Value>, out:
             if let Some(Value::String(r)) = map.get("$ref")
                 && r != "#"
             {
-                match extract_local_def_key(r) {
-                    Some(k) if defs.contains_key(&k) => {}
+                match extract_local_def_pointer(r) {
+                    Some(pointer) if defs.contains_key(pointer) => {}
                     _ => out.push(r.clone()),
                 }
             }
@@ -771,15 +819,44 @@ fn collect_dangling_refs_inner(val: &Value, defs: &BTreeMap<String, Value>, out:
 }
 
 fn is_empty_object_schema(schema: &JsonObject) -> bool {
+    if let Some(ty) = schema.get("type") {
+        match ty {
+            Value::String(s) if s == "object" => {}
+            Value::Array(arr)
+                if !arr.is_empty() && arr.iter().all(|v| v.as_str() == Some("object")) => {}
+            _ => return false,
+        }
+    }
+
     let has_props =
         schema.get("properties").and_then(Value::as_object).is_some_and(|p| !p.is_empty());
-    let has_combinator = schema.contains_key("oneOf")
-        || schema.contains_key("anyOf")
-        || schema.contains_key("allOf")
-        || schema.contains_key("$ref");
-    let has_addl =
-        matches!(schema.get("additionalProperties"), Some(Value::Bool(true) | Value::Object(_)));
-    !has_props && !has_combinator && !has_addl
+    if has_props || schema.get("required").and_then(Value::as_array).is_some_and(|r| !r.is_empty())
+    {
+        return false;
+    }
+    const CONSTRAINED_KEYWORDS: &[&str] = &[
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "$ref",
+        "items",
+        "prefixItems",
+        "contains",
+        "patternProperties",
+        "propertyNames",
+        "dependentRequired",
+        "dependentSchemas",
+        "enum",
+        "const",
+        "not",
+        "if",
+        "then",
+        "else",
+    ];
+    if CONSTRAINED_KEYWORDS.iter().any(|kw| schema.contains_key(*kw)) {
+        return false;
+    }
+    !matches!(schema.get("additionalProperties"), Some(Value::Bool(true) | Value::Object(_)))
 }
 
 fn is_object_with_properties(schema: &Value) -> bool {
@@ -899,17 +976,17 @@ fn fingerprint_value(
             write_fingerprint_str(&mut hasher, "root");
             write_fingerprint_str(&mut hasher, root_type_name.unwrap_or(""));
             Some(StructuralFingerprint { hash: hasher.finish(), acyclic: true })
-        } else if let Some(def_key) = extract_local_def_key(ref_str) {
-            if let Some(position) = visiting.iter().rposition(|key| key == &def_key) {
+        } else if let Some(def_pointer) = extract_local_def_pointer(ref_str) {
+            if let Some(position) = visiting.iter().rposition(|key| key == def_pointer) {
                 let mut hasher = DefaultHasher::new();
                 write_fingerprint_str(&mut hasher, "cycle");
                 hasher.write_usize(visiting.len() - position);
                 Some(StructuralFingerprint { hash: hasher.finish(), acyclic: false })
-            } else if let Some(target) = defs.get(&def_key) {
-                let fingerprint = if let Some(cached) = memo.get(&def_key) {
+            } else if let Some(target) = defs.get(def_pointer) {
+                let fingerprint = if let Some(cached) = memo.get(def_pointer) {
                     *cached
                 } else {
-                    visiting.push(def_key.clone());
+                    visiting.push(def_pointer.to_string());
                     let fingerprint = fingerprint_value(
                         target,
                         defs,
@@ -922,7 +999,7 @@ fn fingerprint_value(
                     visiting.pop();
                     // Cycle depth depends on the active traversal, so only acyclic graphs are reusable.
                     if fingerprint.acyclic {
-                        memo.insert(def_key, fingerprint);
+                        memo.insert(def_pointer.to_string(), fingerprint);
                     }
                     fingerprint
                 };
