@@ -296,6 +296,57 @@ fn macro_sanitizes_and_merges_higher_ranked_lifetime_binders() {
         .with_state(());
     assert_eq!(router.manifest().routes.len(), 2);
 }
+#[tokio::test]
+async fn borrowed_state_with_nested_or_named_lifetimes_compiles_and_runs() {
+    struct BorrowedCfg<'a> {
+        url: &'a str,
+    }
+
+    #[tool_fn]
+    async fn get_url_elided(state: &BorrowedCfg<'_>) -> String {
+        state.url.to_string()
+    }
+
+    #[tool_fn]
+    async fn get_url_named<'a>(state: &'a BorrowedCfg<'a>) -> String {
+        state.url.to_string()
+    }
+
+    #[tool_fn]
+    async fn get_url_inner_lifetime<'a>(state: &BorrowedCfg<'a>) -> String {
+        state.url.to_string()
+    }
+
+    let cfg = BorrowedCfg { url: "https://example.com" };
+    assert_eq!(get_url_elided_tool_handler(&cfg).await, "https://example.com");
+    assert_eq!(get_url_named_tool_handler(&cfg).await, "https://example.com");
+    assert_eq!(get_url_inner_lifetime_tool_handler(&cfg).await, "https://example.com");
+
+    struct BorrowedHolder<'a, T> {
+        url: &'a str,
+        extra: T,
+    }
+
+    #[tool_fn]
+    async fn get_holder_url<'a, T: ToString + Sync + 'a>(state: &BorrowedHolder<'a, T>) -> String {
+        format!("{}{}", state.url, state.extra.to_string())
+    }
+
+    let holder = BorrowedHolder { url: "https://example.com", extra: String::from("/path") };
+    assert_eq!(get_holder_url_tool_handler(&holder).await, "https://example.com/path");
+
+    let router: McpRouter<()> = McpRouter::<BorrowedCfg<'static>>::new()
+        .tool(tool!(get_url_elided))
+        .tool(tool!(get_url_named))
+        .tool(tool!(get_url_inner_lifetime))
+        .with_state(cfg);
+    assert_eq!(router.manifest().routes.len(), 3);
+    let holder_router: McpRouter<()> = McpRouter::<BorrowedHolder<'static, String>>::new()
+        .tool(tool!(get_holder_url::<String>))
+        .with_state(holder);
+    assert_eq!(holder_router.manifest().routes.len(), 1);
+}
+
 #[test]
 fn oncelock_caches_tool_fn_and_meta_tool_schemas_by_arc_identity() {
     #[derive(serde::Deserialize, schemars::JsonSchema)]

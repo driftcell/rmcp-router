@@ -497,15 +497,50 @@ fn build_handler_wrapper(
         let rest_idents: Vec<syn::Ident> =
             (1..typed_inputs.len()).map(|idx| format_ident!("__rmcp_arg_{idx}")).collect();
         let rest_tys: Vec<&Type> = typed_inputs[1..].iter().map(|pt| &*pt.ty).collect();
-        let handler_generics = late_bound_handler_generics(&fn_item.sig.generics);
+        let declared_lifetimes: std::collections::HashSet<String> = fn_item
+            .sig
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                syn::GenericParam::Lifetime(lt) => Some(lt.lifetime.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+        let referenced_types = quote! { (#state_ty, #(#rest_tys),*) -> #ret_ty };
+        let retained_lifetimes: std::collections::HashSet<String> = declared_lifetimes
+            .iter()
+            .filter(|name| {
+                tokens_mention_any_lifetime(
+                    referenced_types.clone(),
+                    &std::collections::HashSet::from([(*name).clone()]),
+                )
+            })
+            .cloned()
+            .collect();
+        let mut state_lifetime =
+            syn::Lifetime::new("'__rmcp_state", proc_macro2::Span::call_site());
+        while declared_lifetimes.contains(&state_lifetime.ident.to_string()) {
+            state_lifetime = syn::Lifetime::new(
+                &format!("'{}_", state_lifetime.ident),
+                proc_macro2::Span::call_site(),
+            );
+        }
+
+        let mut handler_generics =
+            late_bound_handler_generics(&fn_item.sig.generics, &retained_lifetimes);
+        handler_generics.params.insert(
+            0,
+            syn::GenericParam::Lifetime(syn::LifetimeParam::new(state_lifetime.clone())),
+        );
         let (handler_impl_generics, _, handler_where_clause) = handler_generics.split_for_impl();
 
         return Ok(quote! {
             #[doc(hidden)]
             #vis fn #handler_fn_ident #handler_impl_generics (
-                __rmcp_state: &#state_ty,
+                __rmcp_state: &#state_lifetime #state_ty,
                 #(#rest_idents: #rest_tys,)*
-            ) -> ::rmcp_router::BoxFuture<'_, #ret_ty> #handler_where_clause {
+            ) -> ::rmcp_router::BoxFuture<#state_lifetime, #ret_ty> #handler_where_clause {
                 ::std::boxed::Box::pin(#fn_ident(__rmcp_state, #(#rest_idents,)*))
             }
         });
@@ -670,7 +705,10 @@ fn tokens_mention_any_lifetime(
     false
 }
 
-fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
+fn late_bound_handler_generics(
+    generics: &syn::Generics,
+    retained_lifetimes: &std::collections::HashSet<String>,
+) -> syn::Generics {
     let lifetime_params: Vec<syn::LifetimeParam> = generics
         .params
         .iter()
@@ -682,8 +720,13 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
     if lifetime_params.is_empty() {
         return generics.clone();
     }
+    let stripped_params: Vec<syn::LifetimeParam> = lifetime_params
+        .iter()
+        .filter(|param| !retained_lifetimes.contains(&param.lifetime.ident.to_string()))
+        .cloned()
+        .collect();
     let stripped_lifetimes: std::collections::HashSet<String> =
-        lifetime_params.iter().map(|param| param.lifetime.ident.to_string()).collect();
+        stripped_params.iter().map(|param| param.lifetime.ident.to_string()).collect();
 
     fn higher_ranked_lifetimes(params: &[syn::LifetimeParam]) -> syn::BoundLifetimes {
         let lifetimes = params
@@ -762,6 +805,13 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
     let mut out = syn::Generics::default();
     for param in &generics.params {
         match param {
+            syn::GenericParam::Lifetime(param)
+                if retained_lifetimes.contains(&param.lifetime.ident.to_string()) =>
+            {
+                out.params.push(syn::GenericParam::Lifetime(syn::LifetimeParam::new(
+                    param.lifetime.clone(),
+                )));
+            }
             syn::GenericParam::Lifetime(_) => {}
             syn::GenericParam::Type(param) => {
                 let mut cloned = param.clone();
@@ -769,7 +819,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
                     .bounds
                     .into_iter()
                     .filter_map(|bound| {
-                        late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                        late_bound_param_bound(bound, &stripped_params, &stripped_lifetimes)
                     })
                     .collect();
                 out.params.push(syn::GenericParam::Type(cloned));
@@ -791,7 +841,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
                 syn::WherePredicate::Type(predicate) => {
                     let mut cloned = predicate.clone();
                     if mentions_lifetime(&cloned.bounded_ty, &stripped_lifetimes) {
-                        extend_higher_ranked_lifetimes(&mut cloned.lifetimes, &lifetime_params);
+                        extend_higher_ranked_lifetimes(&mut cloned.lifetimes, &stripped_params);
                         rewritten.predicates.push(syn::WherePredicate::Type(cloned));
                         continue;
                     }
@@ -799,7 +849,7 @@ fn late_bound_handler_generics(generics: &syn::Generics) -> syn::Generics {
                         .bounds
                         .into_iter()
                         .filter_map(|bound| {
-                            late_bound_param_bound(bound, &lifetime_params, &stripped_lifetimes)
+                            late_bound_param_bound(bound, &stripped_params, &stripped_lifetimes)
                         })
                         .collect();
                     if !cloned.bounds.is_empty() {
