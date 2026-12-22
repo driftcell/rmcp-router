@@ -227,7 +227,10 @@ impl<S> CodeMode<S> {
     ) -> Result<CallToolResponse, McpError> {
         match outcome {
             BrowseOutcome::Inline { tools, prefix, group_description } => {
-                let outcome = Self::browse_search_outcome(tools, None);
+                let max_entries =
+                    self.config.browse_max_entries.max(self.config.search.max_limit).max(1);
+                let limit = limit.map(|limit| limit.clamp(1, max_entries));
+                let outcome = Self::browse_search_outcome(tools, limit);
                 let mut resp = self.render_search_outcome(outcome, SearchFormat::Detailed)?;
                 if let Some(desc) = group_description
                     && let CallToolResponse::Complete(ref mut result) = resp
